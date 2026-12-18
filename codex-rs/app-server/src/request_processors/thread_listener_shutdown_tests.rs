@@ -227,6 +227,186 @@ async fn late_command_cancellation_reaches_the_current_subscriber() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn listener_releases_only_recoverable_mcp_results_and_restores_fresh_window() -> Result<()> {
+    use codex_app_server_protocol::ThreadHistoryCheckpoint;
+    use codex_app_server_protocol::ThreadHistoryWindow;
+    use codex_protocol::protocol::HasLegacyEvent;
+    use serde_json::json;
+
+    let server = wiremock::MockServer::start().await;
+    responses::mount_sse_once(&server, responses::sse_completed("seed")).await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    test.submit_turn("seed history").await?;
+    let (processor, _outgoing) = test_processor(&test);
+    let store = test.thread_store.as_ref();
+    let thread_id = test.session_configured.thread_id;
+    let state = processor.thread_state_manager.thread_state(thread_id).await;
+    let started: EventMsg =
+        serde_json::from_value(json!({"type": "turn_started", "turn_id": "turn"}))?;
+    state
+        .lock()
+        .await
+        .track_current_turn_event("turn", &started, None);
+    let mut saved = vec![RolloutItem::EventMsg(started)];
+    let mut live = Vec::new();
+    let mut expected = Vec::new();
+    let oversized = "x".repeat(200_000);
+    // One failed call, then two complete batches. Only calls 6 through 200 are recoverable.
+    for n in 0..=200 {
+        let mut value = json!({
+            "type": "item_completed", "thread_id": thread_id, "turn_id": "turn",
+            "started_at_ms": 2000, "completed_at_ms": 2007,
+            "item": {
+                "type": "McpToolCall", "id": format!("call-{n}"), "server": "docs", "tool": "read",
+                "arguments": {}, "status": if n == 0 { "failed" } else { "completed" },
+                "duration": {"secs": 0, "nanos": 7000000},
+                "result": {"content": [{"type": "text", "text": if n == 2 { oversized.as_str() } else { "full" }}],
+                           "isError": n == 0, "structuredContent": {"id": n}, "_meta": {"view": "detail"}}
+            }
+        });
+        let event: EventMsg = serde_json::from_value(value.clone())?;
+        let EventMsg::ItemCompleted(item) = &event else {
+            anyhow::bail!("expected completion")
+        };
+        expected.push(ThreadItem::from(item));
+        live.push(event);
+        match n {
+            1 => continue,
+            3 => value["item"]["result"]["_meta"]["view"] = json!("summary"),
+            4 => value["item"]["result"]["structuredContent"]["id"] = json!(0),
+            5 => value["item"]["status"] = json!("failed"),
+            _ => {}
+        }
+        saved.push(RolloutItem::EventMsg(serde_json::from_value(value)?));
+    }
+    store
+        .append_items(codex_thread_store::AppendThreadItemsParams {
+            thread_id,
+            items: saved,
+        })
+        .await?;
+    let preview = ThreadRequestProcessor::read_thread_items(
+        store,
+        ThreadItemsReadParams {
+            thread_id: thread_id.to_string(),
+            turn_id: "turn".into(),
+            item_ids: vec!["call-2".into()],
+        },
+    )
+    .await
+    .expect("read persisted preview");
+    let ThreadItemPayload::McpToolCall {
+        result: Some(body), ..
+    } = &preview.data[0].item.payload
+    else {
+        anyhow::bail!("expected a persisted MCP preview")
+    };
+    assert!(body.content[0]["text"].as_str().unwrap().len() < oversized.len());
+    for (index, event) in live.into_iter().enumerate() {
+        let legacy = event.as_legacy_events(/*show_raw_agent_reasoning*/ false);
+        for msg in std::iter::once(event).chain(legacy) {
+            let rollout_origin =
+                matches!(msg, EventMsg::ItemCompleted(_)).then_some(RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: index as u64 + 1,
+                });
+            assert_eq!(
+                handle_live_thread_event(
+                    thread_id,
+                    &test.codex,
+                    &test.config,
+                    &test.thread_manager,
+                    &processor.thread_state_manager,
+                    &state,
+                    &processor.thread_watch_manager,
+                    &processor.outgoing,
+                    None,
+                    0,
+                    Some(store),
+                    Event {
+                        id: "turn".into(),
+                        msg,
+                        rollout_origin
+                    },
+                )
+                .await,
+                ControlFlow::Continue(())
+            );
+        }
+        if index == 99 {
+            assert_eq!(
+                state
+                    .lock()
+                    .await
+                    .active_turn_snapshot()
+                    .unwrap()
+                    .items
+                    .as_slice(),
+                &expected[..100]
+            );
+        }
+    }
+    let mut snapshot = state
+        .lock()
+        .await
+        .active_turn_snapshot_with_births()
+        .unwrap();
+    let mut retained = expected.clone();
+    for item in &mut retained[6..] {
+        let ThreadItemPayload::McpToolCall { result, .. } = &mut item.payload else {
+            anyhow::bail!("expected MCP call")
+        };
+        assert!(result.take().is_some());
+    }
+    assert_eq!(snapshot.turn.items, retained);
+    let mut page = snapshot.turn.clone();
+    page.items = expected.clone();
+    let ThreadItemPayload::McpToolCall {
+        result: Some(body), ..
+    } = &mut page.items[7].payload
+    else {
+        anyhow::bail!("expected saved body")
+    };
+    body.content = vec![json!({"type": "text", "text": "stale"})];
+
+    // Even a populated prepared page cannot fill a missing result when the fresh lookup has no row.
+    let ThreadItemPayload::McpToolCall { result, .. } = &mut snapshot.turn.items[1].payload else {
+        anyhow::bail!("expected missing call")
+    };
+    *result = None;
+    assert!(
+        restore_evicted_payloads(
+            store,
+            thread_id,
+            &mut snapshot.turn.clone(),
+            std::iter::once(&mut page)
+        )
+        .await
+        .is_err()
+    );
+    let window = ThreadHistoryWindow {
+        checkpoint: Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: 8,
+            ordinal: None,
+        }),
+        excluded_items: vec![],
+    };
+    let mut filtered = super::super::thread_processor::thread_history_window::filter_snapshot(
+        snapshot,
+        &window,
+        Some(thread_id),
+    )
+    .expect("aligned births");
+    restore_evicted_payloads(store, thread_id, &mut filtered, std::iter::once(&mut page))
+        .await
+        .expect("full reconnect");
+    assert_eq!(filtered.items.as_slice(), &expected[7..]);
+    processor.skills_watcher.shutdown();
+    Ok(())
+}
+
 #[test_case(true; "listener attached before shutdown")]
 #[test_case(false; "listener attached after shutdown")]
 #[tokio::test]
@@ -793,6 +973,7 @@ async fn revert_settles_interrupts_before_replacing_a_runtime() -> Result<()> {
     let turn_processor = TurnRequestProcessor::new(
         test.thread_manager.auth_manager(),
         test.thread_manager.clone(),
+        test.thread_store.clone(),
         processor.outgoing.clone(),
         AnalyticsEventsClient::disabled(),
         processor.config.clone(),

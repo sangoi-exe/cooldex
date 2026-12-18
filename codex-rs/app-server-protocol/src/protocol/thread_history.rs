@@ -17,6 +17,7 @@ use crate::protocol::v2::McpToolCallError;
 use crate::protocol::v2::McpToolCallResult;
 use crate::protocol::v2::McpToolCallStatus;
 use crate::protocol::v2::ThreadItem;
+use crate::protocol::v2::ThreadItemEntry;
 use crate::protocol::v2::ThreadItemPayload;
 use crate::protocol::v2::Turn;
 use crate::protocol::v2::TurnError as V2TurnError;
@@ -409,6 +410,33 @@ impl ThreadHistoryBuilder {
             .as_ref()
             .or_else(|| self.turns.last())
             .map(ThreadHistoryTurnMetadata::from_pending_turn)
+    }
+
+    /// Release only completed results recoverable in full from the current turn's saved rows.
+    pub fn release_saved_mcp_results(&mut self, saved: &[ThreadItemEntry]) {
+        let Some(turn) = self.current_turn.as_mut() else {
+            return;
+        };
+        for entry in saved {
+            if entry.turn_id == turn.id
+                && let ThreadItemPayload::McpToolCall {
+                    id,
+                    status: McpToolCallStatus::Completed,
+                    result: Some(saved_result),
+                    ..
+                } = &entry.item.payload
+                && let Some(index) = turn.item_index.position(&turn.items, id)
+                && let ThreadItemPayload::McpToolCall {
+                    status: McpToolCallStatus::Completed,
+                    result,
+                    ..
+                } = &mut turn.items[index].payload
+                && result.as_ref() == Some(saved_result)
+            {
+                // Merge-safety anchor: release the body in place, preserving the original slot's birth and timings.
+                *result = None;
+            }
+        }
     }
 
     /// Returns the id of the active turn without materializing its items.
@@ -2085,12 +2113,7 @@ impl TurnItemIndex {
         });
     }
 
-    fn upsert<'a>(
-        &mut self,
-        items: &'a mut Vec<PendingItem>,
-        item: ThreadItemPayload,
-        provenance: ThreadHistoryItemProvenance,
-    ) -> &'a ThreadItemPayload {
+    fn position(&mut self, items: &[PendingItem], id: &str) -> Option<usize> {
         if self.positions.is_none() && items.len() >= TURN_ITEM_INDEX_THRESHOLD {
             let mut positions = HashMap::with_capacity(items.len());
             for (index, existing) in items.iter().enumerate() {
@@ -2101,13 +2124,21 @@ impl TurnItemIndex {
             self.positions = Some(positions);
         }
 
-        let existing_index = match &self.positions {
-            Some(positions) => positions.get(item.id()).copied(),
+        match &self.positions {
+            Some(positions) => positions.get(id).copied(),
             None => items
                 .iter()
-                .position(|existing| existing.payload.id() == item.id()),
-        };
-        if let Some(index) = existing_index {
+                .position(|existing| existing.payload.id() == id),
+        }
+    }
+
+    fn upsert<'a>(
+        &mut self,
+        items: &'a mut Vec<PendingItem>,
+        item: ThreadItemPayload,
+        provenance: ThreadHistoryItemProvenance,
+    ) -> &'a ThreadItemPayload {
+        if let Some(index) = self.position(items, item.id()) {
             items[index].payload = item;
             &items[index].payload
         } else {

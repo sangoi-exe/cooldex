@@ -6,6 +6,7 @@ use codex_app_server_protocol::ThreadGoal;
 use codex_app_server_protocol::ThreadHistoryBuilder;
 use codex_app_server_protocol::ThreadHistoryTurnMetadata;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemEntry;
 use codex_app_server_protocol::ThreadSettings;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnError;
@@ -142,6 +143,7 @@ pub(crate) struct ThreadState {
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
+    pending_mcp_result_ids: Vec<String>,
     evict_superseded_agent_text: bool,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
@@ -192,7 +194,7 @@ impl ThreadState {
         }
         self.turn_summaries.clear();
         self.command_start_times.clear();
-        self.current_turn_history.reset();
+        self.reset_current_history_for_source_replacement();
         self.last_started_turn_id = None;
         self.last_terminal_turn_id = None;
         self.shutdown_drain = Some(shutdown_drain);
@@ -214,7 +216,7 @@ impl ThreadState {
         }
         self.shutdown_drain = None;
         self.listener_command_tx = None;
-        self.current_turn_history.reset();
+        self.reset_current_history_for_source_replacement();
         self.turn_summaries.clear();
         self.command_start_times.clear();
         self.last_started_turn_id = None;
@@ -225,6 +227,25 @@ impl ThreadState {
 
     pub(crate) fn reset_current_history_for_source_replacement(&mut self) {
         self.current_turn_history.reset();
+        self.pending_mcp_result_ids.clear();
+    }
+
+    pub(crate) fn queue_mcp_result(
+        &mut self,
+        turn_id: &str,
+        call_id: &str,
+        limit: usize,
+    ) -> Option<Vec<String>> {
+        if self.active_turn_id() != Some(turn_id) {
+            return None;
+        }
+        self.pending_mcp_result_ids.push(call_id.to_owned());
+        (self.pending_mcp_result_ids.len() == limit)
+            .then(|| std::mem::take(&mut self.pending_mcp_result_ids))
+    }
+
+    pub(crate) fn release_saved_mcp_results(&mut self, saved: &[ThreadItemEntry]) {
+        self.current_turn_history.release_saved_mcp_results(saved);
     }
 
     pub(crate) fn set_experimental_raw_events(&mut self, enabled: bool) {
@@ -315,6 +336,7 @@ impl ThreadState {
         origin: Option<RolloutBytePosition>,
     ) {
         if let EventMsg::TurnStarted(payload) = event {
+            self.pending_mcp_result_ids.clear();
             self.note_turn_started(event_turn_id, payload.started_at);
         }
         if let EventMsg::ItemCompleted(payload) = event
@@ -359,7 +381,7 @@ impl ThreadState {
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
             if !self.current_turn_history.has_active_turn() {
-                self.current_turn_history.reset();
+                self.reset_current_history_for_source_replacement();
             }
         }
     }
@@ -508,10 +530,13 @@ mod tests {
             }),
         );
         assert!(state.active_turn_snapshot().is_some());
+        let turn_id = state.active_turn_id().unwrap().to_owned();
+        assert!(state.queue_mcp_result(&turn_id, "old-call", 2).is_none());
 
         state.reset_current_history_for_source_replacement();
 
         assert!(state.active_turn_snapshot().is_none());
+        assert!(state.pending_mcp_result_ids.is_empty());
         assert!(state.listener_command_tx().is_some());
         assert!(state.experimental_raw_events);
         assert_eq!(state.listener_generation, 7);

@@ -598,6 +598,7 @@ impl MessageProcessor {
         let turn_processor = TurnRequestProcessor::new(
             auth_manager,
             Arc::clone(&thread_manager),
+            thread_store,
             outgoing.clone(),
             analytics_events_client.clone(),
             Arc::clone(&config),

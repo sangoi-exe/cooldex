@@ -5,6 +5,7 @@ use crate::bespoke_event_handling::complete_command_execution_item;
 use crate::extensions::send_thread_warning;
 use crate::thread_state::ListenerStateCandidate;
 use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
 use codex_core::ThreadEvictionOutcome;
@@ -25,6 +26,7 @@ mod listener_shutdown_tests;
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
     pub(super) thread_manager: Arc<ThreadManager>,
+    pub(super) thread_store: Arc<dyn ThreadStore>,
     pub(super) thread_state_manager: ThreadStateManager,
     pub(super) outgoing: Arc<OutgoingMessageSender>,
     pub(super) pending_thread_unloads: PendingThreadUnloads,
@@ -508,6 +510,7 @@ async fn start_listener(
     let ListenerTaskContext {
         outgoing,
         thread_manager,
+        thread_store,
         thread_state_manager,
         pending_thread_unloads,
         thread_watch_manager,
@@ -517,6 +520,9 @@ async fn start_listener(
     } = listener_task_context;
     let outgoing_for_task = Arc::clone(&outgoing);
     tokio::spawn(async move {
+        let mcp_store = (thread_store.supports_paginated_history_lists()
+            && conversation.rollout_path().is_some())
+        .then_some(thread_store.as_ref());
         let shutdown_complete = 'listener: loop {
             tokio::select! {
                 biased;
@@ -554,7 +560,7 @@ async fn start_listener(
                             if let ControlFlow::Break(shutdown) = handle_live_thread_event(
                                 conversation_id, &conversation, config.as_ref(), &thread_manager,
                                 &thread_state_manager, &thread_state, &thread_watch_manager,
-                                &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, event,
+                                &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, mcp_store, event,
                             ).await {
                                 break 'listener shutdown;
                             }
@@ -587,7 +593,7 @@ async fn start_listener(
                     if let ControlFlow::Break(shutdown) = handle_live_thread_event(
                         conversation_id, &conversation, config.as_ref(), &thread_manager,
                         &thread_state_manager, &thread_state, &thread_watch_manager,
-                        &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, event,
+                        &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, mcp_store, event,
                     ).await {
                         break 'listener shutdown;
                     }
@@ -890,6 +896,7 @@ async fn handle_live_thread_event(
     outgoing: &Arc<OutgoingMessageSender>,
     turn_cost_worker: Option<&crate::turn_cost_worker::TurnCostWorkerHandle>,
     listener_generation: u64,
+    mcp_store: Option<&dyn ThreadStore>,
     event: Event,
 ) -> ControlFlow<bool> {
     if let Some(worker) = turn_cost_worker {
@@ -898,7 +905,7 @@ async fn handle_live_thread_event(
         });
     }
     // Merge-safety anchor: both ordinary delivery and the finite resume drain reduce each event with its transient source position before notifications.
-    let (raw_events_enabled, terminal_summary) = {
+    let (raw_events_enabled, terminal_summary, mcp_batch) = {
         let mut state = thread_state.lock().await;
         if state.listener_generation != listener_generation {
             return ControlFlow::Break(false);
@@ -915,7 +922,25 @@ async fn handle_live_thread_event(
                 .cloned()
                 .unwrap_or_default()
         });
-        (state.experimental_raw_events, terminal)
+        let mcp_batch = if let Some(store) = mcp_store
+            && let EventMsg::McpToolCallEnd(call) = &event.msg
+            && call.is_success()
+            && !call.turn_id.is_empty()
+            && let Some(item_ids) =
+                state.queue_mcp_result(&call.turn_id, &call.call_id, THREAD_ITEMS_MAX_LIMIT)
+        {
+            Some((
+                store,
+                ThreadItemsReadParams {
+                    thread_id: conversation_id.to_string(),
+                    turn_id: call.turn_id.clone(),
+                    item_ids,
+                },
+            ))
+        } else {
+            None
+        };
+        (state.experimental_raw_events, terminal, mcp_batch)
     };
     if matches!(
         &event.msg,
@@ -951,6 +976,15 @@ async fn handle_live_thread_event(
         listener_generation,
     )
     .await;
+    // A failed lookup or preview must leave the live result available to full resumes.
+    if let Some((store, params)) = mcp_batch
+        && let Ok(saved) = ThreadRequestProcessor::read_thread_items(store, params).await
+    {
+        let mut state = thread_state.lock().await;
+        if state.listener_generation == listener_generation {
+            state.release_saved_mcp_results(&saved.data);
+        }
+    }
     if is_shutdown_complete {
         ControlFlow::Break(true)
     } else {
@@ -1232,6 +1266,7 @@ pub(super) async fn handle_pending_thread_resume_request(
     if let Some(store) = pending.resume_cursor_store.as_deref()
         && let Some(turn) = &mut active_turn
         && turn.items_view == TurnItemsView::Full
+        && conversation.rollout_path().is_some()
     {
         let stored = pending.paginated_turns.iter_mut().flatten().chain(
             pending
@@ -1239,7 +1274,7 @@ pub(super) async fn handle_pending_thread_resume_request(
                 .iter_mut()
                 .flat_map(|page| &mut page.data),
         );
-        if let Err(error) = restore_evicted_agent_text(store, conversation_id, turn, stored).await {
+        if let Err(error) = restore_evicted_payloads(store, conversation_id, turn, stored).await {
             outgoing.send_error(pending.request_id, error).await;
             return;
         }
@@ -1516,6 +1551,66 @@ pub(super) async fn resolve_pending_server_request(
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct HistoryItemId<'a>(Cow<'a, str>);
 
+async fn restore_evicted_payloads<'a>(
+    store: &dyn ThreadStore,
+    thread_id: ThreadId,
+    turn: &mut Turn,
+    stored: impl Iterator<Item = &'a mut Turn>,
+) -> Result<(), JSONRPCErrorError> {
+    // Merge-safety anchor: only restore the surviving full-view slots after birth filtering. A prepared page may predate a correction to the same call ID.
+    let mut missing: HashMap<_, _> = turn
+        .items
+        .iter_mut()
+        .filter_map(|item| match &mut item.payload {
+            ThreadItemPayload::McpToolCall {
+                id,
+                status: McpToolCallStatus::Completed,
+                result,
+                ..
+            } if result.is_none() => Some((HistoryItemId(Cow::Borrowed(id)), result)),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = missing.keys().cloned().collect();
+    for chunk in ids.chunks(THREAD_ITEMS_MAX_LIMIT) {
+        let saved = read_evicted_items(store, thread_id, &turn.id, chunk).await?;
+        for entry in saved.data {
+            if entry.turn_id == turn.id
+                && let ThreadItemPayload::McpToolCall {
+                    id,
+                    status: McpToolCallStatus::Completed,
+                    result: Some(result),
+                    ..
+                } = entry.item.payload
+                && let Some(slot) = missing.remove(&HistoryItemId(Cow::Owned(id)))
+            {
+                *slot = Some(result);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(internal_error(format!(
+            "saved history is missing completed MCP results for turn {}",
+            turn.id
+        )));
+    }
+    restore_evicted_agent_text(store, thread_id, turn, stored).await
+}
+
+async fn read_evicted_items(
+    store: &dyn ThreadStore,
+    thread_id: ThreadId,
+    turn_id: &str,
+    ids: &[HistoryItemId<'_>],
+) -> Result<ThreadItemsReadResponse, JSONRPCErrorError> {
+    let params = ThreadItemsReadParams {
+        thread_id: thread_id.to_string(),
+        turn_id: turn_id.to_owned(),
+        item_ids: ids.iter().map(|id| id.0.to_string()).collect(),
+    };
+    ThreadRequestProcessor::read_thread_items(store, params).await
+}
+
 async fn restore_evicted_agent_text<'a>(
     store: &dyn ThreadStore,
     thread_id: ThreadId,
@@ -1545,12 +1640,7 @@ async fn restore_evicted_agent_text<'a>(
     // The prepared page can predate some of the listener's items. Fetch only those gaps.
     let ids: Vec<_> = missing.keys().cloned().collect();
     for chunk in ids.chunks(THREAD_ITEMS_MAX_LIMIT) {
-        let params = ThreadItemsReadParams {
-            thread_id: thread_id.to_string(),
-            turn_id: turn.id.clone(),
-            item_ids: chunk.iter().map(|id| id.0.to_string()).collect(),
-        };
-        let saved = ThreadRequestProcessor::read_thread_items(store, params).await?;
+        let saved = read_evicted_items(store, thread_id, &turn.id, chunk).await?;
         fill_agent_text(&mut missing, saved.data.into_iter().map(|entry| entry.item));
     }
     if missing.is_empty() {

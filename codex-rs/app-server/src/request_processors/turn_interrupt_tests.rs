@@ -118,6 +118,7 @@ async fn targeted_interrupt_requires_listener_for_running_turn() -> anyhow::Resu
     let processor = TurnRequestProcessor::new(
         test.thread_manager.auth_manager(),
         test.thread_manager.clone(),
+        test.thread_store.clone(),
         outgoing,
         analytics,
         Arc::new(test.config.clone()),
@@ -265,6 +266,7 @@ async fn unopened_reservation_does_not_register_interrupt_waiter() -> anyhow::Re
     let processor = TurnRequestProcessor::new(
         test.thread_manager.auth_manager(),
         test.thread_manager.clone(),
+        test.thread_store.clone(),
         outgoing,
         analytics,
         Arc::new(test.config.clone()),
@@ -377,6 +379,7 @@ async fn interrupt_reply_waits_for_the_requested_turn(queued: bool) -> anyhow::R
     let processor = TurnRequestProcessor::new(
         test.thread_manager.auth_manager(),
         test.thread_manager.clone(),
+        test.thread_store.clone(),
         outgoing.clone(),
         analytics,
         Arc::new(test.config.clone()),
