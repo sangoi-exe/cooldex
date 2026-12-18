@@ -103,7 +103,7 @@ async fn build_and_install_compaction(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     replacement_step_context: &Arc<StepContext>,
-    mut client_session: Option<&mut ModelClientSession>,
+    client_session: Option<&mut ModelClientSession>,
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
@@ -149,6 +149,8 @@ async fn build_and_install_compaction(
         sess.emit_turn_item_started(turn_context, &compaction_item)
             .await;
     }
+    // Keep the standalone session alive through installation and item completion.
+    let mut standalone_session;
     let (attempt, compaction_turn_context, prefix) = if let Some(candidate) = candidate {
         let mut attempt = candidate.attempt;
         if compaction_trace.is_enabled() {
@@ -165,13 +167,23 @@ async fn build_and_install_compaction(
             )),
         )
     } else {
+        // Merge-safety anchor: switching models retries the same foreground compaction.
+        // Reconsider WebSocket fallback once, never on the selected-model retry.
+        let client_session = match client_session {
+            Some(session) => session,
+            None => {
+                standalone_session = sess.services.model_client.new_session();
+                &mut standalone_session
+            }
+        };
+        client_session.begin_foreground_request();
         let attempt = run_remote_compact_v2_attempt(
             sess,
             step_context,
             &compaction_trace,
             compaction_metadata,
             analytics_details,
-            RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut(), progress),
+            RemoteCompactV2AttemptInput::Foreground(client_session, progress),
         );
         let attempt =
             wait_for_compaction_request(compaction_metadata.phase(), cancellation_token, attempt)
@@ -229,7 +241,6 @@ async fn build_and_install_compaction(
         compaction_output,
         compaction_response_id,
         token_usage,
-        owned_client_session: _owned_client_session,
     } = attempt;
     if prefix.is_none()
         && let Some(token_usage) = token_usage.as_ref()

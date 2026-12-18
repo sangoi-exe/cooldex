@@ -368,7 +368,6 @@ async fn run_remote_compaction_request_v2(
         .info()
         .stream_max_retries()
         .min(MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES);
-    client_session.begin_foreground_request();
     let mut retry_state = ResponsesStreamRetryState::default();
     loop {
         let effort = sess

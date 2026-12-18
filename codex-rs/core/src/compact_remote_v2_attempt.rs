@@ -39,16 +39,11 @@ pub(super) struct RemoteCompactV2Attempt {
     pub(super) compaction_output: ResponseItem,
     pub(super) compaction_response_id: String,
     pub(super) token_usage: Option<TokenUsage>,
-    /// Keeps a session created for standalone compaction alive through lifecycle completion.
-    pub(super) owned_client_session: Option<ModelClientSession>,
 }
 
 // Merge-safety anchor: only the foreground attempt carries its operation's transient progress to the admitted request.
 pub(super) enum RemoteCompactV2AttemptInput<'a> {
-    Foreground(
-        Option<&'a mut ModelClientSession>,
-        &'a mut CompactionProgress,
-    ),
+    Foreground(&'a mut ModelClientSession, &'a mut CompactionProgress),
     Background(BackgroundCompactionInput),
 }
 
@@ -77,7 +72,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
     input: RemoteCompactV2AttemptInput<'_>,
 ) -> CodexResult<RemoteCompactV2Attempt> {
     let turn_context = &step_context.turn;
-    let mut owned_client_session = None;
     let (
         model_info,
         trace_input_history,
@@ -140,9 +134,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
             sess.services
                 .executed_tool_calls
                 .attach_to_compaction_prompt(&mut input);
-            let client_session = client_session.unwrap_or_else(|| {
-                owned_client_session.insert(sess.services.model_client.new_session())
-            });
             (
                 model_info,
                 trace_input_history,
@@ -231,7 +222,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
         compaction_output,
         compaction_response_id: response_id,
         token_usage,
-        owned_client_session,
     })
 }
 

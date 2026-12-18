@@ -49,7 +49,6 @@ async fn prepared_candidate(
                 cache_write_input_tokens: 5,
                 ..Default::default()
             }),
-            owned_client_session: None,
         },
     }
 }
