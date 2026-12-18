@@ -56,6 +56,7 @@ impl Mailboxes {
         Ok(())
     }
 
+    // Merge-safety anchor: check terminal-error wake eligibility without taking or filtering mail before delivery.
     pub(super) fn has_terminal_error(&self, agent: ThreadId) -> bool {
         self.0
             .lock()

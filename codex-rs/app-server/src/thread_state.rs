@@ -143,6 +143,7 @@ pub(crate) struct ThreadState {
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
+    // Merge-safety anchor: ordinary delivery and the captured drain share this batch. Discard it when the source or active turn changes.
     pending_mcp_result_ids: Vec<String>,
     evict_superseded_agent_text: bool,
     listener_thread: Option<Weak<CodexThread>>,

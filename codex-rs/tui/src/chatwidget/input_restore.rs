@@ -424,6 +424,7 @@ impl ChatWidget {
     /// separated by newlines rather than auto-submitting the next one.
     pub(super) fn on_interrupted_turn(&mut self, reason: TurnAbortReason) {
         self.requeue_image_submission();
+        // Merge-safety anchor: finalize_turn clears pending start. The notice needs that prior state and the fork's follow-up queue.
         let turn_pending_start = self.input_queue.user_turn_pending_start;
         // Finalize, log a gentle prompt, and clear running state.
         self.finalize_turn();

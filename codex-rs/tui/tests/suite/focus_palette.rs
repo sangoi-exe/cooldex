@@ -32,6 +32,7 @@ fn startup_finishes_when_launcher_restores_blocking_input() -> Result<()> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex_home = tempfile::tempdir()?;
     write_test_config(codex_home.path(), &repo_root)?;
+    // Merge-safety anchor: isolate startup from the daemon and observe O_NONBLOCK on the shared descriptor before clearing it.
     let mut terminal = PtyCodex::start(&repo_root, codex_home, &["--no-daemon"])?;
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
