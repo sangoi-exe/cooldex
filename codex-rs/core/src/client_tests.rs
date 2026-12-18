@@ -1788,6 +1788,10 @@ async fn websocket_recovery_discards_stale_prewarm_and_resumes_incremental_input
     let mut startup = client.new_session();
     let mut prompt = Prompt {
         input: vec![output_message("first", "before fallback")],
+        base_instructions: BaseInstructions {
+            text: String::new(),
+            ..Default::default()
+        },
         ..Default::default()
     };
     startup
@@ -1840,6 +1844,7 @@ async fn websocket_recovery_discards_stale_prewarm_and_resumes_incremental_input
     assert!(first.get("previous_response_id").is_none());
     assert_eq!(first["input"].as_array().unwrap().len(), 2);
     assert_eq!(first["input"][0]["content"][0]["text"], "before fallback");
+    assert_eq!(first["input"][1]["content"][0]["text"], "after fallback");
     assert_eq!(first["client_metadata"]["x-codex-turn-state"], "http-route");
     let second = connections[1][1].body_json();
     assert_eq!(second["previous_response_id"], "recovered");

@@ -1107,9 +1107,6 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
     )
     .await
     .expect("the started turn should reach its first model request");
-    release_response
-        .send(())
-        .expect("response gate should remain open");
 
     let (first_submission, second_submission) = timeout(Duration::from_secs(5), async {
         tokio::join!(first_submission, second_submission)
@@ -1122,7 +1119,7 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
     let second_submission = second_submission
         .expect("second submission task should finish")
         .expect("second user message should be submitted");
-    let (started_turn_id, steered_turn_id, started_message) =
+    let (started_turn_id, steered_turn_id, expected_messages) =
         match (&first_submission, &second_submission) {
             (
                 TurnInputSubmission::Started {
@@ -1131,7 +1128,7 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
                 TurnInputSubmission::Steered {
                     turn_id: steered, ..
                 },
-            ) => (started, steered, "first message"),
+            ) => (started, steered, ["first message", "second message"]),
             (
                 TurnInputSubmission::Steered {
                     turn_id: steered, ..
@@ -1139,7 +1136,7 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
                 TurnInputSubmission::Started {
                     turn_id: started, ..
                 },
-            ) => (started, steered, "second message"),
+            ) => (started, steered, ["second message", "first message"]),
             _ => panic!(
                 "concurrent messages must start exactly one turn and steer the other: \
              {first_submission:?}, {second_submission:?}"
@@ -1147,20 +1144,38 @@ async fn turn_input_submission_reports_started_and_steered_for_concurrent_submis
         };
     assert_eq!(started_turn_id, steered_turn_id);
 
-    wait_for_event(codex.as_ref(), |event| {
-        matches!(event, EventMsg::TurnComplete(_))
+    release_response
+        .send(())
+        .expect("response gate should remain open");
+    let completed = wait_for_event_match(codex.as_ref(), |event| match event {
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
     })
     .await;
+    assert_eq!(&completed.turn_id, started_turn_id);
+    assert_eq!(completed.error, None);
 
+    // Merge-safety anchor: a steer skips an unopened request. If sampling already started, only the follow-up includes both messages.
     let requests = server.requests().await;
-    assert_eq!(requests.len(), 2);
-    let request_bodies: Vec<Value> = requests
-        .iter()
-        .map(|request| serde_json::from_slice(request).expect("parse model request"))
-        .collect();
-    assert!(request_bodies[0].to_string().contains(started_message));
-    assert!(request_bodies[1].to_string().contains("first message"));
-    assert!(request_bodies[1].to_string().contains("second message"));
+    assert!((1..=2).contains(&requests.len()));
+    for (index, request) in requests.iter().enumerate() {
+        let body: Value = serde_json::from_slice(request).expect("parse model request");
+        let submitted: Vec<_> = body["input"]
+            .as_array()
+            .expect("model input")
+            .iter()
+            .filter(|item| item["type"] == "message" && item["role"] == "user")
+            .flat_map(|item| item["content"].as_array().expect("user message content"))
+            .filter(|span| span["type"] == "input_text")
+            .filter_map(|span| span["text"].as_str())
+            .filter(|text| expected_messages.contains(text))
+            .collect();
+        if index + 1 == requests.len() {
+            assert_eq!(submitted, expected_messages);
+        } else {
+            assert_eq!(submitted, [expected_messages[0]]);
+        }
+    }
 
     server.shutdown().await;
 }
