@@ -298,6 +298,10 @@ impl LocalAgentRuntime {
         Ok(membership)
     }
 
+    pub(crate) fn has_terminal_error_mail(&self, agent: ThreadId) -> bool {
+        self.mailboxes.has_terminal_error(agent)
+    }
+
     pub(crate) fn request_shutdown(&self) -> Arc<AgentTreeShutdownState> {
         self.shutdown_state.members.close();
         self.shutdown.cancel();

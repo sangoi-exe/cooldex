@@ -330,6 +330,11 @@ async fn start_or_steer(
     request: WithTurnExtensionData<TurnInputRequest>,
     submission_id: String,
 ) -> CodexResult<TurnInputSubmission> {
+    if session.shutting_down.is_cancelled() {
+        return Ok(TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::ServerDraining,
+        });
+    }
     if matches!(
         request.request.input,
         SubmittedTurnInput::InterAgentCommunication(_)
@@ -460,9 +465,12 @@ async fn start_or_steer(
                     .await,
                 );
             }
-            session
+            if !session
                 .spawn_task(Arc::clone(&turn_context), task_input, RegularTask::new())
-                .await;
+                .await
+            {
+                return Ok(rejected_start(session));
+            }
             Ok(TurnInputSubmission::Started {
                 turn_id: submission_id,
                 root_turn_id: turn_context.root_turn_id(),
@@ -471,6 +479,16 @@ async fn start_or_steer(
         Err(error) => Ok(TurnInputSubmission::NotSubmitted {
             reason: map_steer_rejection(error)?,
         }),
+    }
+}
+
+fn rejected_start(session: &Session) -> TurnInputSubmission {
+    TurnInputSubmission::NotSubmitted {
+        reason: if session.shutting_down.is_cancelled() {
+            NotSubmittedReason::ServerDraining
+        } else {
+            NotSubmittedReason::NotIdle
+        },
     }
 }
 
@@ -526,6 +544,9 @@ async fn start_if_idle(
             return Ok(TurnInputSubmission::NotSubmitted {
                 reason: NotSubmittedReason::Superseded,
             });
+        }
+        if session.shutting_down.is_cancelled() {
+            return Ok(rejected_start(session));
         }
         // Merge-safety anchor: continuation eligibility and the future turn's reservation commit under the same admission lock.
         let turn = active.insert(ActiveTurn::reserve(submission_id.clone()));
@@ -617,9 +638,7 @@ async fn start_if_idle(
         )
         .await
     {
-        return Ok(TurnInputSubmission::NotSubmitted {
-            reason: NotSubmittedReason::NotIdle,
-        });
+        return Ok(rejected_start(session));
     }
     Ok(TurnInputSubmission::Started {
         turn_id: submission_id,
@@ -726,12 +745,15 @@ impl Session {
         sub_id: &str,
     ) -> Option<(Arc<tokio::sync::Mutex<TurnState>>, TurnStartOptions)> {
         let mut active_turn = self.active_turn.lock().await;
-        if active_turn.is_some() {
+        if self.shutting_down.is_cancelled() || active_turn.is_some() {
             return None;
         }
         let has_trigger_turn = self.input_queue.has_trigger_turn_mailbox_items().await;
         let has_durable_sleep = self.has_outstanding_durable_sleep();
         if !has_trigger_turn && !has_durable_sleep && !self.should_wake_on_agent_messages().await {
+            return None;
+        }
+        if self.shutting_down.is_cancelled() {
             return None;
         }
         // Merge-safety anchor: pending-work options and the unopened reservation, including automatic-message origin, are captured atomically so interrupt cleanup retains its provenance after mailbox draining.
@@ -769,13 +791,21 @@ impl Session {
             return None;
         }
         let state = self.state.lock().await;
-        Some(state.session_configuration.clone())
+        (!self.shutting_down.is_cancelled()).then(|| state.session_configuration.clone())
+    }
+
+    // Merge-safety anchor: inspect controller envelopes without claiming them. The presence watch cannot distinguish an ordinary completion from a terminal error.
+    pub(crate) async fn has_terminal_error_mailbox_items(&self) -> bool {
+        self.services
+            .local_agent_runtime
+            .has_terminal_error_mail(self.thread_id)
+            || self.input_queue.has_loaded_terminal_error_mail().await
     }
 
     async fn should_wake_on_agent_messages(&self) -> bool {
         // Merge-safety anchor: terminal-error mail bypasses only the global message-wake flag, not interruption, root-only, or active-turn admission.
         if (!self.features.enabled(Feature::WakeOnAgentMessages)
-            && !self.input_queue.has_terminal_error_mailbox_items().await)
+            && !self.has_terminal_error_mailbox_items().await)
             || self.is_interrupted()
             || !self.input_queue.has_pending_mailbox_items().await
         {

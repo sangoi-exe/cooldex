@@ -184,14 +184,17 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
         },
         Ok(_) => panic!("expected evicted thread to be missing"),
     }
-    let retained = first
-        .thread
-        .session
-        .services
-        .local_agent_runtime
-        .mailboxes
-        .take(first.thread_id);
-    assert_eq!(retained, vec![communication.into()]);
+    let retired = &first.thread.session;
+    assert!(retired.shutting_down.is_cancelled());
+    assert!(!root.thread.session.shutting_down.is_cancelled());
+    assert!(retired.input_queue.mailbox_start_options().await.is_none());
+    assert!(!retired.has_terminal_error_mailbox_items().await);
+    let reader =
+        crate::session::tests::make_session_with_controller(first.thread_id, control.clone()).await;
+    let retained = reader.input_queue.drain_mailbox().await;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].communication, communication.into());
+    assert!(reader.input_queue.drain_mailbox().await.is_empty());
     let second = spawn_v2_subagent(
         &control,
         &state,

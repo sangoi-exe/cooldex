@@ -55,6 +55,8 @@ pub(super) async fn suspend_turn_and_shutdown(
                 .ok_or_else(|| {
                     CodexErr::Fatal("accepted root turn suspension had no running task".to_string())
                 })?;
+        // Close admission before a late reply can observe the empty slot during the join.
+        session.shutting_down.cancel();
         task.cancellation_token.cancel();
         (turn_state, task)
     };
@@ -102,8 +104,7 @@ pub(super) async fn suspend_turn_and_shutdown(
         .clear_pending_for_turn_state(turn_state.as_ref())
         .await;
 
-    // The root task has stopped without a terminal event. Fence new starts and stop every
-    // other local session, even if the suspension caller disconnects during cleanup.
+    // The root task has stopped without a terminal event. Stop the rest of the tree even if the suspension caller disconnects during cleanup.
     // The host owns the separate tree-cleanup wait and any persistence-writer fencing.
     session.services.local_agent_runtime.request_shutdown();
 

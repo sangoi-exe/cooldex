@@ -316,12 +316,8 @@ pub(super) enum ActiveTurnShutdown {
 }
 
 pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>, active_turn: ActiveTurnShutdown) {
-    let startup_prewarm = {
-        let mut state = sess.state.lock().await;
-        // Stop admission and take the current warmup together so resume cannot replace it.
-        state.shutting_down = true;
-        state.take_session_startup_prewarm()
-    };
+    sess.shutting_down.cancel();
+    let startup_prewarm = sess.state.lock().await.take_session_startup_prewarm();
     if let Some(startup_prewarm) = startup_prewarm {
         startup_prewarm.abort().await;
     }
@@ -482,7 +478,7 @@ pub(super) async fn submission_loop(sess: Arc<Session>, rx_sub: Receiver<Submiss
                     Ok(true) => {
                         sess.input_queue.notify_mailbox();
                         if sess.features.enabled(Feature::WakeOnAgentMessages)
-                            || sess.input_queue.has_terminal_error_mailbox_items().await
+                            || sess.has_terminal_error_mailbox_items().await
                             || sess.has_outstanding_durable_sleep()
                         {
                             sess.maybe_start_turn_for_pending_work().await;

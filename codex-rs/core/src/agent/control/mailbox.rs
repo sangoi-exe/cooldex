@@ -56,6 +56,20 @@ impl Mailboxes {
         Ok(())
     }
 
+    pub(super) fn has_terminal_error(&self, agent: ThreadId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|mailboxes| mailboxes.get(&agent))
+            .is_some_and(|mailbox| {
+                mailbox
+                    .pending
+                    .iter()
+                    .any(|mail| mail.communication.terminal_error_wake)
+            })
+    }
+
     pub(super) fn take(&self, agent: ThreadId) -> Vec<PendingAgentMessage> {
         let mut mailboxes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(mailbox) = mailboxes

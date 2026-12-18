@@ -280,11 +280,10 @@ impl InputQueue {
                 .is_some_and(|(_, _, updates)| *updates.borrow())
     }
 
-    // Merge-safety anchor: inspect the actual controller envelopes, not its presence-only watch, so unloaded terminal-error mail retains its transient eligibility.
-    pub(crate) async fn has_terminal_error_mailbox_items(&self) -> bool {
-        let mut pending = self.mailbox_pending_mails.lock().await;
-        self.read_mailbox(&mut pending);
-        pending
+    pub(crate) async fn has_loaded_terminal_error_mail(&self) -> bool {
+        self.mailbox_pending_mails
+            .lock()
+            .await
             .iter()
             .any(|mail| mail.communication.terminal_error_wake)
     }
@@ -329,9 +328,8 @@ impl InputQueue {
 
     // Merge-safety anchor: startup preparation projects options without consuming original envelopes; task registration or a still-current rejected admission claims them.
     pub(crate) async fn mailbox_start_options(&self) -> Option<TurnStartOptions> {
-        let mut pending = self.mailbox_pending_mails.lock().await;
-        self.read_mailbox(&mut pending);
-        mailbox_start_options(pending.iter())
+        // Controller mail is queue-only and has no start options.
+        mailbox_start_options(self.mailbox_pending_mails.lock().await.iter())
     }
 
     pub(crate) async fn drain_mailbox_input_items(&self) -> (Vec<TurnInput>, TurnStartOptions) {
@@ -984,14 +982,14 @@ mod tests {
         input_queue
             .enqueue_mailbox_communication(mail_one.clone().into(), Default::default())
             .await;
-        assert!(!input_queue.has_terminal_error_mailbox_items().await);
+        assert!(!input_queue.has_loaded_terminal_error_mail().await);
         input_queue
             .enqueue_mailbox_communication(
                 crate::PendingAgentMessage::new(mail_two.clone(), None, true),
                 Default::default(),
             )
             .await;
-        assert!(input_queue.has_terminal_error_mailbox_items().await);
+        assert!(input_queue.has_loaded_terminal_error_mail().await);
 
         let (drained, _) = input_queue.drain_mailbox_input_items().await;
         assert!(
@@ -1005,7 +1003,7 @@ mod tests {
             ]
         );
         assert!(!input_queue.has_pending_mailbox_items().await);
-        assert!(!input_queue.has_terminal_error_mailbox_items().await);
+        assert!(!input_queue.has_loaded_terminal_error_mail().await);
     }
 
     #[tokio::test]

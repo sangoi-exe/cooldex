@@ -6902,7 +6902,6 @@ async fn multi_agent_v2_terminal_outcome_preserves_queue_only_wake_eligibility(
         assert_eq!(
             parent_thread
                 .session
-                .input_queue
                 .has_terminal_error_mailbox_items()
                 .await,
             terminal_error_wake,
@@ -6925,7 +6924,30 @@ async fn multi_agent_v2_terminal_outcome_preserves_queue_only_wake_eligibility(
     } else {
         assert!(*mailbox_updates.borrow());
         assert!(harness.manager.get_thread(parent_thread_id).await.is_err());
-        let pending = harness.control.take_mailbox(parent_thread_id);
+        let reader = crate::session::tests::make_session_with_controller(
+            parent_thread_id,
+            harness.control.clone(),
+        )
+        .await;
+        assert_eq!(
+            reader
+                .reserve_pending_work_turn("unloaded-wake")
+                .await
+                .is_some(),
+            terminal_error_wake
+        );
+        assert!(reader.input_queue.mailbox_start_options().await.is_none());
+        assert!(
+            *mailbox_updates.borrow(),
+            "admission must not claim retained mail"
+        );
+        let pending = reader
+            .input_queue
+            .drain_mailbox()
+            .await
+            .into_iter()
+            .map(|mail| mail.communication)
+            .collect::<Vec<_>>();
         assert!(!*mailbox_updates.borrow());
         assert!(harness.control.take_mailbox(parent_thread_id).is_empty());
         pending

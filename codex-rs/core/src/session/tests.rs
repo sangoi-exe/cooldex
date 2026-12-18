@@ -7447,6 +7447,26 @@ async fn responses_metadata_uses_selected_harness_analytics_client() {
     }
 }
 
+/// Build a reader for retained mail without a submission loop racing the admission checks.
+pub(crate) async fn make_session_with_controller(
+    thread_id: ThreadId,
+    control: LocalAgentControl,
+) -> Session {
+    let (mut session, _) = make_session_and_context().await;
+    session.thread_id = thread_id;
+    session
+        .features
+        .disable(Feature::WakeOnAgentMessages)
+        .expect("disable ordinary wakes");
+    session.services.local_agent_runtime = control.runtime.clone();
+    session.services.agent_control = Arc::new(control);
+    session.input_queue = super::input_queue::InputQueue::with_controller(
+        thread_id,
+        Arc::clone(&session.services.agent_control),
+    );
+    session
+}
+
 // todo: use online model info
 pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     let (tx_event, _rx_event) = async_channel::unbounded();
@@ -7699,6 +7719,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         mcp_prewarm_task: std::sync::Mutex::new(None),
         conversation: Arc::new(RealtimeConversationManager::new()),
         realtime_history: None,
+        shutting_down: CancellationToken::new(),
         active_turn: Mutex::new(None),
         pending_user_message_admissions: Default::default(),
         async_hook_results,
@@ -10289,6 +10310,7 @@ where
         mcp_prewarm_task: std::sync::Mutex::new(None),
         conversation: Arc::new(RealtimeConversationManager::new()),
         realtime_history: None,
+        shutting_down: CancellationToken::new(),
         active_turn: Mutex::new(None),
         pending_user_message_admissions: Default::default(),
         async_hook_results,
@@ -13908,7 +13930,7 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
         .expect("settings fence completed")
         .expect("settings reply delivered")
         .expect("default settings accepted");
-    assert!(session.input_queue.has_terminal_error_mailbox_items().await);
+    assert!(session.has_terminal_error_mailbox_items().await);
     assert!(!session.input_queue.has_trigger_turn_mailbox_items().await);
     assert!(futures::poll!(held_task_done.as_mut()).is_pending());
 
@@ -14027,35 +14049,35 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
     );
 }
 
-#[tokio::test]
-async fn replacement_during_before_task_registration_preserves_terminal_error_mail() {
-    struct BeforeRegistrationGate {
-        turn_id: String,
-        block_next: std::sync::atomic::AtomicBool,
-        entered: Notify,
-        release: Notify,
-    }
+struct BeforeRegistrationGate {
+    turn_id: String,
+    block_next: std::sync::atomic::AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
 
-    impl codex_extension_api::TurnLifecycleContributor for BeforeRegistrationGate {
-        fn on_turn_start<'a>(
-            &'a self,
-            input: codex_extension_api::TurnStartInput<'a>,
-        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
-            Box::pin(async move {
-                if input.turn_id == self.turn_id.as_str()
-                    && self
-                        .block_next
-                        .swap(false, std::sync::atomic::Ordering::SeqCst)
-                {
-                    self.entered.notify_one();
-                    self.release.notified().await;
-                }
-            })
-        }
+impl codex_extension_api::TurnLifecycleContributor for BeforeRegistrationGate {
+    fn on_turn_start<'a>(
+        &'a self,
+        input: codex_extension_api::TurnStartInput<'a>,
+    ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if input.turn_id == self.turn_id.as_str()
+                && self
+                    .block_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        })
     }
+}
 
-    let (mut session, turn) = make_session_and_context().await;
-    let turn = Arc::new(turn);
+fn gate_before_registration(
+    session: &mut Session,
+    turn: &TurnContext,
+) -> Arc<BeforeRegistrationGate> {
     let gate = Arc::new(BeforeRegistrationGate {
         turn_id: turn.sub_id.clone(),
         block_next: std::sync::atomic::AtomicBool::new(true),
@@ -14065,6 +14087,113 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
     builder.turn_lifecycle_contributor(gate.clone());
     session.services.extensions = Arc::new(builder.build());
+    gate
+}
+
+#[tokio::test]
+async fn shutdown_during_registration_never_reports_a_started_user_turn() {
+    let (mut session, turn) = make_session_and_context().await;
+    let gate = gate_before_registration(&mut session, &turn);
+    let session = Arc::new(session);
+    let start = super::turn_input::handle(
+        &session,
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "new user input".into(),
+            text_elements: Vec::new(),
+        }]),
+        TurnInputMode::StartOrSteer,
+        turn.sub_id,
+    );
+    tokio::pin!(start);
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        result = &mut start => panic!("start completed before the registration gate: {result:?}"),
+    }
+    session.shutting_down.cancel();
+    gate.release.notify_one();
+    assert_eq!(
+        start.await.expect("turn submission"),
+        TurnInputSubmission::NotSubmitted {
+            reason: codex_protocol::turn_input::NotSubmittedReason::ServerDraining,
+        }
+    );
+}
+
+#[tokio::test]
+async fn shutdown_during_before_task_registration_preserves_pending_wake() {
+    let (mut session, turn) = make_session_and_context().await;
+    let gate = gate_before_registration(&mut session, &turn);
+    let session = Arc::new(session);
+    let communication = InterAgentCommunication::new(
+        AgentPath::root().join("worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        "pending wake".into(),
+        /*trigger_turn*/ true,
+    );
+    session
+        .input_queue
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
+        .await;
+    let (reservation, _) = session
+        .reserve_pending_work_turn(&turn.sub_id)
+        .await
+        .expect("pending work reserved");
+    let start = session.start_task(
+        Arc::new(turn),
+        Vec::new(),
+        HeldStepTask {
+            kind: TaskKind::Regular,
+            finish: Arc::new(Notify::new()),
+        },
+        Some(Arc::clone(&reservation)),
+    );
+    tokio::pin!(start);
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        result = &mut start => panic!("start completed before the registration gate: {result}"),
+    }
+
+    // Hold retirement open so shutdown cannot remove the reservation.
+    let shutdown = super::handlers::shutdown_session_runtime(
+        &session,
+        super::handlers::ActiveTurnShutdown::Abort,
+    );
+    tokio::pin!(shutdown);
+    let persistence = session.acquire_thread_settings_persistence().await;
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+    drop(persistence);
+    assert!(
+        session
+            .pending_work_turn_configuration(&reservation)
+            .await
+            .is_none()
+    );
+    gate.release.notify_one();
+    assert!(!start.await);
+    assert!(
+        session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .task()
+            .is_none()
+    );
+    shutdown.await;
+    assert!(session.active_turn.lock().await.is_none());
+    assert_eq!(
+        session.input_queue.drain_mailbox_input_items().await.0,
+        vec![TurnInput::InterAgentCommunication(communication.into())]
+    );
+}
+
+#[tokio::test]
+async fn replacement_during_before_task_registration_preserves_terminal_error_mail() {
+    let (mut session, turn) = make_session_and_context().await;
+    let turn = Arc::new(turn);
+    let gate = gate_before_registration(&mut session, &turn);
     let session = Arc::new(session);
     let communication = InterAgentCommunication::new(
         AgentPath::root()
@@ -14103,7 +14232,7 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
         "a reserved start cannot recreate an absent slot"
     );
     assert!(session.active_turn.lock().await.is_none());
-    assert!(session.input_queue.has_terminal_error_mailbox_items().await);
+    assert!(session.has_terminal_error_mailbox_items().await);
 
     let reservation = session
         .reserve_turn_start(&turn.sub_id)
@@ -14844,6 +14973,7 @@ async fn terminal_finalization_rejects_direct_interruption_and_suspension() {
         .expect("terminal finalization should not fail suspension admission"),
         codex_protocol::turn_input::SuspendTurnOutcome::NotActive
     );
+    assert!(!session.shutting_down.is_cancelled());
     assert_eq!(
         active_task_id(session.as_ref()).await,
         Some(turn_context.sub_id.clone())

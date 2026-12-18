@@ -296,17 +296,20 @@ impl Session {
         turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
         task: T,
-    ) {
+    ) -> bool {
+        if self.shutting_down.is_cancelled() {
+            return false;
+        }
         self.abort_all_tasks(TurnAbortReason::Replaced).await;
         self.clear_connector_selection().await;
-        let _ = self.start_task(turn_context, input, task, None).await;
+        self.start_task(turn_context, input, task, None).await
     }
 
     /// Reserves the sole ActiveTurn owner before asynchronous turn preparation. The reservation
     /// is bound to the future turn ID and must be cleared on every rejected admission path.
     pub(crate) async fn reserve_turn_start(&self, turn_id: &str) -> Option<Arc<Mutex<TurnState>>> {
         let mut active = self.active_turn.lock().await;
-        if active.is_some() {
+        if self.shutting_down.is_cancelled() || active.is_some() {
             return None;
         }
         let turn = ActiveTurn::reserve(turn_id.to_string());
@@ -327,7 +330,7 @@ impl Session {
     }
 
     /// `Some` admits only the captured unopened reservation without recreating it; `None` may create or reuse a matching slot.
-    /// A false result means no matching unopened reservation remains at the admission check.
+    /// A false result means admission closed or no matching unopened reservation remains.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "record the started turn atomically with task registration"
@@ -341,6 +344,9 @@ impl Session {
     ) -> bool {
         let turn_state = {
             let mut active = self.active_turn.lock().await;
+            if self.shutting_down.is_cancelled() {
+                return false;
+            }
             match active.as_mut() {
                 Some(turn)
                     if turn.reserved_turn_id() == Some(turn_context.sub_id.as_str())
@@ -402,7 +408,10 @@ impl Session {
         .await;
 
         let mut active = self.active_turn.lock().await;
-        // Merge-safety anchor: task registration requires the same unopened reservation after asynchronous lifecycle work; upstream agent admission must not recreate a retired slot.
+        // Merge-safety anchor: lifecycle work can outlive shutdown or replacement. Claim mail only while the same reservation still admits registration.
+        if self.shutting_down.is_cancelled() {
+            return false;
+        }
         let Some(turn) = active
             .as_mut()
             .filter(|turn| turn.matches_reservation(&turn_context.sub_id, &turn_state))
@@ -643,9 +652,10 @@ impl Session {
             }) => {
                 let input = {
                     let active = self.active_turn.lock().await;
-                    if let Some(turn) = active
-                        .as_ref()
-                        .filter(|turn| turn.matches_reservation(&sub_id, &turn_state))
+                    if !self.shutting_down.is_cancelled()
+                        && let Some(turn) = active
+                            .as_ref()
+                            .filter(|turn| turn.matches_reservation(&sub_id, &turn_state))
                     {
                         let mut input = self
                             .input_queue

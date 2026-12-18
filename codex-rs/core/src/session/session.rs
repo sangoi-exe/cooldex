@@ -100,6 +100,8 @@ pub(crate) struct Session {
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
     pub(crate) realtime_history: Option<Mutex<crate::realtime_history::RealtimeHistoryState>>,
+    /// A session can be evicted while its agent tree stays live.
+    pub(crate) shutting_down: CancellationToken,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
     pub(crate) pending_user_message_admissions:
         crate::user_message_admission::PendingUserMessageAdmissions,
@@ -2280,6 +2282,7 @@ impl Session {
                     .live_thread
                     .is_some()
                     .then(|| Mutex::new(Default::default())),
+                shutting_down: CancellationToken::new(),
                 active_turn: Mutex::new(None),
                 pending_user_message_admissions: Default::default(),
                 async_hook_results,

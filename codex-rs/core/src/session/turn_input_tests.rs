@@ -1471,6 +1471,144 @@ fn spawned_child_source() -> SessionSource {
     })
 }
 
+async fn assert_late_wake_stays_queued(session: &Arc<Session>) {
+    let communication = InterAgentCommunication::new(
+        AgentPath::root().join("worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        "late reply".into(),
+        /*trigger_turn*/ false,
+    );
+    crate::session::handlers::inter_agent_communication(
+        session,
+        "late-wake".into(),
+        crate::PendingAgentMessage::new(communication.clone(), None, true),
+        Default::default(),
+    )
+    .await;
+    assert!(session.active_turn.lock().await.is_none());
+    assert!(
+        session
+            .reserve_turn_start("late-idle-start")
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        session.input_queue.drain_mailbox_input_items().await.0,
+        vec![TurnInput::InterAgentCommunication(communication.into())],
+    );
+}
+
+#[tokio::test]
+async fn suspension_prevents_a_wake_while_joining_the_worker() {
+    let (mut session, turn, _events) = make_session_and_context_with_rx().await;
+    crate::session::tests::attach_thread_persistence(Arc::get_mut(&mut session).unwrap()).await;
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let cancel = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .task()
+        .unwrap()
+        .cancellation_token
+        .clone();
+    let suspension =
+        crate::session::turn_suspension::suspend_turn_and_shutdown(&session, "suspend".into());
+    tokio::pin!(suspension);
+    // On the current-thread runtime the worker cannot finish during this poll.
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        result = &mut suspension => panic!("suspension ended before joining the worker: {result:?}"),
+    }
+    assert_late_wake_stays_queued(&session).await;
+    assert_eq!(
+        suspension.await.unwrap(),
+        codex_protocol::turn_input::SuspendTurnOutcome::Suspended {
+            turn_id: turn.sub_id.clone()
+        }
+    );
+}
+
+#[tokio::test]
+async fn failed_suspension_preflight_keeps_admission_open() {
+    let (session, turn, _events) = make_session_and_context_with_rx().await;
+    session
+        .spawn_task(
+            turn,
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    // The fixture has no persistence writer.
+    assert!(
+        crate::session::turn_suspension::suspend_turn_and_shutdown(&session, "suspend".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        session
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .installed_task()
+            .is_some()
+    );
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    assert!(
+        session
+            .reserve_turn_start("after-failed-suspension")
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn shutdown_rejects_late_idle_starts_and_wakes() {
+    let (session, _, _events) = make_session_and_context_with_rx().await;
+    crate::session::handlers::shutdown_session_runtime(
+        &session,
+        crate::session::handlers::ActiveTurnShutdown::Abort,
+    )
+    .await;
+    assert_late_wake_stays_queued(&session).await;
+    for mode in [TurnInputMode::StartIfIdle, TurnInputMode::StartOrSteer] {
+        let result = handle(
+            &session,
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "late user".into(),
+                text_elements: Vec::new(),
+            }]),
+            mode,
+            "late-user".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            TurnInputSubmission::NotSubmitted {
+                reason: NotSubmittedReason::ServerDraining
+            }
+        );
+    }
+}
+
 /// Terminal errors bypass only the ordinary message-wake flag, not admission guards.
 #[test_case(SessionSource::Exec, true, true, false, false, false; "interrupted_root")]
 #[test_case(SessionSource::Exec, false, true, false, false, true; "ordinary_wake_enabled")]
@@ -1555,7 +1693,7 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
         session.input_queue.drain_mailbox_input_items().await.0,
         vec![TurnInput::InterAgentCommunication(communication.into())]
     );
-    assert!(!session.input_queue.has_terminal_error_mailbox_items().await);
+    assert!(!session.has_terminal_error_mailbox_items().await);
 }
 
 #[tokio::test]
@@ -1594,7 +1732,7 @@ async fn interrupted_terminal_error_wake_revalidates_before_consumption() {
             .is_none()
     );
     assert!(session.active_turn.lock().await.is_none());
-    assert!(session.input_queue.has_terminal_error_mailbox_items().await);
+    assert!(session.has_terminal_error_mailbox_items().await);
     session.maybe_start_turn_for_pending_work().await;
     assert!(session.active_turn.lock().await.is_none());
 
