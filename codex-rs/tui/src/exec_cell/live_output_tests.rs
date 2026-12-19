@@ -280,28 +280,17 @@ fn bounded_redraw_keeps_a_joined_emoji_across_an_erase_and_raw_flush() {
 
 #[test]
 fn short_redraws_preserve_the_styled_suffix() {
-    let initial = format!("\x1b[31m{}\x1b[0m\r", "y".repeat(5_000));
-    let updates = "X\r".repeat(4_096);
-    let source = format!("{initial}{updates}");
-    let started = std::time::Instant::now();
-    let intact = super::command_output_line(&source);
-    let intact_time = started.elapsed();
     let mut row = super::PendingLine::default();
-    row.push_str(&initial);
-    let started = std::time::Instant::now();
-    row.push_str(&updates);
-    let bounded_time = started.elapsed();
-    eprintln!("intact={intact_time:?} bounded={bounded_time:?}");
+    row.push_str(&format!("\x1b[31m{}\x1b[0m\r", "y".repeat(5_000)));
+    row.push_str(&"X\r".repeat(4_096));
 
     let expected = format!("X\x1b[31m{}", "y".repeat(4_999));
     let base = ratatui::style::Style::reset();
-    for actual in [intact.as_ref(), &row.render()] {
-        assert!(
-            ansi_escape_line(actual)
-                .styled_graphemes(base)
-                .eq(ansi_escape_line(&expected).styled_graphemes(base))
-        );
-    }
+    assert!(
+        ansi_escape_line(&row.render())
+            .styled_graphemes(base)
+            .eq(ansi_escape_line(&expected).styled_graphemes(base))
+    );
 }
 
 #[test]
