@@ -19,11 +19,11 @@ pub enum TurnStartPhase {
 pub struct TurnStartInput<'a> {
     /// Stable host-owned turn identifier.
     pub turn_id: &'a str,
-    /// Effective collaboration mode for this turn.
+    /// The proposed mode during preparation, or the accepted initial mode at admission and regular-task startup.
     pub collaboration_mode: &'a CollaborationMode,
     /// Total token usage snapshot captured when the turn started.
-    /// Present before task registration; absent during regular-task preparation.
-    /// Token-accounting contributors must remain in `BeforeTaskRegistration`.
+    /// Present during reservation preparation and admission; absent during regular-task startup.
+    /// Start token accounting in `on_turn_admitted` so rejected reservations never own usage.
     pub token_usage_at_turn_start: Option<&'a TokenUsage>,
     /// Store scoped to the host session runtime.
     pub session_store: &'a ExtensionData,

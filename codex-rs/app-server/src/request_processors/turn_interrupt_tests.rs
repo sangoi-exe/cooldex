@@ -240,6 +240,7 @@ impl TurnLifecycleContributor for ReservationGate {
     }
 }
 
+// Merge-safety anchor: a live policy refresh can still reject an unopened turn. It must not inherit the deferred goal.
 #[tokio::test]
 async fn rejected_reservation_preserves_deferred_goal_and_never_owns_it() -> anyhow::Result<()> {
     use codex_config::ConfigLayerStack;

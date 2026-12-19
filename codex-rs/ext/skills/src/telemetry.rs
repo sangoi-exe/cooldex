@@ -96,14 +96,27 @@ pub(crate) struct ActiveSkillTurnMetrics(pub(crate) Mutex<Weak<SkillTurnMetrics>
 
 pub(crate) struct SkillTelemetry;
 
+struct SkillTurnStartedAt(Instant);
+
 impl TurnLifecycleContributor for SkillTelemetry {
     fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            input.turn_store.insert(SkillTurnStartedAt(Instant::now()));
+        })
+    }
+
+    // Merge-safety anchor: time preparation, but publish attribution only after admission revalidates the initial model settings.
+    fn on_turn_admitted<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let started_at = input
+                .turn_store
+                .remove::<SkillTurnStartedAt>()
+                .expect("skill telemetry must start before admission")
+                .0;
             let reasoning_effort = input
                 .collaboration_mode
                 .reasoning_effort()
                 .or_else(|| {
-                    // Merge-safety anchor: registration precedes thread settings publication. Use the model selected for this turn.
                     input
                         .turn_store
                         .get::<ModelInfo>()
@@ -119,7 +132,7 @@ impl TurnLifecycleContributor for SkillTelemetry {
                     .map(|metadata| metadata.as_ref().clone()),
                 model_slug: sanitize_metric_tag_value(input.collaboration_mode.model()),
                 reasoning_effort,
-                started_at: Instant::now(),
+                started_at,
                 usage: Mutex::new(Some(TurnUsage::default())),
             });
             if let Some(turn) = input.turn_store.get::<SkillTurnMetrics>() {

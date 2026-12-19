@@ -28,6 +28,7 @@ use crate::context::GuardianSenderMessages;
 use crate::state::ActiveTurn;
 use crate::state::AdditionalContextFormat;
 use crate::state::TurnState;
+use crate::tasks::AdmittedTurn;
 use crate::tasks::RegularTask;
 use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
@@ -46,7 +47,6 @@ use codex_protocol::protocol::NonSteerableTurnKind;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
-use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::turn_input::AnnotatedResponseItem;
 use codex_protocol::turn_input::NotSubmittedReason;
@@ -61,7 +61,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 #[path = "turn_input_agent.rs"]
@@ -238,7 +237,7 @@ impl PreparedTurnInputSettings {
             context,
             reservation,
             token_usage,
-            _permit: permit,
+            permit,
         }))
     }
 
@@ -254,19 +253,7 @@ impl PreparedTurnInputSettings {
     }
 }
 
-/// Keep the settings and retirement fence until the accepted task owns the slot.
-struct AdmittedTurn<'a> {
-    context: Arc<TurnContext>,
-    reservation: Arc<Mutex<TurnState>>,
-    token_usage: TokenUsage,
-    _permit: SemaphorePermit<'a>,
-}
-
 impl AdmittedTurn<'_> {
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "mail transfer and installation must share the accepted reservation"
-    )]
     async fn install(
         self,
         session: &Arc<Session>,
@@ -296,19 +283,8 @@ impl AdmittedTurn<'_> {
         session.prepare_task_start(&self.context).await;
         let turn_id = self.context.sub_id.clone();
         let root_turn_id = self.context.root_turn_id();
-        let mut active = session.active_turn.lock().await;
-        let turn = active
-            .as_mut()
-            .filter(|turn| turn.matches_reservation(&turn_id, &self.reservation))
-            .expect("the persistence permit protects the admitted reservation");
         session
-            .install_task(
-                turn,
-                self.context,
-                task_input,
-                RegularTask::new(),
-                self.token_usage,
-            )
+            .install_task(self, task_input, RegularTask::new())
             .await;
         TurnInputSubmission::Started {
             turn_id,

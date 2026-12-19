@@ -43,6 +43,7 @@ use codex_extension_api::ToolCallSource;
 use codex_extension_api::ToolPayload;
 use codex_extension_api::TurnInputContext;
 use codex_extension_api::TurnStartInput;
+use codex_extension_api::TurnStartPhase;
 use codex_extension_api::WorldStateContributionInput;
 use codex_extension_api::WorldStateSectionContribution;
 use codex_models_manager::model_info::model_info_from_slug;
@@ -289,17 +290,28 @@ async fn start_registered_turn(
             developer_instructions: None,
         },
     };
-    for contributor in registry.turn_lifecycle_contributors() {
-        contributor
-            .on_turn_start(TurnStartInput {
-                turn_id,
-                collaboration_mode: &mode,
-                token_usage_at_turn_start: None,
-                session_store,
-                thread_store,
-                turn_store: &turn_store,
-            })
-            .await;
+    let baseline = codex_protocol::protocol::TokenUsage::default();
+    let input = |token_usage_at_turn_start| TurnStartInput {
+        turn_id,
+        collaboration_mode: &mode,
+        token_usage_at_turn_start,
+        session_store,
+        thread_store,
+        turn_store: &turn_store,
+    };
+    let contributors = registry.turn_lifecycle_contributors();
+    for contributor in contributors {
+        if contributor.turn_start_phase(thread_store) == TurnStartPhase::BeforeTaskRegistration {
+            contributor.on_turn_start(input(Some(&baseline))).await;
+        }
+    }
+    for contributor in contributors {
+        contributor.on_turn_admitted(input(Some(&baseline))).await;
+    }
+    for contributor in contributors {
+        if contributor.turn_start_phase(thread_store) == TurnStartPhase::RegularTaskStart {
+            contributor.on_turn_start(input(None)).await;
+        }
     }
 }
 

@@ -276,7 +276,7 @@ async fn create_goal_resets_baseline_before_turn_stop_accounting() -> anyhow::Re
     // A missing baseline must not panic or seed accounting with invented token usage.
     for contributor in harness.registry.turn_lifecycle_contributors() {
         contributor
-            .on_turn_start(TurnStartInput {
+            .on_turn_admitted(TurnStartInput {
                 turn_id: "missing-baseline",
                 collaboration_mode: &default_collaboration_mode(),
                 token_usage_at_turn_start: None,
@@ -1788,7 +1788,7 @@ impl GoalExtensionHarness {
         let collaboration_mode = default_collaboration_mode();
         for contributor in self.registry.turn_lifecycle_contributors() {
             contributor
-                .on_turn_start(TurnStartInput {
+                .on_turn_admitted(TurnStartInput {
                     turn_id,
                     collaboration_mode: &collaboration_mode,
                     token_usage_at_turn_start: Some(usage),

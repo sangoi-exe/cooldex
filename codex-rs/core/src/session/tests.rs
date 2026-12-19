@@ -3912,8 +3912,10 @@ async fn record_token_usage_info_notifies_extension_contributors(
     );
 }
 
+#[test_case(TaskKind::Regular; "regular")]
+#[test_case(TaskKind::Compact; "compact")]
 #[tokio::test]
-async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
+async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline(kind: TaskKind) {
     struct SessionTurnStartMarker;
     struct ThreadTurnStartMarker;
 
@@ -3929,8 +3931,10 @@ async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
         saw_thread_store: bool,
     }
 
+    #[derive(Default)]
     struct TurnStartRecorder {
-        records: Arc<std::sync::Mutex<Vec<RecordedTurnStart>>>,
+        records: std::sync::Mutex<Vec<RecordedTurnStart>>,
+        admitted: std::sync::OnceLock<(String, TokenUsage)>,
     }
 
     impl codex_extension_api::TurnLifecycleContributor for TurnStartRecorder {
@@ -3960,14 +3964,23 @@ async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
                     });
             })
         }
+
+        fn on_turn_admitted<'a>(
+            &'a self,
+            input: codex_extension_api::TurnStartInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            let usage = input.token_usage_at_turn_start.expect("admitted baseline");
+            self.admitted
+                .set((input.turn_id.to_owned(), usage.clone()))
+                .expect("only one admission");
+            Box::pin(std::future::ready(()))
+        }
     }
 
     let (mut session, turn_context) = make_session_and_context().await;
-    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = Arc::new(TurnStartRecorder::default());
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
-    builder.turn_lifecycle_contributor(Arc::new(TurnStartRecorder {
-        records: Arc::clone(&records),
-    }));
+    builder.turn_lifecycle_contributor(recorder.clone());
     session.services.extensions = Arc::new(builder.build());
     session
         .services
@@ -3995,7 +4008,7 @@ async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
         turn_level_id: turn_context.sub_id.clone(),
         turn_id: turn_context.sub_id.clone(),
         collaboration_mode: turn_context.collaboration_mode(),
-        token_usage_at_turn_start: Some(token_usage_at_turn_start),
+        token_usage_at_turn_start: Some(token_usage_at_turn_start.clone()),
         saw_session_store: true,
         saw_thread_store: true,
     };
@@ -4005,14 +4018,19 @@ async fn turn_start_lifecycle_exposes_turn_metadata_and_token_baseline() {
         Arc::new(turn_context),
         Vec::new(),
         NeverEndingTask {
-            kind: TaskKind::Regular,
+            kind,
             listen_to_cancellation_token: true,
         },
     )
     .await;
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 
-    let actual = records
+    assert_eq!(
+        recorder.admitted.get(),
+        Some(&(expected.turn_id.clone(), token_usage_at_turn_start))
+    );
+    let actual = recorder
+        .records
         .lock()
         .expect("turn start records lock")
         .drain(..)
@@ -14102,6 +14120,143 @@ fn gate_before_registration(
     builder.turn_lifecycle_contributor(gate.clone());
     session.services.extensions = Arc::new(builder.build());
     gate
+}
+
+#[tokio::test]
+async fn skill_metrics_use_effort_accepted_after_catalog_refresh() {
+    use codex_protocol::openai_models::ReasoningEffortPreset;
+    use codex_protocol::protocol::SkillScope;
+    use codex_skills::SkillMetadata;
+    use codex_skills_extension::SkillsExtensionConfig;
+
+    let (mut session, turn, _rx) = make_session_and_context_with_rx().await;
+    let metrics = MetricsClient::new(
+        MetricsConfig::in_memory(
+            "test",
+            "codex-core",
+            env!("CARGO_PKG_VERSION"),
+            InMemoryMetricExporter::default(),
+        )
+        .with_runtime_reader(),
+    )
+    .expect("in-memory metrics client");
+    let mut model = turn.model_info().model.as_ref().clone();
+    model.slug = session.collaboration_mode().await.settings.model;
+    let (models, lookup) = GatedModelsManager::new(vec![model.clone()], &model.slug);
+    lookup.release();
+    let host = Arc::get_mut(&mut session).expect("unique session");
+    let gate = gate_before_registration(host, &turn);
+    let services = &mut host.services;
+    services.models_manager = models.clone();
+    services.session_telemetry = services
+        .session_telemetry
+        .clone()
+        .with_metrics(metrics.clone());
+    let mut registry = services.extensions.to_builder();
+    codex_skills_extension::install(&mut registry, |_| SkillsExtensionConfig {
+        include_instructions: true,
+        catalog_deltas_enabled: false,
+        omit_descriptions: false,
+        max_context_tokens: None,
+        bundled_skills_enabled: false,
+        cloud_skill_enabled: false,
+        skill_config_rules: Default::default(),
+        shadow_selection_enabled: false,
+    });
+    services.extensions = Arc::new(registry.build());
+    for contributor in services.extensions.thread_lifecycle_contributors() {
+        contributor
+            .on_thread_start(codex_extension_api::ThreadStartInput {
+                config: &turn.config,
+                session_source: &turn.session_source,
+                persistent_thread_state_available: false,
+                environments: &[],
+                mcp_resource_client: None,
+                extension_metrics: Some(super::extension_metrics::from_session_telemetry(
+                    services.session_telemetry.clone(),
+                )),
+                session_store: &services.session_extension_data,
+                thread_store: &services.thread_extension_data,
+            })
+            .await;
+    }
+
+    let start = super::turn_input::handle(
+        &session,
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "use the demo skill".into(),
+            text_elements: vec![],
+        }])
+        .with_thread_settings(ThreadSettingsOverrides {
+            effort: Some(Some(ReasoningEffortConfig::High)),
+            ..Default::default()
+        }),
+        TurnInputMode::StartOrSteer,
+        turn.sub_id.clone(),
+    );
+    tokio::pin!(start);
+    tokio::select! {
+        () = gate.entered.notified() => {}
+        result = &mut start => panic!("turn skipped preparation: {result:?}"),
+    }
+    // A provider refresh can publish new choices independently of the submission loop.
+    model.supported_reasoning_levels = vec![ReasoningEffortPreset {
+        effort: ReasoningEffortConfig::Low,
+        description: "low".into(),
+    }];
+    models
+        .refreshed_catalog
+        .set(Arc::from([model]))
+        .expect("first refresh");
+    gate.release.notify_one();
+    assert!(matches!(
+        start.await.unwrap(),
+        TurnInputSubmission::Started { .. }
+    ));
+    let (accepted, _, _) = session
+        .active_turn_context_and_settings()
+        .await
+        .expect("installed turn");
+    assert_eq!(
+        accepted.reasoning_effort(),
+        Some(&ReasoningEffortConfig::Low)
+    );
+
+    let skills = [SkillMetadata {
+        name: "demo".into(),
+        description: "demo".into(),
+        short_description: None,
+        interface: None,
+        dependencies: None,
+        policy: None,
+        path_to_skills_md: PathUri::from_abs_path(&accepted.config.cwd.join("demo/SKILL.md")),
+        scope: SkillScope::User,
+        plugin_id: Some("demo".into()),
+        remote_plugin_id: None,
+    }];
+    let tracking = codex_analytics::build_track_events_context(
+        accepted.model_info().slug.clone(),
+        session.thread_id.to_string(),
+        accepted.sub_id.clone(),
+        accepted.originator.clone(),
+        Some(accepted.turn_metadata_state.clone()),
+    );
+    crate::skills::emit_explicit_skill_invocations(&session, &accepted, &skills, &skills, tracking)
+        .await;
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    let snapshot = metrics.snapshot().expect("skill metrics");
+    let counter = find_metric(&snapshot, "codex.skill.injected");
+    let AggregatedMetrics::U64(MetricData::Sum(sum)) = counter.data() else {
+        panic!("expected injection counter");
+    };
+    let point = sum.data_points().next().expect("injection sample");
+    let effort = point
+        .attributes()
+        .find(|tag| tag.key.as_str() == "reasoning_effort")
+        .expect("injection effort");
+    let duration = single_histogram_attributes(&snapshot, "codex.skill.turn.duration_seconds");
+    assert_eq!(effort.value.as_str(), "low");
+    assert_eq!(duration["reasoning_effort"], "low");
 }
 
 #[test_case(TurnInputMode::StartOrSteer, false; "shutdown during fresh start")]

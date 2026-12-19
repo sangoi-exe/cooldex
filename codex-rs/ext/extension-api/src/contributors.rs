@@ -223,6 +223,7 @@ pub trait TurnLifecycleContributor: Send + Sync {
     }
 
     /// Called once in the selected phase, before task-specific work begins.
+    /// Before registration the settings are provisional and the reservation can still be rejected. Keep preparation effects local to the turn.
     /// Regular-task preparation may be cancelled before this callback completes;
     /// stop and abort callbacks must tolerate missing or partial initialization.
     fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
@@ -230,6 +231,13 @@ pub trait TurnLifecycleContributor: Send + Sync {
             let _self = self;
             let _input = input;
         })
+    }
+
+    // Merge-safety anchor: admission, not preparation, owns durable turn-start effects and attribution to accepted settings.
+    /// Called once for every accepted task before installation, with its initial settings and original token baseline.
+    /// The host fences retirement until installation. Do not submit work, retire the turn or acquire settings persistence here.
+    fn on_turn_admitted<'a>(&'a self, _input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(std::future::ready(()))
     }
 
     /// Refreshes catalogs before a step; returns true when MCP needs rebuilding.

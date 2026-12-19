@@ -16,6 +16,7 @@ use futures::future::BoxFuture;
 use tokio::select;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::SemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
@@ -81,6 +82,14 @@ const TASK_COMPACT_METRIC: &str = "codex.task.compact";
 static ACTIVE_TURNS: Gauge = Gauge::new("core.turns.active");
 
 pub(crate) type SessionTaskResult = CodexResult<Option<regular::RegularTaskOutput>>;
+
+/// Keep the settings and retirement fence until the accepted task owns the slot.
+pub(crate) struct AdmittedTurn<'a> {
+    pub(crate) context: Arc<TurnContext>,
+    pub(crate) reservation: Arc<Mutex<TurnState>>,
+    pub(crate) token_usage: TokenUsage,
+    pub(crate) permit: SemaphorePermit<'a>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InterruptedTurnHistoryMarker {
@@ -335,10 +344,6 @@ impl Session {
 
     /// `Some` admits only the captured unopened reservation without recreating it; `None` may create or reuse a matching slot.
     /// A false result means admission closed or no matching unopened reservation remains.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "record the started turn atomically with task registration"
-    )]
     pub(crate) async fn start_task<T: SessionTask>(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
@@ -379,19 +384,29 @@ impl Session {
         )
         .await;
 
-        let mut active = self.active_turn.lock().await;
-        // Merge-safety anchor: lifecycle work can outlive shutdown or replacement. Claim mail only while the same reservation still admits registration.
-        if self.shutting_down.is_cancelled() {
-            return false;
+        // Merge-safety anchor: preparation can outlive shutdown or replacement. Fence retirement only after preparation, before accepting this exact reservation.
+        let permit = self.acquire_thread_settings_persistence().await;
+        {
+            let active = self.active_turn.lock().await;
+            if self.shutting_down.is_cancelled()
+                || !active
+                    .as_ref()
+                    .is_some_and(|turn| turn.matches_reservation(&turn_context.sub_id, &turn_state))
+            {
+                return false;
+            }
         }
-        let Some(turn) = active
-            .as_mut()
-            .filter(|turn| turn.matches_reservation(&turn_context.sub_id, &turn_state))
-        else {
-            return false;
-        };
-        self.install_task(turn, turn_context, input, task, token_usage_at_turn_start)
-            .await;
+        self.install_task(
+            AdmittedTurn {
+                context: turn_context,
+                reservation: turn_state,
+                token_usage: token_usage_at_turn_start,
+                permit,
+            },
+            input,
+            task,
+        )
+        .await;
         true
     }
 
@@ -424,15 +439,30 @@ impl Session {
             .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
     }
 
-    /// The caller holds the matching reservation under the active-turn lock. Admission is final.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "mail transfer and installation must share the accepted reservation"
+    )]
     pub(crate) async fn install_task<T: SessionTask>(
         self: &Arc<Self>,
-        turn: &mut ActiveTurn,
-        turn_context: Arc<TurnContext>,
+        admitted: AdmittedTurn<'_>,
         input: Vec<TurnInput>,
         task: T,
-        token_usage_at_turn_start: TokenUsage,
     ) {
+        let AdmittedTurn {
+            context: turn_context,
+            reservation,
+            token_usage: token_usage_at_turn_start,
+            permit: _permit,
+        } = admitted;
+        // Admission is final. Goal accounting can await SQLite without holding the active slot.
+        self.emit_turn_admitted(&turn_context, &token_usage_at_turn_start)
+            .await;
+        let mut active = self.active_turn.lock().await;
+        let turn = active
+            .as_mut()
+            .filter(|turn| turn.matches_reservation(&turn_context.sub_id, &reservation))
+            .expect("the persistence permit protects the admitted reservation");
         let turn_state = &turn.turn_state;
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();

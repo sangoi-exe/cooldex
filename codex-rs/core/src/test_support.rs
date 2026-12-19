@@ -143,6 +143,7 @@ pub(crate) struct GatedModelsManager {
     inner: StaticModelsManager,
     gated_model: String,
     first_lookup: StdMutex<Option<Arc<ModelLookupGate>>>,
+    pub(crate) refreshed_catalog: std::sync::OnceLock<Arc<[ModelInfo]>>,
 }
 
 #[cfg(test)]
@@ -161,6 +162,7 @@ impl GatedModelsManager {
                 ),
                 gated_model: gated_model.to_owned(),
                 first_lookup: StdMutex::new(Some(Arc::clone(&lookup))),
+                refreshed_catalog: Default::default(),
             }),
             lookup,
         )
@@ -169,6 +171,10 @@ impl GatedModelsManager {
 
 #[cfg(test)]
 impl ModelsManager for GatedModelsManager {
+    fn refreshed_model_catalog(&self) -> Option<Arc<[ModelInfo]>> {
+        self.refreshed_catalog.get().cloned()
+    }
+
     fn model_catalog_with_origins(
         &self,
         strategy: RefreshStrategy,
