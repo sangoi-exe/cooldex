@@ -110,8 +110,7 @@ pub(crate) fn command_output_line(raw: &str) -> Cow<'_, str> {
     if !styled {
         return Cow::Owned(result);
     }
-    // Resolve styles in write order, then apply them in display order. Restore
-    // the final cursor style because bounded previews reuse this row for later CRs.
+    // Resolve styles in write order, then apply them in display order. The visible suffix can have an older style than the final cursor.
     let offsets = fragments.iter().rev().map(|(offset, _)| *offset);
     let mut styles = style_prefixes(&raw, offsets.chain([raw.len()]));
     let cursor = styles.pop().unwrap_or_default();

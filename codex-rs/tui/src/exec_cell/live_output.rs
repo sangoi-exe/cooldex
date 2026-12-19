@@ -8,6 +8,7 @@ use ratatui::style::Style;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use unicode_segmentation::GraphemeCursor;
+use unicode_segmentation::UnicodeSegmentation;
 
 const LIVE_COMMAND_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 const LIVE_COMMAND_OUTPUT_MAX_LINES: usize = 50;
@@ -256,12 +257,15 @@ impl PendingLine {
             }
             raw = &raw[code.len()..];
         }
-        if finish || !raw.ends_with('\x1b') {
-            self.write.append(raw);
-            self.pending.clear();
+        // Merge-safety anchor: an erase can leave room in the head even when the raw buffer is full. Let the next chunk complete the last glyph before sealing the head.
+        // Longer runs already end in the tail, where the next chunk can extend the glyph.
+        let keep = if !finish && raw.len() <= LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES {
+            raw.graphemes(true).next_back().map_or(0, str::len)
         } else {
-            self.pending.drain(..self.pending.len() - raw.len());
-        }
+            0
+        };
+        self.write.append(&raw[..raw.len() - keep]);
+        self.pending.drain(..self.pending.len() - keep);
     }
 
     fn finish_write(&mut self) {
