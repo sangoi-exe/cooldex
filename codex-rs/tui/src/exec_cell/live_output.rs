@@ -173,15 +173,23 @@ impl PendingLine {
             })
     }
 
-    fn push_str(&mut self, text: &str) {
-        // Merge-safety anchor: a CR ends a source write, never an abbreviated preview.
-        for part in text.split_inclusive('\r') {
-            if let Some(write) = part.strip_suffix('\r') {
+    fn push_str(&mut self, mut text: &str) {
+        // Merge-safety anchor: only complete plain writes after a CR share one cursor style.
+        // Project their source together so we crop the older styled suffix just once.
+        while !text.is_empty() {
+            if self.cursor.is_some()
+                && let Some((batch, rest)) = plain_redraw_batch(text)
+            {
+                self.buffer(&command_output_line(batch));
+                text = rest;
+            } else if let Some((write, rest)) = text.split_once('\r') {
                 self.buffer(write);
-                self.finish_write();
+                text = rest;
             } else {
-                self.buffer(part);
+                self.buffer(text);
+                break;
             }
+            self.finish_write();
         }
     }
 
@@ -283,6 +291,22 @@ impl PendingLine {
         self.finish_write();
         self.previous.render(self.redrawn)
     }
+}
+
+fn plain_redraw_batch(text: &str) -> Option<(&str, &str)> {
+    let mut end = 0;
+    for (index, byte) in text
+        .bytes()
+        .take(LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES)
+        .enumerate()
+    {
+        match byte {
+            b'\r' => end = index + 1,
+            b' '..=b'~' => {}
+            _ => break,
+        }
+    }
+    (end > 0).then(|| text.split_at(end))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

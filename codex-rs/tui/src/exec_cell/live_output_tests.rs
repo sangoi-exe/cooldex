@@ -279,6 +279,48 @@ fn bounded_redraw_keeps_a_joined_emoji_across_an_erase_and_raw_flush() {
 }
 
 #[test]
+fn short_redraws_preserve_the_styled_suffix() {
+    let initial = format!("\x1b[31m{}\x1b[0m\r", "y".repeat(5_000));
+    let updates = "X\r".repeat(4_096);
+    let source = format!("{initial}{updates}");
+    let started = std::time::Instant::now();
+    let intact = super::command_output_line(&source);
+    let intact_time = started.elapsed();
+    let mut row = super::PendingLine::default();
+    row.push_str(&initial);
+    let started = std::time::Instant::now();
+    row.push_str(&updates);
+    let bounded_time = started.elapsed();
+    eprintln!("intact={intact_time:?} bounded={bounded_time:?}");
+
+    let expected = format!("X\x1b[31m{}", "y".repeat(4_999));
+    let base = ratatui::style::Style::reset();
+    for actual in [intact.as_ref(), &row.render()] {
+        assert!(
+            ansi_escape_line(actual)
+                .styled_graphemes(base)
+                .eq(ansi_escape_line(&expected).styled_graphemes(base))
+        );
+    }
+}
+
+#[test]
+fn plain_redraws_keep_partial_writes_separate_and_inherit_the_cursor_style() {
+    let mut row = super::PendingLine::default();
+    row.push_str("\x1b[31myyyyyyyy\x1b[32m\r1234");
+    row.push_str("56\rABCD\rXYZ\rQ");
+    row.push_str("!\r");
+
+    let expected = ansi_escape_line("\x1b[32mQ!ZD56\x1b[31myy");
+    let actual = ansi_escape_line(&row.render());
+    let base = ratatui::style::Style::reset();
+    assert_eq!(
+        actual.styled_graphemes(base).collect::<Vec<_>>(),
+        expected.styled_graphemes(base).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn long_redraw_overwrites_columns_before_abbreviating_the_row() {
     let mut output = LiveCommandOutput::default();
     output.push_str(&"x".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));
