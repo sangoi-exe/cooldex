@@ -385,7 +385,14 @@ impl Session {
         .await;
 
         // Merge-safety anchor: preparation can outlive shutdown or replacement. Fence retirement only after preparation, before accepting this exact reservation.
-        let permit = self.acquire_thread_settings_persistence().await;
+        // A closed start must not wait behind the shutdown that will retire its reservation.
+        let Some(permit) = self
+            .shutting_down
+            .run_until_cancelled(self.acquire_thread_settings_persistence())
+            .await
+        else {
+            return false;
+        };
         {
             let active = self.active_turn.lock().await;
             if self.shutting_down.is_cancelled()
