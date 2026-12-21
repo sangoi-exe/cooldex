@@ -436,7 +436,7 @@ mod built_in {
                 (
                     "explorer".to_string(),
                     AgentRoleConfig {
-                        description: Some("Answers focused questions about the codebase. Avoid duplicating completed exploration. For related questions, reuse an existing explorer when its scope and context still fit.".to_string()),
+                        description: Some("Answers focused questions about the codebase. Avoid duplicating completed exploration. If you choose to delegate a related question, you can reuse an explorer whose scope and context still fit.".to_string()),
                         config_file: Some("explorer.toml".to_string().parse().unwrap_or_default()),
                         nickname_candidates: None,
                     }

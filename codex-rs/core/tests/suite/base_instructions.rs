@@ -140,6 +140,13 @@ async fn adaptive_policy_survives_compaction_and_cold_resume_with_custom_base() 
     let first = send_turn(&test, &server, "first turn").await?;
     compact(&test, &server).await?;
     let compacted = send_turn(&test, &server, "after compaction").await?;
+    assert!(
+        compacted
+            .inputs_of_type("compaction")
+            .iter()
+            .any(|item| item["encrypted_content"] == "summary"),
+        "the follow-up must use the installed replacement window"
+    );
     let resumed = builder().restart_with_auto_env(&server, &test).await?;
     let restarted = send_turn(&resumed, &server, "after restart").await?;
 

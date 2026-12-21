@@ -544,6 +544,9 @@ async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match(
         .expect("agent type description");
     assert!(roles.contains("researcher: {\nResearch role\n}"));
     assert!(roles.contains("explorer: {\nAnswers focused questions about the codebase."));
+    assert!(
+        roles.contains("If you choose to delegate a related question, you can reuse an explorer")
+    );
     assert!(roles.contains("worker: {\nImplements features, fixes bugs, and updates tests."));
     assert!(!roles.contains("must be used to ask"));
     assert!(!roles.contains("spawn up multiple explorers in parallel"));
