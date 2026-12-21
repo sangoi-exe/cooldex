@@ -470,8 +470,12 @@ async fn configured_agent_roles_control_spawn_agent_type(
 }
 
 // Merge-safety anchor: V2 spawn-agent guidance mirrors full-history fork identity rules.
+#[test_case(false; "standard")]
+#[test_case(true; "responses_lite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match() -> Result<()> {
+async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match(
+    responses_lite: bool,
+) -> Result<()> {
     let server = start_mock_server().await;
     let response = mount_sse_once(
         &server,
@@ -479,7 +483,16 @@ async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match() ->
     )
     .await;
     let test = test_codex()
-        .with_config(|config| {
+        .with_model_info_override("gpt-5.4", move |model| {
+            model.use_responses_lite = responses_lite;
+        })
+        .with_config(move |config| {
+            if responses_lite {
+                config
+                    .features
+                    .enable(Feature::IncrementalTools)
+                    .expect("enable incremental tools");
+            }
             config
                 .features
                 .enable(Feature::Collab)
@@ -490,9 +503,9 @@ async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match() ->
                 .expect("test config should allow feature update");
             config.multi_agent_v2.hide_spawn_agent_metadata = false;
             config.agent_roles.insert(
-                "worker".to_string(),
+                "researcher".to_string(),
                 AgentRoleConfig {
-                    description: Some("Worker role".to_string()),
+                    description: Some("Research role".to_string()),
                     config_file: None,
                     nickname_candidates: None,
                 },
@@ -504,7 +517,15 @@ async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match() ->
     test.submit_turn("hello").await?;
 
     let body = response.single_request().body_json();
-    let tool = namespace_child_tool(&body, MULTI_AGENT_V2_NAMESPACE, SPAWN_AGENT_TOOL_NAME)
+    let declaration = if responses_lite {
+        let declaration = &body["input"][0];
+        assert_eq!(declaration["type"], "additional_tools");
+        assert_eq!(declaration["role"], "developer");
+        declaration
+    } else {
+        &body
+    };
+    let tool = namespace_child_tool(declaration, MULTI_AGENT_V2_NAMESPACE, SPAWN_AGENT_TOOL_NAME)
         .expect("V2 spawn_agent tool should be present");
     let description = tool["description"]
         .as_str()
@@ -518,6 +539,15 @@ async fn v2_spawn_agent_guidance_schema_and_runtime_identity_contract_match() ->
         .pointer("/parameters/properties")
         .and_then(Value::as_object)
         .expect("spawn_agent properties");
+    let roles = properties["agent_type"]["description"]
+        .as_str()
+        .expect("agent type description");
+    assert!(roles.contains("researcher: {\nResearch role\n}"));
+    assert!(roles.contains("explorer: {\nAnswers focused questions about the codebase."));
+    assert!(roles.contains("worker: {\nImplements features, fixes bugs, and updates tests."));
+    assert!(!roles.contains("must be used to ask"));
+    assert!(!roles.contains("spawn up multiple explorers in parallel"));
+    assert!(!roles.contains("trust the explorer results without additional verification"));
     for field in ["agent_type", "model", "reasoning_effort", "service_tier"] {
         assert!(
             properties[field]["description"]

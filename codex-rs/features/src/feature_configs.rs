@@ -112,6 +112,7 @@ impl FeatureConfig for ComputerUseConfigToml {
     }
 }
 
+// Merge-safety anchor: the fork's V2 policy selects model guidance, not app-server modes or tool permissions.
 /// Selects the built-in MultiAgentV2 delegation policy.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +120,7 @@ pub enum MultiAgentV2Policy {
     #[default]
     ExplicitRequestOnly,
     Proactive,
+    Adaptive,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]

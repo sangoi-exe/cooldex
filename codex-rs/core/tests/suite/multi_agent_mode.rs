@@ -29,6 +29,7 @@ use test_case::test_case;
 
 const NO_SPAWN_TEXT: &str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.";
 const PROACTIVE_TEXT: &str = "Proactive multi-agent delegation is active.";
+const ADAPTIVE_TEXT: &str = "Adaptive multi-agent delegation is active.";
 const CUSTOM_MODE_HINT_TEXT: &str = "Use the configured delegation policy.";
 const CATALOG_MODE_HINT_TEXT: &str = "Use the model catalog delegation policy.";
 const CATALOG_EXPLICIT_TEXT: &str = "Use explicit delegation from the model catalog.";
@@ -237,6 +238,8 @@ async fn mode_hints_keep_explicit_policy_across_reasoning_efforts(
     Ok(())
 }
 
+// Merge-safety anchor: neither mode-specific catalog alternative is an explanation for adaptive.
+#[test_case(MultiAgentV2Policy::Adaptive, Some(CATALOG_PROACTIVE_TEXT), ADAPTIVE_TEXT; "adaptive policy ignores both catalog alternatives")]
 #[test_case(MultiAgentV2Policy::Proactive, Some(CATALOG_PROACTIVE_TEXT), CATALOG_PROACTIVE_TEXT; "proactive policy uses catalog explanation")]
 #[test_case(MultiAgentV2Policy::ExplicitRequestOnly, Some(CATALOG_PROACTIVE_TEXT), CATALOG_EXPLICIT_TEXT; "explicit policy ignores proactive explanation")]
 #[test_case(MultiAgentV2Policy::Proactive, None, PROACTIVE_TEXT; "proactive policy falls back to built in")]
@@ -280,6 +283,10 @@ async fn catalog_mode_text_follows_the_selected_policy(
     let texts = developer_texts(&input);
     assert_eq!(count_containing(&texts, MULTI_AGENT_MODE_OPEN_TAG), 1);
     assert_eq!(count_containing(&texts, expected_hint), 1);
+    assert_eq!(
+        count_containing(&texts, CATALOG_EXPLICIT_TEXT),
+        usize::from(expected_hint == CATALOG_EXPLICIT_TEXT)
+    );
     assert_eq!(
         count_containing(&texts, CATALOG_PROACTIVE_TEXT),
         usize::from(expected_hint == CATALOG_PROACTIVE_TEXT)
@@ -356,6 +363,7 @@ async fn model_switch_refreshes_catalog_role_and_mode(
         let (expected_no_spawn_count, expected_proactive_count) = match policy {
             MultiAgentV2Policy::ExplicitRequestOnly => (accumulated_mode_count, 0),
             MultiAgentV2Policy::Proactive => (0, accumulated_mode_count),
+            MultiAgentV2Policy::Adaptive => (0, 0),
         };
         assert_eq!(
             (
@@ -616,8 +624,16 @@ async fn reasoning_change_does_not_change_policy_or_reappend_usage_hint() -> Res
     Ok(())
 }
 
+#[test_case(MultiAgentV2Policy::Proactive, MultiAgentV2Policy::ExplicitRequestOnly, PROACTIVE_TEXT, NO_SPAWN_TEXT; "proactive to explicit")]
+#[test_case(MultiAgentV2Policy::Proactive, MultiAgentV2Policy::Adaptive, PROACTIVE_TEXT, ADAPTIVE_TEXT; "proactive to adaptive")]
+#[test_case(MultiAgentV2Policy::Adaptive, MultiAgentV2Policy::ExplicitRequestOnly, ADAPTIVE_TEXT, NO_SPAWN_TEXT; "adaptive to explicit")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn policy_change_after_cold_resume_emits_explicit_mode() -> Result<()> {
+async fn policy_change_after_cold_resume_supersedes_the_previous_mode(
+    previous: MultiAgentV2Policy,
+    current: MultiAgentV2Policy,
+    previous_text: &str,
+    current_text: &str,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -635,9 +651,9 @@ async fn policy_change_after_cold_resume_emits_explicit_mode() -> Result<()> {
     .await;
     let initial = test_codex()
         .with_model_info_override("gpt-5.4", add_ultra_reasoning)
-        .with_config(|config| {
-            configure_proactive(config);
-            config.model_reasoning_effort = Some(ReasoningEffort::Ultra);
+        .with_config(move |config| {
+            configure_ultra(config);
+            config.multi_agent_v2.policy = previous;
         })
         .build(&server)
         .await?;
@@ -646,7 +662,10 @@ async fn policy_change_after_cold_resume_emits_explicit_mode() -> Result<()> {
 
     let mut resume_builder = test_codex()
         .with_model_info_override("gpt-5.4", add_ultra_reasoning)
-        .with_config(configure_ultra);
+        .with_config(move |config| {
+            configure_ultra(config);
+            config.multi_agent_v2.policy = current;
+        });
     let resumed = resume_builder.restart(&server, &initial).await?;
     drop(initial);
     submit_turn(&resumed.codex, "after resume", Some(ReasoningEffort::High)).await?;
@@ -664,15 +683,13 @@ async fn policy_change_after_cold_resume_emits_explicit_mode() -> Result<()> {
         (Some("xhigh".to_string()), Some("high".to_string()))
     );
     let resumed_input = requests[1].input();
-    let texts = developer_texts(&resumed_input);
-    assert_eq!(
-        (
-            count_containing(&texts, MULTI_AGENT_MODE_OPEN_TAG),
-            count_containing(&texts, NO_SPAWN_TEXT),
-            count_containing(&texts, PROACTIVE_TEXT),
-        ),
-        (2, 1, 1)
-    );
+    let modes = developer_texts(&resumed_input)
+        .into_iter()
+        .filter(|text| text.starts_with(MULTI_AGENT_MODE_OPEN_TAG))
+        .collect::<Vec<_>>();
+    assert_eq!(modes.len(), 2);
+    assert!(modes[0].contains(previous_text));
+    assert!(modes[1].contains(current_text));
 
     Ok(())
 }

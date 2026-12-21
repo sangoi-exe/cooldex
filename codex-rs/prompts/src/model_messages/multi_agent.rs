@@ -1,5 +1,5 @@
 //! Resolves multi-agent role bases and mode text while preserving catalog provenance.
-//! Consumers own role assembly, suppression, and effort-dependent mode selection.
+//! Consumers own role assembly, suppression, and policy selection.
 
 use super::ResolvedMessage;
 use codex_protocol::openai_models::MultiAgentMessages;
@@ -45,6 +45,8 @@ You may also see them addressed as to=/root/..., which indicates your identity i
 "#;
 const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT: &str = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.";
 const PROACTIVE_MULTI_AGENT_MODE_TEXT: &str = "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.\n\nIf at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality.";
+// Merge-safety anchor: adaptive permits autonomous delegation without making parallelism a goal.
+const ADAPTIVE_MULTI_AGENT_MODE_TEXT: &str = "Adaptive multi-agent delegation is active. This replaces earlier multi-agent modes until a later mode message supersedes it. You may delegate without an explicit request or do the work yourself. Follow user direction, role restrictions, and required assignments and reviews.\n\nWeigh the benefits of parallel work, specialization, independent evidence, or a smaller context against coordination costs and lost continuity. The ability to split a task is not a reason by itself to delegate.";
 
 /// Model-only role bases and mode alternatives for runtime selection.
 #[derive(Debug, Clone, Copy)]
@@ -53,7 +55,8 @@ pub struct ResolvedMultiAgentMessages<'a> {
     pub subagent: ResolvedMessage<'a>,
     pub explicit: ResolvedMessage<'a>,
     pub proactive: ResolvedMessage<'a>,
-    /// A supplied hint overrides both effort-specific modes, including when empty.
+    pub adaptive: ResolvedMessage<'a>,
+    /// A generic catalog hint takes precedence over mode-specific explanations.
     pub hint: Option<&'a str>,
 }
 
@@ -78,6 +81,7 @@ impl<'a> ResolvedMultiAgentMessages<'a> {
                 mode.and_then(|mode| mode.proactive.as_deref()),
                 PROACTIVE_MULTI_AGENT_MODE_TEXT,
             ),
+            adaptive: ResolvedMessage::Bundled(ADAPTIVE_MULTI_AGENT_MODE_TEXT),
             hint: mode.and_then(|mode| mode.hint_text.as_deref()),
         }
     }

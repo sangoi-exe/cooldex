@@ -1104,7 +1104,7 @@ fn spawn_tool_spec_build_deduplicates_user_defined_built_in_roles() {
     assert!(spec.contains("researcher: no description"));
     assert!(spec.contains("explorer: {\nuser override\n}"));
     assert!(spec.contains("default: {\nDefault agent.\n}"));
-    assert!(!spec.contains("Explorers are fast and authoritative."));
+    assert_eq!(spec.matches("\nexplorer: ").count(), 1);
 }
 
 #[test]

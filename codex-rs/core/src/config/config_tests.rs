@@ -13347,6 +13347,7 @@ sleep_tool = true
 fn multi_agent_v2_defaults_policy_and_normalizes_mode_explanation() {
     let config_toml = toml::from_str(
         r#"[features.multi_agent_v2]
+policy = "adaptive"
 multi_agent_mode_hint_text = "  Explain this policy.  "
 subagent_developer_instructions = "  \t  "
 "#,
@@ -13354,6 +13355,7 @@ subagent_developer_instructions = "  \t  "
     .expect("multi-agent v2 config should parse");
 
     let expected = MultiAgentV2Config {
+        policy: MultiAgentV2Policy::Adaptive,
         subagent_developer_instructions: Some(String::new()),
         multi_agent_mode_hint_text: Some("Explain this policy.".to_string()),
         ..resolve_multi_agent_v2_config(&ConfigToml::default())

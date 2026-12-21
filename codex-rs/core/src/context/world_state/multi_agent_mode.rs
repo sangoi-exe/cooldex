@@ -5,54 +5,55 @@ use super::WorldStateSection;
 use super::WorldStateUpdate;
 use super::multi_agent_usage_hint::MultiAgentUsageHintState;
 use crate::context::ContextualUserFragment;
-use crate::context::multi_agent_mode_instructions::MultiAgentModeInstructions;
-use crate::context::multi_agent_mode_instructions::bounded_mode_and_explanation;
-use codex_protocol::config_types::MultiAgentMode;
+use crate::context::MultiAgentModeInstructions;
+use codex_features::MultiAgentV2Policy;
 use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ContentItemNamespace;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Effective built-in policy and optional explanatory text for one V2 turn.
-pub(crate) struct EffectiveMultiAgentMode {
-    mode: MultiAgentMode,
-    explanation: Option<String>,
+// Merge-safety anchor: checkpoints use camel case, not TOML names. The fork's adaptive policy is not a public app-server mode.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RecordedMode {
+    ExplicitRequestOnly,
+    Proactive,
+    Adaptive,
+    // These are recorded history, never sources of live delegation instructions.
+    Custom(String),
+    None,
 }
 
-impl EffectiveMultiAgentMode {
-    pub(crate) fn new(mode: MultiAgentMode, explanation: Option<String>) -> Self {
-        Self { mode, explanation }
+impl From<MultiAgentV2Policy> for RecordedMode {
+    fn from(policy: MultiAgentV2Policy) -> Self {
+        match policy {
+            MultiAgentV2Policy::ExplicitRequestOnly => Self::ExplicitRequestOnly,
+            MultiAgentV2Policy::Proactive => Self::Proactive,
+            MultiAgentV2Policy::Adaptive => Self::Adaptive,
+        }
     }
 }
 
 // Merge-safety anchor: serialized mode state retains bounded explanation and usage-hint identity,
 // rerendering whenever either changes.
-/// Effective multi-agent mode currently visible to the model.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub(crate) struct MultiAgentModeState {
-    mode: Option<MultiAgentMode>,
+pub(crate) struct MultiAgentModeSnapshot {
+    mode: Option<RecordedMode>,
     explanation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage_hint_hash: Option<WorldStateHash>,
-    #[serde(skip)]
+}
+
+pub(crate) struct MultiAgentModeState {
+    instructions: Option<MultiAgentModeInstructions>,
+    usage_hint_hash: Option<WorldStateHash>,
     namespace: Option<ContentItemNamespace>,
 }
 
 impl MultiAgentModeState {
-    pub(crate) fn new(effective: Option<EffectiveMultiAgentMode>) -> Self {
-        let Some(effective) = effective else {
-            return Self {
-                mode: None,
-                explanation: None,
-                usage_hint_hash: None,
-                namespace: None,
-            };
-        };
-        let (mode, explanation) =
-            bounded_mode_and_explanation(effective.mode, effective.explanation.as_deref());
+    pub(crate) fn new(instructions: Option<MultiAgentModeInstructions>) -> Self {
         Self {
-            mode: Some(mode),
-            explanation,
+            instructions,
             usage_hint_hash: None,
             namespace: None,
         }
@@ -71,7 +72,7 @@ impl MultiAgentModeState {
 
 impl WorldStateSection for MultiAgentModeState {
     const ID: &'static str = "multi_agent_mode";
-    type Snapshot = Self;
+    type Snapshot = MultiAgentModeSnapshot;
 
     fn matches_legacy_fragment(role: &str, text: &str) -> bool {
         role == "developer" && MultiAgentModeInstructions::matches_text(text)
@@ -89,35 +90,37 @@ impl WorldStateSection for MultiAgentModeState {
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> SectionTransition<Self::Snapshot> {
-        let (mode, explanation) = match (&self.mode, previous) {
-            (Some(mode), PreviousSectionState::Known(previous))
-                if previous.mode.as_ref() == Some(mode)
-                    && previous.explanation == self.explanation
-                    && previous.usage_hint_hash == self.usage_hint_hash =>
-            {
+        let snapshot = MultiAgentModeSnapshot {
+            mode: self.instructions.as_ref().map(|mode| mode.policy.into()),
+            explanation: self
+                .instructions
+                .as_ref()
+                .and_then(|mode| mode.explanation.clone()),
+            usage_hint_hash: self.usage_hint_hash.clone(),
+        };
+        let instructions = match (&self.instructions, previous) {
+            (Some(_), PreviousSectionState::Known(previous)) if *previous == snapshot => {
                 return (None, Vec::new());
             }
-            (Some(mode), _) => (mode.clone(), self.explanation.clone()),
-            (None, PreviousSectionState::Known(previous))
-                if previous.mode == Some(MultiAgentMode::Proactive) =>
-            {
-                (MultiAgentMode::ExplicitRequestOnly, None)
-            }
-            (None, PreviousSectionState::Unknown) => (MultiAgentMode::ExplicitRequestOnly, None),
+            (Some(instructions), _) => instructions.clone(),
+            (None, PreviousSectionState::Unknown)
+            | (
+                None,
+                PreviousSectionState::Known(MultiAgentModeSnapshot {
+                    mode: Some(RecordedMode::Proactive | RecordedMode::Adaptive),
+                    ..
+                }),
+            ) => MultiAgentModeInstructions::new(MultiAgentV2Policy::ExplicitRequestOnly, None),
             (None, PreviousSectionState::Absent | PreviousSectionState::Known(_)) => {
-                return (Some(self.clone()), Vec::new());
+                return (Some(snapshot), Vec::new());
             }
         };
 
-        let fragment =
-            MultiAgentModeInstructions::new(mode, explanation.as_deref()).map(|instructions| {
-                Box::new(
-                    instructions.with_metadata(ContentItemMetadata::tool(self.namespace.clone())),
-                ) as Box<dyn ContextualUserFragment>
-            });
         (
-            Some(self.clone()),
-            WorldStateUpdate::optional_boxed_fragment(fragment),
+            Some(snapshot),
+            vec![WorldStateUpdate::fragment(instructions.with_metadata(
+                ContentItemMetadata::tool(self.namespace.clone()),
+            ))],
         )
     }
 }

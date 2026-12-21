@@ -633,14 +633,20 @@ async fn rendered_catalogs_for_turns(
     Ok((developer_texts, client_warning_messages))
 }
 
+// Merge-safety anchor: replacing Astra's base must not replace the capability catalog or the user's explicit skill inputs.
+#[test_case(false; "generic usage guidance")]
+#[test_case(true; "bundled Astra with a custom base")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() -> Result<()> {
+async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
+    custom_astra_base: bool,
+) -> Result<()> {
     skip_if_wine_exec!(
         Ok(()),
         "executor-backed repo skills require matching host and executor path conventions"
     );
     skip_if_no_network!(Ok(()));
 
+    const CUSTOM_BASE: &str = "Use the custom operator instructions.";
     const HOST_SKILL_BODY: &str = "Use the host skill instructions.";
     const REPO_SKILL_BODY: &str = "Use the repository skill instructions.";
     const PLUGIN_SKILL_BODY: &str = "Use the legacy plugin skill instructions.";
@@ -731,6 +737,12 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
                 .expect("test config should allow feature update");
             config.chatgpt_base_url = apps_server.chatgpt_base_url;
         });
+    if custom_astra_base {
+        builder = builder.with_model("gpt-6-astra").with_config(|config| {
+            config.model_catalog = Some(bundled_models_response().expect("bundled model catalog"));
+            config.base_instructions = Some(CUSTOM_BASE.to_string());
+        });
+    }
     let test = builder.build_with_auto_env(&server).await?;
     let repo_skill_path = test
         .fs()
@@ -771,26 +783,42 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
     let request = response.single_request();
     let developer_messages = request.message_input_texts("developer");
     let developer_text = developer_messages.join("\n\n");
-    let apps_pos = developer_text
-        .find("## Apps")
-        .expect("expected apps section in developer message");
     let skills_pos = developer_text
         .find("## Skills")
         .expect("expected skills section in developer message");
-    let plugins_pos = developer_text
-        .find("## Plugins")
-        .expect("expected plugins section in developer message");
-    assert!(
-        skills_pos < apps_pos && apps_pos < plugins_pos,
-        "expected Skills -> Apps -> Plugins order: {developer_messages:?}"
-    );
+    if custom_astra_base {
+        assert_eq!(request.instructions_text(), CUSTOM_BASE);
+        assert!(!developer_text.contains("# Using skills"));
+        assert!(!developer_text.contains("### How to use skills"));
+        assert!(!developer_text.contains("<apps_instructions>"));
+        assert!(!developer_text.contains("<plugins_instructions>"));
+        let tools = developer_messages
+            .iter()
+            .find(|text| text.starts_with("<tools>"))
+            .expect("deferred app namespaces");
+        assert!(
+            tools.contains("mcp__codex_apps__google_calendar"),
+            "{tools}"
+        );
+    } else {
+        let apps_pos = developer_text
+            .find("## Apps")
+            .expect("expected apps section in developer message");
+        let plugins_pos = developer_text
+            .find("## Plugins")
+            .expect("expected plugins section in developer message");
+        assert!(
+            skills_pos < apps_pos && apps_pos < plugins_pos,
+            "expected Skills -> Apps -> Plugins order: {developer_messages:?}"
+        );
+        assert!(
+            developer_text.contains("skill entries are prefixed with `plugin_name:`"),
+            "expected plugin skill naming guidance in developer message: {developer_messages:?}"
+        );
+    }
     assert!(
         !developer_text.contains("`sample`: inspect sample data"),
         "did not expect plugin description in developer message: {developer_messages:?}"
-    );
-    assert!(
-        developer_text.contains("skill entries are prefixed with `plugin_name:`"),
-        "expected plugin skill naming guidance in developer message: {developer_messages:?}"
     );
     assert!(
         developer_text.contains("sample:sample-search: inspect sample data"),

@@ -131,6 +131,21 @@ Cooldex does not offer automatic Guardian approval review or local `[auto_review
 
 Native Plan and Review modes are unavailable: the TUI `/plan` and `/review` commands are absent, and the app server does not recognize `review/start`. The `plan_mode_reasoning_effort` and `review_model` settings are no longer supported. Ordinary planning remains available, as do `update_plan` checklist updates when enabled, subagent reviews, and approval and safety review metadata.
 
+<!-- Merge-safety anchor: delegation policy belongs to V2 configuration, not reasoning effort or the app-server mode. -->
+### V2 delegation policy
+
+To let the agent choose between working directly and delegating, set the policy in the existing V2 table:
+
+```toml
+[features.multi_agent_v2]
+enabled = true
+policy = "adaptive"
+```
+
+The default, `explicit_request_only`, requires an explicit delegation request from the user or applicable project or skill instructions. `proactive` encourages useful parallel delegation. `adaptive` permits delegation without a request, but splitting a task is not a goal. The agent weighs parallelism, specialization, independent evidence and context savings against coordination and lost continuity.
+
+The policy changes [model guidance](cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration), not tool availability, role permissions or concurrency. Load the updated configuration in a new session or a cold resume. A `multi_agent_mode_hint_text` explanation does not replace the policy.
+
 <!-- Merge-safety anchor: fresh V2 child instructions select role content without replacing the inherited global default or full-history identity. -->
 ### V2 child instruction files
 

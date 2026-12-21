@@ -1,7 +1,6 @@
 ---
 source: core/src/context/world_state/multi_agent_mode_tests.rs
-assertion_line: 40
-expression: "render_section_cases(&[(Absent, Absent), (Absent, Known(&inactive)),\n(Absent, Known(&explicit)), (Known(&explicit), Known(&explicit)),\n(Known(&explicit), Known(&proactive)), (Known(&proactive), Known(&inactive)),\n(Known(&explicit), Known(&inactive)), (Known(&explicit), Known(&custom)),\n(Known(&custom), Known(&empty)), (Known(&explicit), Known(&explained)),\n(Known(&explained), Known(&explicit)), (Unknown, Known(&explicit)),\n(Unknown, Known(&inactive)),])"
+expression: "render_section_cases(&[(Absent, Absent), (Absent, Known(&inactive)),\n(Absent, Known(&explicit)), (Known(&explicit), Known(&explicit)),\n(Known(&explicit), Known(&proactive)), (Known(&proactive), Known(&inactive)),\n(Known(&explicit), Known(&inactive)), (Known(&proactive), Known(&adaptive)),\n(Known(&adaptive), Known(&adaptive)), (Known(&adaptive), Known(&inactive)),\n(Known(&explicit), Known(&explained)), (Known(&explained), Known(&explicit)),\n(Unknown, Known(&explicit)), (Unknown, Known(&inactive)),])"
 ---
 Absent -> Absent
 None
@@ -26,11 +25,16 @@ If at any point you can parallelize work by delegating tasks to another agent (n
 {"mode":"explicitRequestOnly"} -> {}
 None
 
-{"mode":"explicitRequestOnly"} -> {"mode":{"custom":"use a custom policy"}} (role - developer)
-<multi_agent_mode>use a custom policy</multi_agent_mode>
+{"mode":"proactive"} -> {"mode":"adaptive"} (role - developer)
+<multi_agent_mode>Adaptive multi-agent delegation is active. This replaces earlier multi-agent modes until a later mode message supersedes it. You may delegate without an explicit request or do the work yourself. Follow user direction, role restrictions, and required assignments and reviews.
 
-{"mode":{"custom":"use a custom policy"}} -> {"mode":{"custom":""}}
+Weigh the benefits of parallel work, specialization, independent evidence, or a smaller context against coordination costs and lost continuity. The ability to split a task is not a reason by itself to delegate.</multi_agent_mode>
+
+{"mode":"adaptive"} -> {"mode":"adaptive"}
 None
+
+{"mode":"adaptive"} -> {} (role - developer)
+<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.</multi_agent_mode>
 
 {"mode":"explicitRequestOnly"} -> {"explanation":"This explains the selected policy.","mode":"explicitRequestOnly"} (role - developer)
 <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.

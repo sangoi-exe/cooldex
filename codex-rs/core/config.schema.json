@@ -3142,7 +3142,8 @@
       "description": "Selects the built-in MultiAgentV2 delegation policy.",
       "enum": [
         "explicit_request_only",
-        "proactive"
+        "proactive",
+        "adaptive"
       ],
       "type": "string"
     },

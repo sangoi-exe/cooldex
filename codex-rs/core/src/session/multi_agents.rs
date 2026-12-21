@@ -1,15 +1,14 @@
 use crate::agent::types::ResolvedMultiAgentV2UsageHints;
 use crate::config::MultiAgentV2Config;
 use crate::context::ContextualUserFragment;
+use crate::context::MultiAgentModeInstructions;
 use crate::context::MultiAgentRoleInstructions;
-use crate::context::world_state::EffectiveMultiAgentMode;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use codex_features::MultiAgentV2Policy;
 use codex_prompts::ResolvedMessage;
 use codex_prompts::ResolvedModelMessages;
 use codex_prompts::ResolvedMultiAgentMessages;
-use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
@@ -285,7 +284,7 @@ pub(crate) fn validate_usage_hint_rendered(source: &str, rendered: &str) -> Code
 // and remains absent for internal or non-thread-spawn subagent sources.
 pub(crate) fn effective_multi_agent_mode(
     step_context: &StepContext,
-) -> Option<EffectiveMultiAgentMode> {
+) -> Option<MultiAgentModeInstructions> {
     let turn_context = step_context.turn.as_ref();
     if turn_context.multi_agent_version != MultiAgentVersion::V2 {
         return None;
@@ -307,19 +306,12 @@ pub(crate) fn effective_multi_agent_mode(
     let config = &turn_context.config.multi_agent_v2;
     let explanation = config
         .multi_agent_mode_hint_text
-        .clone()
-        .or_else(|| messages.hint.map(str::to_owned))
+        .as_deref()
+        .or(messages.hint)
         .or_else(|| match config.policy {
-            MultiAgentV2Policy::ExplicitRequestOnly => {
-                messages.explicit.catalog_override().map(str::to_owned)
-            }
-            MultiAgentV2Policy::Proactive => {
-                messages.proactive.catalog_override().map(str::to_owned)
-            }
+            MultiAgentV2Policy::ExplicitRequestOnly => messages.explicit.catalog_override(),
+            MultiAgentV2Policy::Proactive => messages.proactive.catalog_override(),
+            MultiAgentV2Policy::Adaptive => None,
         });
-    let mode = match config.policy {
-        MultiAgentV2Policy::ExplicitRequestOnly => MultiAgentMode::ExplicitRequestOnly,
-        MultiAgentV2Policy::Proactive => MultiAgentMode::Proactive,
-    };
-    Some(EffectiveMultiAgentMode::new(mode, explanation))
+    Some(MultiAgentModeInstructions::new(config.policy, explanation))
 }

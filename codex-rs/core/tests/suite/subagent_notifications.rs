@@ -17,6 +17,7 @@ use codex_core::config::Config;
 use codex_core::config::CurrentTimeReminderConfig;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
+use codex_features::MultiAgentV2Policy;
 use codex_history::RolloutItem;
 use codex_models_manager::bundled_models_response;
 use codex_prompts::render_model_instructions;
@@ -128,7 +129,8 @@ const ROLE_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 const SUBAGENT_START_CONTEXT: &str = "subagent start context reaches child";
 const SUBAGENT_STOP_CONTINUATION: &str = "continue only the child";
 const INTERNAL_SUBAGENT_PROMPT: &str = "internal subagent: compact";
-const FULL_HISTORY_MULTI_AGENT_MODE_HINT: &str = "Delegate independent work to another agent.";
+const ADAPTIVE_POLICY: &str = "Adaptive multi-agent delegation is active.";
+const FULL_HISTORY_MULTI_AGENT_MODE_HINT: &str = "Consider the cost of sharing context.";
 const FULL_HISTORY_ROOT_USAGE_HINT: &str = "Root-only delegation guidance.";
 const FULL_HISTORY_SUBAGENT_USAGE_HINT: &str = "Child-only delegation guidance.";
 const FULL_HISTORY_PROACTIVE_POLICY: &str = "Proactive multi-agent delegation is active.";
@@ -1835,6 +1837,7 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
             selection,
             FullHistoryV2ModelSelection::MultiAgentModeInstructions
         ) {
+            config.multi_agent_v2.policy = MultiAgentV2Policy::Adaptive;
             config.multi_agent_v2.multi_agent_mode_hint_text =
                 Some(FULL_HISTORY_MULTI_AGENT_MODE_HINT.to_string());
         }
@@ -2021,6 +2024,11 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
                 .filter(|text| text.starts_with(MULTI_AGENT_MODE_OPEN_TAG))
                 .count()
         };
+        assert!(child_developer_messages.iter().any(|text| {
+            text.starts_with(MULTI_AGENT_MODE_OPEN_TAG)
+                && text.contains(ADAPTIVE_POLICY)
+                && text.contains(FULL_HISTORY_MULTI_AGENT_MODE_HINT)
+        }));
         assert_eq!(
             (
                 mode_instruction_count(&parent_request.message_input_texts("developer")),
@@ -2306,6 +2314,9 @@ async fn spawned_v2_fresh_child_request_uses_global_instruction_snapshot() -> Re
                     .enable(Feature::MultiAgentV2)
                     .expect("test config should allow feature update");
                 config.base_instructions = Some("parent config base instructions".to_string());
+                config.multi_agent_v2.policy = MultiAgentV2Policy::Adaptive;
+                config.multi_agent_v2.subagent_usage_hint_text =
+                    Some(FULL_HISTORY_SUBAGENT_USAGE_HINT.to_string());
                 config.multi_agent_v2.subagent_instructions =
                     Some(Arc::from(CONFIGURED_CHILD_INSTRUCTIONS));
             })
@@ -2318,6 +2329,19 @@ async fn spawned_v2_fresh_child_request_uses_global_instruction_snapshot() -> Re
         child_request.instructions_text(),
         CONFIGURED_CHILD_INSTRUCTIONS
     );
+    let developer = child_request.message_input_texts("developer");
+    let role = developer
+        .iter()
+        .position(|text| text.contains(FULL_HISTORY_SUBAGENT_USAGE_HINT))
+        .expect("fresh child usage hint");
+    let modes = developer
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| text.starts_with(MULTI_AGENT_MODE_OPEN_TAG))
+        .collect::<Vec<_>>();
+    assert_eq!(modes.len(), 1);
+    assert!(role < modes[0].0);
+    assert!(modes[0].1.contains(ADAPTIVE_POLICY));
     assert!(!child_request.body_contains_text(TURN_1_PROMPT));
 
     Ok(())

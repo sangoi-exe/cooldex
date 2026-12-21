@@ -9,16 +9,14 @@ use codex_utils_output_truncation::approx_token_count;
 use pretty_assertions::assert_eq;
 
 // Merge-safety anchor: mode fixtures construct effective policy snapshots so explanation changes remain part of contextual rendering.
-fn state(mode: Option<MultiAgentMode>) -> MultiAgentModeState {
-    MultiAgentModeState::new(
-        mode.map(|mode| EffectiveMultiAgentMode::new(mode, /*explanation*/ None)),
-    )
+fn state(policy: MultiAgentV2Policy) -> MultiAgentModeState {
+    MultiAgentModeState::new(Some(MultiAgentModeInstructions::new(policy, None)))
 }
 
-fn state_with_explanation(mode: MultiAgentMode, explanation: &str) -> MultiAgentModeState {
-    MultiAgentModeState::new(Some(EffectiveMultiAgentMode::new(
-        mode,
-        Some(explanation.to_string()),
+fn state_with_explanation(policy: MultiAgentV2Policy, explanation: &str) -> MultiAgentModeState {
+    MultiAgentModeState::new(Some(MultiAgentModeInstructions::new(
+        policy,
+        Some(explanation),
     )))
 }
 
@@ -28,15 +26,12 @@ fn snapshots() {
     use PreviousSectionState::Known;
     use PreviousSectionState::Unknown;
 
-    let inactive = state(/*mode*/ None);
-    let explicit = state(Some(MultiAgentMode::ExplicitRequestOnly));
-    let proactive = state(Some(MultiAgentMode::Proactive));
-    let custom = state(Some(MultiAgentMode::Custom(
-        "use a custom policy".to_string(),
-    )));
-    let empty = state(Some(MultiAgentMode::Custom(String::new())));
+    let inactive = MultiAgentModeState::new(None);
+    let explicit = state(MultiAgentV2Policy::ExplicitRequestOnly);
+    let proactive = state(MultiAgentV2Policy::Proactive);
+    let adaptive = state(MultiAgentV2Policy::Adaptive);
     let explained = state_with_explanation(
-        MultiAgentMode::ExplicitRequestOnly,
+        MultiAgentV2Policy::ExplicitRequestOnly,
         "This explains the selected policy.",
     );
 
@@ -48,8 +43,9 @@ fn snapshots() {
         (Known(&explicit), Known(&proactive)),
         (Known(&proactive), Known(&inactive)),
         (Known(&explicit), Known(&inactive)),
-        (Known(&explicit), Known(&custom)),
-        (Known(&custom), Known(&empty)),
+        (Known(&proactive), Known(&adaptive)),
+        (Known(&adaptive), Known(&adaptive)),
+        (Known(&adaptive), Known(&inactive)),
         (Known(&explicit), Known(&explained)),
         (Known(&explained), Known(&explicit)),
         (Unknown, Known(&explicit)),
@@ -59,14 +55,11 @@ fn snapshots() {
 
 #[test]
 fn persisted_mode_is_restored_only_when_missing_from_history() {
-    let state = state(Some(MultiAgentMode::ExplicitRequestOnly));
-    let retained: ResponseItem = ContextualUserFragment::into(
-        MultiAgentModeInstructions::new(
-            MultiAgentMode::ExplicitRequestOnly,
-            /*explanation*/ None,
-        )
-        .expect("explicit mode should render"),
-    );
+    let state = state(MultiAgentV2Policy::Adaptive);
+    let retained: ResponseItem = ContextualUserFragment::into(MultiAgentModeInstructions::new(
+        MultiAgentV2Policy::Adaptive,
+        None,
+    ));
     let mut world_state = WorldState::default();
     world_state.add_section(state);
     let snapshot = world_state.render_full().0;
@@ -96,14 +89,14 @@ fn persisted_mode_is_restored_only_when_missing_from_history() {
 /// Active mode instructions must follow a newly migrated multi-agent usage hint.
 #[test]
 fn unchanged_mode_is_reemitted_after_usage_hint_migration() {
-    let previous = state(Some(MultiAgentMode::Proactive));
-    let current = MultiAgentModeState::new(Some(EffectiveMultiAgentMode::new(
-        MultiAgentMode::Proactive,
-        /*explanation*/ None,
-    )))
-    .with_usage_hint(&MultiAgentUsageHintState::new(
-        MultiAgentRoleInstructions::Configured("Current usage instructions.".to_string()),
-    ));
+    let previous = state(MultiAgentV2Policy::Proactive)
+        .render_fragment_diff(PreviousSectionState::Absent)
+        .0
+        .expect("initial policy checkpoint");
+    let current =
+        state(MultiAgentV2Policy::Proactive).with_usage_hint(&MultiAgentUsageHintState::new(
+            MultiAgentRoleInstructions::Configured("Current usage instructions.".to_string()),
+        ));
 
     let instructions = current
         .render_fragment_diff(PreviousSectionState::Known(&previous))
@@ -112,8 +105,7 @@ fn unchanged_mode_is_reemitted_after_usage_hint_migration() {
 
     assert_eq!(
         instructions.render().expect_text(),
-        MultiAgentModeInstructions::new(MultiAgentMode::Proactive, /*explanation*/ None)
-            .expect("proactive mode should render")
+        MultiAgentModeInstructions::new(MultiAgentV2Policy::Proactive, None)
             .render()
             .expect_text()
     );
@@ -130,11 +122,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
         expose_model_overrides: false,
     };
     let previous_hint = MultiAgentUsageHintState::new(catalog_role("Previous role."));
-    let previous_mode = MultiAgentModeState::new(Some(EffectiveMultiAgentMode::new(
-        MultiAgentMode::Proactive,
-        /*explanation*/ None,
-    )))
-    .with_usage_hint(&previous_hint);
+    let previous_mode = state(MultiAgentV2Policy::Proactive).with_usage_hint(&previous_hint);
     let mut previous = WorldState::default();
     previous.add_section(previous_hint);
     previous.add_section(previous_mode);
@@ -146,7 +134,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
 
     let current_role = catalog_role("Current role.");
     let current_hint = MultiAgentUsageHintState::new(current_role.clone());
-    let current_mode = state(Some(MultiAgentMode::Proactive)).with_usage_hint(&current_hint);
+    let current_mode = state(MultiAgentV2Policy::Proactive).with_usage_hint(&current_hint);
     let mut current = WorldState::default();
     current.add_section(current_hint);
     current.add_section(current_mode);
@@ -156,9 +144,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
             .render_history_diff(Some(&previous_snapshot), &history)
             .1,
     );
-    let expected_mode =
-        MultiAgentModeInstructions::new(MultiAgentMode::Proactive, /*explanation*/ None)
-            .expect("proactive mode should render");
+    let expected_mode = MultiAgentModeInstructions::new(MultiAgentV2Policy::Proactive, None);
     assert_eq!(
         updates,
         vec![
@@ -172,43 +158,22 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
     );
 }
 
-// Merge-safety anchor: custom policy and explanation fixtures retain the fork's 400-token bounds in both snapshots and rendered context.
+// Merge-safety anchor: an explanation must fit alongside the complete policy in the same tagged 400-token message.
 #[test]
-fn custom_mode_is_bounded_before_snapshot_and_rendering() {
-    let state = state(Some(MultiAgentMode::Custom("custom mode ".repeat(1_000))));
-    let Some(MultiAgentMode::Custom(snapshot_mode)) = state
-        .render_fragment_diff(PreviousSectionState::Absent)
-        .0
-        .unwrap()
-        .mode
-    else {
-        panic!("expected custom multi-agent mode")
-    };
-    assert!(approx_token_count(&snapshot_mode) <= 400);
-
-    let rendered = state
-        .render_fragment_diff(PreviousSectionState::Absent)
-        .1
-        .expect("custom mode should render")
-        .render()
-        .expect_text();
-    assert!(approx_token_count(&rendered) <= 400);
-
+fn adaptive_explanation_is_bounded_before_snapshot_and_rendering() {
     let explained = state_with_explanation(
-        MultiAgentMode::Proactive,
+        MultiAgentV2Policy::Adaptive,
         "long explanation ".repeat(1_000).as_str(),
     );
     let (snapshot, fragment) = explained.render_fragment_diff(PreviousSectionState::Absent);
     let snapshot = snapshot.expect("explained mode should update its snapshot");
-    assert!(
-        snapshot
-            .explanation
-            .as_deref()
-            .is_some_and(|explanation| approx_token_count(explanation) <= 400)
-    );
+    let explanation = snapshot.explanation.expect("bounded explanation");
     let rendered = fragment
         .expect("explained mode should render")
         .render()
         .expect_text();
+    assert!(rendered.contains("You may delegate without an explicit request"));
+    assert!(rendered.contains("not a reason by itself to delegate."));
+    assert!(rendered.contains(&explanation));
     assert!(approx_token_count(&rendered) <= 400);
 }

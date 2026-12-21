@@ -4,6 +4,7 @@ use anyhow::Result;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
+use codex_features::MultiAgentV2Policy;
 use codex_login::CodexAuth;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::model_info::model_info_from_slug;
@@ -11,6 +12,7 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::protocol::EventMsg::TurnComplete;
+use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
@@ -109,6 +111,54 @@ fn assert_request_base(request: &Request, base: &str) {
             .count(),
         usize::from(!base.is_empty())
     );
+}
+
+// Merge-safety anchor: a custom base and the operational role do not replace the V2 policy when a window is rebuilt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_policy_survives_compaction_and_cold_resume_with_custom_base() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const CUSTOM_BASE: &str = "Custom base for the whole thread.";
+    const ROLE: &str = "Operational root instructions.";
+    let server = MockServer::start().await;
+    let builder = || {
+        test_codex().with_model(MODEL).with_config(|config| {
+            config
+                .features
+                .enable(Feature::IncrementalTools)
+                .expect("incremental tools");
+            config.features.enable(Feature::MultiAgentV2).expect("V2");
+            config.model_catalog = Some(ModelsResponse {
+                models: vec![managed_model(MODEL, ORIGINAL)],
+            });
+            config.base_instructions = Some(CUSTOM_BASE.to_string());
+            config.multi_agent_v2.policy = MultiAgentV2Policy::Adaptive;
+            config.multi_agent_v2.root_agent_usage_hint_text = Some(ROLE.to_string());
+        })
+    };
+    let test = builder().build_with_auto_env(&server).await?;
+    let first = send_turn(&test, &server, "first turn").await?;
+    compact(&test, &server).await?;
+    let compacted = send_turn(&test, &server, "after compaction").await?;
+    let resumed = builder().restart_with_auto_env(&server, &test).await?;
+    let restarted = send_turn(&resumed, &server, "after restart").await?;
+
+    for request in [first, compacted, restarted] {
+        assert_request_base(&request, CUSTOM_BASE);
+        assert!(!request.body_contains_text(ORIGINAL));
+        let developer = request.message_input_texts("developer");
+        let mut guidance = developer
+            .iter()
+            .filter(|text| text.as_str() == ROLE || text.starts_with(MULTI_AGENT_MODE_OPEN_TAG));
+        assert_eq!(guidance.next().map(String::as_str), Some(ROLE));
+        let mode = guidance.next().expect("mode after the operational hint");
+        assert!(mode.contains("Adaptive multi-agent delegation is active."));
+        assert!(
+            mode.contains("You may delegate without an explicit request or do the work yourself.")
+        );
+        assert!(guidance.next().is_none());
+    }
+    Ok(())
 }
 
 #[test_case(true, None; "managed incremental instructions")]
