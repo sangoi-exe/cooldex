@@ -14,6 +14,7 @@ use compaction::DEFAULT_COMPACT_TOOL_SCHEMA_BYTES;
 use compaction::compact_large_tool_schema;
 use traversal::DefinitionTraversal;
 use traversal::for_each_schema_child;
+use types::CodeModeSchemaChange;
 
 use serde_json::Value as JsonValue;
 use serde_json::json;
@@ -52,10 +53,18 @@ pub(crate) fn parse_external_tool_input_schema(
         max_bytes.unwrap_or(DEFAULT_COMPACT_TOOL_SCHEMA_BYTES),
     );
     // Compaction and definition pruning can discard a whole subtree, but never move one.
-    hints.retain(|hint| {
-        value
-            .pointer(hint.path.as_str())
-            .is_some_and(|node| node["type"].is_string())
+    hints.retain_mut(|hint| {
+        let Some(node) = value.pointer_mut(hint.path.as_str()) else {
+            return false;
+        };
+        if let CodeModeSchemaChange::PrefixItems(prefix) = &mut hint.change {
+            let Some(JsonValue::Array(items)) = node.get_mut("prefixItems") else {
+                return false;
+            };
+            *prefix = std::mem::take(items).into_boxed_slice();
+            return true;
+        }
+        node["type"].is_string()
     });
     let mut schema = deserialize_tool_input_schema(value)?;
     schema.code_mode_hints = hints.into_boxed_slice();
@@ -110,7 +119,7 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
         JsonValue::Bool(original) => {
             // Merge-safety anchor: the wire placeholder is not an explicit string constraint.
             hints.push(CodeModeSchemaHint {
-                original_boolean: Some(*original),
+                change: CodeModeSchemaChange::Boolean(*original),
                 ..Default::default()
             });
             *value = json!({ "type": "string" });
@@ -142,9 +151,19 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
                     }
                 }
             }
+            // Merge-safety anchor: Responses never serializes prefixItems. Keep the
+            // surviving positions for Code Mode without applying wire defaults to them.
+            if let Some(JsonValue::Array(prefix)) = map.get("prefixItems")
+                && !prefix.is_empty()
+            {
+                hints.push(CodeModeSchemaHint {
+                    change: CodeModeSchemaChange::PrefixItems(Box::default()),
+                    ..Default::default()
+                });
+            }
             for key in SCHEMA_CHILD_KEYS
                 .into_iter()
-                .chain(["prefixItems", "additionalProperties"])
+                .chain(["additionalProperties"])
             {
                 if let Some(value) = map.get_mut(key)
                     && !(key == "additionalProperties" && value.is_boolean())

@@ -68,6 +68,49 @@ fn boolean_item_schemas_survive_responses_normalization_in_code_mode() {
 }
 
 #[test]
+fn code_mode_preserves_closed_tuple_positions_after_mcp_compaction() {
+    let tool = mcp_tool(
+        "plot",
+        "Plot",
+        serde_json::json!({
+            "type": "object",
+            "description": "guidance".repeat(100),
+            "properties": {
+                "tuple": {
+                    "type": "array",
+                    "prefixItems": [{"type": "string", "description": "first position"}],
+                    "minItems": 1,
+                    "items": false
+                },
+                "empty": {"type": "array", "items": false}
+            },
+            "required": ["tuple", "empty"]
+        }),
+    );
+    let parsed = super::parse_mcp_tool_with_schema_max_bytes(&tool, 512).expect("compact input");
+    let projected = parsed.input_schema.to_code_mode_value();
+    assert_eq!(
+        projected["properties"]["tuple"]["prefixItems"],
+        serde_json::json!([{"type": "string"}])
+    );
+    assert_eq!(
+        codex_code_mode::render_json_schema_to_typescript(&projected),
+        "{ empty: Array<never>; tuple: [string]; }"
+    );
+    assert_eq!(
+        serde_json::to_value(parsed.input_schema).unwrap(),
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tuple": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "empty": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["tuple", "empty"]
+        })
+    );
+}
+
+#[test]
 fn code_mode_does_not_intersect_numeric_items_with_the_responses_string_default() {
     let mut wire = serde_json::json!({
         "type": "object",

@@ -61,7 +61,9 @@ pub(super) fn for_each_schema_child_mut(
         }
     }
 
-    for key in SCHEMA_CHILD_KEYS {
+    // Merge-safety anchor: compact Code Mode positions without making their
+    // references part of the direct Responses definition inventory.
+    for key in SCHEMA_CHILD_KEYS.into_iter().chain(["prefixItems"]) {
         if let Some(value) = map.get_mut(key) {
             visitor(value);
         }

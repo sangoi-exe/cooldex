@@ -366,25 +366,43 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
     }
 
     fn render_array(&mut self, map: &serde_json::Map<String, JsonValue>) -> TypeExpression {
+        // Merge-safety anchor: items constrains only the tail after prefixItems.
+        if let Some(prefix) = map.get("prefixItems").and_then(JsonValue::as_array)
+            && !prefix.is_empty()
+        {
+            let required = map.get("minItems").and_then(JsonValue::as_u64).unwrap_or(0);
+            let tail = map.get("items").unwrap_or(&JsonValue::Bool(true));
+            if tail == &JsonValue::Bool(false) && required > prefix.len() as u64 {
+                return TypeExpression::atom("never");
+            }
+            let mut positions = Vec::new();
+            for (index, item) in prefix.iter().enumerate() {
+                let item_type = self.render(item);
+                if self.render_work_budget_exhausted {
+                    return TypeExpression::unknown();
+                }
+                positions.push(if (index as u64) < required {
+                    item_type.to_string()
+                } else {
+                    format!("({item_type})?")
+                });
+            }
+            if tail != &JsonValue::Bool(false) {
+                let item_type = self.render(tail);
+                if self.render_work_budget_exhausted {
+                    return TypeExpression::unknown();
+                }
+                positions.push(format!("...Array<{item_type}>"));
+            }
+            return TypeExpression::atom(format!("[{}]", positions.join(", ")));
+        }
+
         if let Some(items) = map.get("items") {
             let item_type = self.render(items);
             if self.render_work_budget_exhausted {
                 return TypeExpression::unknown();
             }
             return TypeExpression::atom(format!("Array<{item_type}>"));
-        }
-
-        if let Some(items) = map.get("prefixItems").and_then(JsonValue::as_array) {
-            let mut item_types = Vec::new();
-            for item in items {
-                if self.render_work_budget_exhausted {
-                    return TypeExpression::unknown();
-                }
-                item_types.push(self.render(item).to_string());
-            }
-            if !item_types.is_empty() {
-                return TypeExpression::atom(format!("[{}]", item_types.join(", ")));
-            }
         }
 
         TypeExpression::atom("unknown[]")

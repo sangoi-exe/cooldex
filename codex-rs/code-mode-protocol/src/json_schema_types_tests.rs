@@ -167,6 +167,25 @@ fn any_of_applies_object_keywords_only_to_the_object_alternative() {
 }
 
 #[test]
+fn tuple_positions_precede_the_tail_and_only_min_items_are_required() {
+    let schema = json!({
+        "type": "array",
+        "prefixItems": [{"type": "string"}, {"type": ["number", "null"]}],
+        "minItems": 1,
+        "items": {"type": "boolean"}
+    });
+    let expected = "[string, (number | null)?, ...Array<boolean>]";
+    assert_eq!(
+        render_json_schema_to_typescript_with_budget(&schema, expected.len()),
+        expected
+    );
+    assert_eq!(
+        render_json_schema_to_typescript_with_budget(&schema, expected.len() - 1),
+        "unknown"
+    );
+}
+
+#[test]
 fn nullable_array_items_survive_at_the_render_budget_boundary() {
     let schema = json!({
         "oneOf": [{"type": "null"}, {"type": "array"}],

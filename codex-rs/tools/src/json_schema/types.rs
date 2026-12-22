@@ -32,12 +32,19 @@ pub enum JsonSchemaType {
     Multiple(Box<[JsonSchemaPrimitiveType]>),
 }
 
-/// A type added only for Responses. A boolean schema replaces the entire node;
-/// otherwise Code Mode removes only the inferred type.
+/// A change to the Responses subset that applies only to Code Mode declarations.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodeModeSchemaHint {
     pub path: jsonptr::PointerBuf,
-    pub original_boolean: Option<bool>,
+    pub(super) change: CodeModeSchemaChange,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum CodeModeSchemaChange {
+    #[default]
+    RemoveInferredType,
+    Boolean(bool),
+    PrefixItems(Box<[JsonValue]>),
 }
 
 /// Generic JSON-Schema subset needed for our tool definitions.
@@ -89,17 +96,23 @@ pub struct JsonSchema {
 }
 
 impl JsonSchema {
-    // Merge-safety anchor: restore boolean schemas and drop inferred types only for Code Mode.
+    // Merge-safety anchor: direct Responses parameters omit tuple positions and lower boolean schemas.
     pub(crate) fn to_code_mode_value(&self) -> JsonValue {
         let mut schema = serde_json::to_value(self).expect("tool schema contains only JSON values");
         for hint in &self.code_mode_hints {
             let Some(node) = schema.pointer_mut(hint.path.as_str()) else {
                 continue;
             };
-            if let Some(original) = hint.original_boolean {
-                *node = JsonValue::Bool(original);
-            } else if let Some(object) = node.as_object_mut() {
-                object.remove("type");
+            match &hint.change {
+                CodeModeSchemaChange::RemoveInferredType => {
+                    if let Some(object) = node.as_object_mut() {
+                        object.remove("type");
+                    }
+                }
+                CodeModeSchemaChange::Boolean(original) => *node = JsonValue::Bool(*original),
+                CodeModeSchemaChange::PrefixItems(prefix) => {
+                    node["prefixItems"] = JsonValue::Array(prefix.to_vec());
+                }
             }
         }
         schema
