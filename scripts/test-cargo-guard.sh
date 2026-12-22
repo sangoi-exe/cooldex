@@ -612,6 +612,11 @@ assert_file_contains "${CURRENT_OUT}" 'cargo-build-jobs: selected=4 cap=8 .*defa
 assert_file_contains "${CURRENT_LOG}" 'args=nextest run --no-fail-fast --build-jobs 4 --test-threads 1 '
 
 begin_case
+export CARGO_GUARD_RESOURCE_PROFILE=package_test
+expect_ok cargo nextest run --archive-file suite.tar.zst
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --archive-file suite.tar.zst --test-threads 1 \|'
+
+begin_case
 export CARGO_GUARD_RESOURCE_PROFILE=workspace_nextest
 export FAKE_DF_DEFAULT_GIB=40
 expect_ok cargo nextest run

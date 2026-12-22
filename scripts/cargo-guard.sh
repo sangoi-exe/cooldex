@@ -1931,6 +1931,7 @@ configure_nextest_args() {
         pre_args=("${cargo_args[@]:run_args_start}")
     fi
 
+    local archive_file_seen=0
     local build_jobs_seen=0
     local runtime_seen=0
     local value arg
@@ -1938,6 +1939,9 @@ configure_nextest_args() {
     while (( index < ${#pre_args[@]} )); do
         arg="${pre_args[$index]}"
         case "${arg}" in
+            --archive-file|--archive-file=*)
+                archive_file_seen=1
+                ;;
             --build-jobs)
                 if (( build_jobs_seen == 1 )); then
                     log error "cargo nextest run build-job count was specified more than once"
@@ -2019,7 +2023,8 @@ configure_nextest_args() {
         ((index += 1))
     done
 
-    if (( build_jobs_seen == 0 )); then
+    # Nextest replays prebuilt binaries from an archive and rejects build options.
+    if (( build_jobs_seen == 0 && archive_file_seen == 0 )); then
         pre_args+=("--build-jobs" "${selected_cargo_build_jobs}")
     fi
     if [[ -n "${effective_test_threads_max}" ]] && (( runtime_seen == 0 )); then
