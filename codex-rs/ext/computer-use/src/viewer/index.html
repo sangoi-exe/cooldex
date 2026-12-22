@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Computer Use</title>
+    <link rel="stylesheet" href="viewer.css" />
+    <script src="viewer.js" defer></script>
+  </head>
+  <body data-state="connecting">
+    <header>
+      <h1 id="title">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="14" rx="2" />
+          <path d="M12 17v4m-4 0h8M9 7l2 6 1.5-2.5L15 9Z" />
+        </svg>
+        <span>Computer Use<span id="display"></span></span>
+      </h1>
+      <span id="status" role="status">Conectando</span>
+      <div class="actions">
+        <button id="handback" class="primary" type="button" hidden>
+          Devolver controle
+        </button>
+        <button id="fullscreen" type="button" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path class="expand" d="M3 7V3h4m6 0h4v4m0 6v4h-4m-6 0H3v-4" />
+            <path class="shrink" d="M7 3v4H3m14 0h-4V3m0 14v-4h4M3 13h4v4" />
+          </svg>
+          <span>Tela cheia</span>
+        </button>
+      </div>
+    </header>
+    <main>
+      <canvas
+        id="desktop"
+        width="1440"
+        height="900"
+        role="img"
+        aria-labelledby="title"
+        aria-describedby="status"
+        hidden
+      ></canvas>
+      <button id="reconnect" class="primary" type="button" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M16 7a7 7 0 1 0 .5 5.5M16 3v4h-4" />
+        </svg>
+        Reconectar
+      </button>
+      <p id="notice" role="alert" hidden>Tecla indisponível neste desktop</p>
+    </main>
+  </body>
+</html>

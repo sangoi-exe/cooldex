@@ -2722,6 +2722,7 @@ name = "codex-computer-use-extension"
 version = "0.177.3"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "clap",
  "codex-config",
@@ -2732,6 +2733,7 @@ dependencies = [
  "codex-protocol",
  "codex-utils-cargo-bin",
  "codex-utils-pty",
+ "futures",
  "image",
  "libc",
  "pretty_assertions",
@@ -2743,7 +2745,9 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
+ "x11rb",
 ]
 
 [[package]]

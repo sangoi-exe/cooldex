@@ -21,6 +21,7 @@ pub const SKY_DEFAULT_POST_ACTION_SLEEP_MS: u64 = 100;
 
 pub const START_TOOL_NAME: &str = "start";
 pub const GET_ENVIRONMENT_TOOL_NAME: &str = "get_environment";
+pub const SET_HUMAN_CONTROL_TOOL_NAME: &str = "set_human_control";
 pub const GET_SCREENSHOT_TOOL_NAME: &str = "get_screenshot";
 pub const SAVE_SCREENSHOT_TOOL_NAME: &str = "save_screenshot";
 pub const CLICK_TOOL_NAME: &str = "click";
@@ -38,6 +39,12 @@ pub struct StartArgs {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct GetEnvironmentArgs {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetHumanControlArgs {
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +205,7 @@ pub struct TypeTextArgs {
 pub enum ComputerUseRequest {
     Start(StartArgs),
     GetEnvironment(GetEnvironmentArgs),
+    SetHumanControl(SetHumanControlArgs),
     GetScreenshot(GetScreenshotArgs),
     SaveScreenshot(SaveScreenshotArgs),
     Click(ClickArgs),
@@ -214,6 +222,7 @@ impl ComputerUseRequest {
         match self {
             Self::Start(_) => START_TOOL_NAME,
             Self::GetEnvironment(_) => GET_ENVIRONMENT_TOOL_NAME,
+            Self::SetHumanControl(_) => SET_HUMAN_CONTROL_TOOL_NAME,
             Self::GetScreenshot(_) => GET_SCREENSHOT_TOOL_NAME,
             Self::SaveScreenshot(_) => SAVE_SCREENSHOT_TOOL_NAME,
             Self::Click(_) => CLICK_TOOL_NAME,
@@ -303,11 +312,19 @@ impl ScreenshotPayload {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ViewerStatus {
+    pub url: String,
+    pub connected: bool,
+    pub human_control: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputerUseOutput {
     Running {
         session_id: String,
         environment: DesktopEnvironment,
+        viewer: ViewerStatus,
     },
     Operation {
         session_id: String,
@@ -333,11 +350,13 @@ impl ComputerUseOutput {
             Self::Running {
                 session_id,
                 environment,
+                viewer,
             } => serde_json::json!({
                 "ok": true,
                 "state": SessionState::Running,
                 "session_id": session_id,
                 "environment": environment,
+                "viewer": viewer,
             }),
             Self::Operation {
                 session_id,
@@ -391,6 +410,8 @@ pub enum ComputerUseErrorCode {
     PrerequisiteMissing,
     SessionStartFailed,
     SessionUnhealthy,
+    ViewerNotConnected,
+    HumanControlActive,
     SkyTimeout,
     SkyCancelled,
     SkyFailed,

@@ -45,6 +45,7 @@ pub fn sky_invocation_for_request(
     match request {
         ComputerUseRequest::Start(_)
         | ComputerUseRequest::GetEnvironment(_)
+        | ComputerUseRequest::SetHumanControl(_)
         | ComputerUseRequest::Stop(_) => None,
         ComputerUseRequest::GetScreenshot(_) | ComputerUseRequest::SaveScreenshot(_) => {
             Some(SkyInvocation {

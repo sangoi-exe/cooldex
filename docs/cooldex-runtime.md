@@ -13,6 +13,17 @@ On Linux x86-64, including WSL, the enabled Computer Use extension with a succes
 - Missing `mcp_bin` and `sky_bin` leaves unbundled/source/legacy Computer Use unavailable. Do not invent a fallback runtime pair.
 - `codex-rs/ext/computer-use/AGENTS.md` is the Computer Use extension owner. Its live worktree reserves Xvfb starting at `FIRST_DISPLAY = 90` and scans a high display range rather than relying on the default allocation path; retain that high-range invariant unless current evidence changes it.
 
+### Watch or control a Computer Use desktop
+
+1. When an agent starts Computer Use, open the local link it supplies. The `start` and `get_environment` results include `viewer.url`, `viewer.connected` and `viewer.human_control`. The number in the browser header identifies the X display. The link stays the same on reuse of a healthy desktop. Each new desktop gets its own link.
+2. Open one browser tab on the same computer. The viewer uses `127.0.0.1`; a Windows browser needs loopback forwarding to the WSL instance. The initial state is **Somente leitura**. The agent can continue to work while you watch.
+3. To take over, ask the agent to call `set_human_control` with `{"enabled":true}` after you connect. When **Você está no controle** appears, click the target and use your mouse and keyboard. The agent's Computer Use input and both screenshot tools are blocked during the handoff. If a key is unavailable in the X keyboard layout, the page reports **Tecla indisponível neste desktop** without displaying the key. Browser and operating system shortcuts can intercept keys. The viewer does not synchronize clipboards.
+4. Before returning control, hide sensitive material. Select **Devolver controle** or close the tab. The agent can also revoke control with `{"enabled":false}`. After a disconnect, **Reconectar** starts a read-only connection and requires another grant for input. The agent checks `get_environment` and captures a fresh screenshot before acting. Stopping or replacing the desktop ends access at the old URL.
+
+The local URL gives access to the live screen. Do not share it. It can be present in the conversation and browser history. Enter passwords and verification codes directly on the desktop, not in chat. The viewer sends human input directly to the private X server without sending the keystrokes through MCP, logging them or recording a video. This does not isolate the desktop from local processes running as the same user, prevent the target application from processing input or hide screen contents after handback.
+
+The [viewer](../codex-rs/ext/computer-use/src/viewer.rs) serves its embedded browser assets and streams JPEG frames on demand. Its [X11 connection](../codex-rs/ext/computer-use/src/viewer/x11.rs) uses the session's authenticated local socket, XFixes for the cursor and XTEST for human input. Agent operations continue to use Sky. No separate VNC service or frontend installation is required.
+
 ## Product Architecture
 
 <!-- Merge-safety anchor: cache locking and initialization must not hand off the Tokio scheduler core; creator-thread retirement can deliver Linux PDEATHSIG to its subprocesses while the runtime remains alive. -->

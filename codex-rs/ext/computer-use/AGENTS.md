@@ -6,6 +6,8 @@
 its MCP sidecar implementation, and the bounded proprietary payload
 metadata under `vendor/openai/`.
 
+`src/session.rs` owns the private display and its viewer lifetime. `src/viewer.rs` owns loopback admission, streaming and control grants. `src/viewer/` contains the native X11 client and the embedded browser assets. Keep human input out of MCP results, Sky commands and logs. See the [operator flow](../../../docs/cooldex-runtime.md#watch-or-control-a-computer-use-desktop).
+
 ## Durable rules
 
 - Keep new runtime behavior out of `codex-core`.

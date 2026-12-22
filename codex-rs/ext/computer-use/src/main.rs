@@ -60,8 +60,13 @@ async fn main() -> anyhow::Result<()> {
         sky_binary_path: args.sky_bin,
         screenshot_dir: args.screenshot_dir,
     });
-    let service = ComputerUseServer::new(runtime);
-    let running = service.serve(stdio()).await?;
-    running.waiting().await?;
-    Ok(())
+    let service = ComputerUseServer::new(runtime.clone());
+    let result = async {
+        let running = service.serve(stdio()).await?;
+        running.waiting().await?;
+        Ok(())
+    }
+    .await;
+    runtime.shutdown().await;
+    result
 }

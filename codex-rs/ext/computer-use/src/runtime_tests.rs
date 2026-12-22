@@ -25,6 +25,7 @@ use crate::protocol::GetEnvironmentArgs;
 use crate::protocol::GetScreenshotArgs;
 use crate::protocol::InputOperation;
 use crate::protocol::SaveScreenshotArgs;
+use crate::protocol::SetHumanControlArgs;
 use crate::protocol::StartArgs;
 use crate::protocol::StopArgs;
 use crate::protocol::TypeTextArgs;
@@ -56,6 +57,26 @@ async fn runtime_start_and_stop_are_idempotent() {
         .execute(ComputerUseRequest::Start(StartArgs {}))
         .await
         .expect("second start");
+    assert_eq!(first, second);
+    let state = runtime
+        .execute(ComputerUseRequest::GetEnvironment(GetEnvironmentArgs {}))
+        .await
+        .expect("read viewer status");
+    assert_eq!(state, first);
+    let grant = runtime
+        .execute(ComputerUseRequest::SetHumanControl(SetHumanControlArgs {
+            enabled: true,
+        }))
+        .await
+        .expect_err("no viewer connected");
+    assert_eq!(grant.code, crate::ComputerUseErrorCode::ViewerNotConnected);
+    let revoked = runtime
+        .execute(ComputerUseRequest::SetHumanControl(SetHumanControlArgs {
+            enabled: false,
+        }))
+        .await
+        .expect("revoke without viewer");
+    assert_eq!(revoked, first);
     let stopped = runtime
         .execute(ComputerUseRequest::Stop(StopArgs {}))
         .await
@@ -66,9 +87,21 @@ async fn runtime_start_and_stop_are_idempotent() {
         .expect("second stop");
 
     let first_session_id = running_session_id(&first);
-    assert_eq!(running_session_id(&second), first_session_id);
     assert_eq!(stopped_session_id(&stopped), first_session_id);
     assert_eq!(stopped_session_id(&stopped_again), first_session_id);
+
+    let restarted = runtime
+        .execute(ComputerUseRequest::Start(StartArgs {}))
+        .await
+        .expect("restart after stop");
+    let viewer = running_viewer(&restarted);
+    assert_ne!(running_viewer(&first).url, viewer.url);
+    assert!(!viewer.connected);
+    assert!(!viewer.human_control);
+    let session_dir = harness.temp_root.join(running_session_id(&restarted));
+    assert!(session_dir.is_dir());
+    runtime.shutdown().await;
+    assert!(!session_dir.exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -601,6 +634,13 @@ enum SkyScriptMode {
     AbsoluteScreenshot,
     OutsideAbsoluteScreenshot,
     Blocking,
+}
+
+fn running_viewer(output: &ComputerUseOutput) -> &crate::ViewerStatus {
+    match output {
+        ComputerUseOutput::Running { viewer, .. } => viewer,
+        _ => panic!("expected a running session"),
+    }
 }
 
 fn running_session_id(output: &ComputerUseOutput) -> &str {

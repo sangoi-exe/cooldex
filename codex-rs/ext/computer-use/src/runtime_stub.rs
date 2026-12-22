@@ -24,6 +24,8 @@ impl LocalComputerUseRuntime {
     pub fn new(_config: LocalComputerUseRuntimeConfig) -> Self {
         Self
     }
+
+    pub async fn shutdown(&self) {}
 }
 
 impl ComputerUseRuntime for LocalComputerUseRuntime {

@@ -66,6 +66,13 @@ impl LocalComputerUseRuntime {
         }
     }
 
+    pub async fn shutdown(&self) {
+        let session = self.state.lock().await.session.take();
+        if let Some(session) = session {
+            let _ = session.stop().await;
+        }
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Computer Use session state transitions must remain serialized"
@@ -122,7 +129,10 @@ impl RuntimeState {
     ) -> Result<ComputerUseOutput, ComputerUseError> {
         match request {
             ComputerUseRequest::Start(_) => self.start_or_reuse_session(config).await,
-            ComputerUseRequest::GetEnvironment(_) => self.current_environment().await,
+            ComputerUseRequest::GetEnvironment(_) => self.current_environment(None).await,
+            ComputerUseRequest::SetHumanControl(args) => {
+                self.current_environment(Some(args.enabled)).await
+            }
             ComputerUseRequest::Stop(_) => self.stop_session().await,
             tool_request => self.run_sky_tool(config, tool_request, cancellation).await,
         }
@@ -135,25 +145,19 @@ impl RuntimeState {
         if let Some(session) = self.session.as_mut()
             && session.ensure_healthy().await.is_ok()
         {
-            return Ok(ComputerUseOutput::Running {
-                session_id: session.session_id().to_string(),
-                environment: session.environment().clone(),
-            });
+            return Ok(running_output(session).await);
         }
 
         self.stop_current_session_best_effort().await;
         let session = DesktopSession::start(&config.session).await?;
-        let session_id = session.session_id().to_string();
-        let environment = session.environment().clone();
-        self.last_session_id = Some(session_id.clone());
-        self.session = Some(session);
-        Ok(ComputerUseOutput::Running {
-            session_id,
-            environment,
-        })
+        self.last_session_id = Some(session.session_id().to_string());
+        Ok(running_output(self.session.insert(session)).await)
     }
 
-    async fn current_environment(&mut self) -> Result<ComputerUseOutput, ComputerUseError> {
+    async fn current_environment(
+        &mut self,
+        set_human_control: Option<bool>,
+    ) -> Result<ComputerUseOutput, ComputerUseError> {
         let Some(session) = self.session.as_mut() else {
             return Err(session_not_started_error());
         };
@@ -162,10 +166,10 @@ impl RuntimeState {
             return Err(error);
         }
 
-        Ok(ComputerUseOutput::Running {
-            session_id: session.session_id().to_string(),
-            environment: session.environment().clone(),
-        })
+        if let Some(enabled) = set_human_control {
+            session.viewer.set_human_control(enabled).await?;
+        }
+        Ok(running_output(session).await)
     }
 
     async fn stop_session(&mut self) -> Result<ComputerUseOutput, ComputerUseError> {
@@ -206,6 +210,14 @@ impl RuntimeState {
         if let Err(error) = session.ensure_healthy().await {
             self.stop_current_session_best_effort().await;
             return Err(error);
+        }
+
+        if session.viewer.status().await.human_control {
+            return Err(ComputerUseError::new(
+                ComputerUseErrorCode::HumanControlActive,
+                "Agent input and screenshots are disabled until the user returns control or you revoke it",
+                /*retryable*/ false,
+            ));
         }
 
         let sky_invocation = sky_invocation_for_request(config.sky_binary_path.clone(), &request)
@@ -265,6 +277,14 @@ impl RuntimeState {
         };
         self.last_session_id = Some(session.session_id().to_string());
         let _ = session.stop().await;
+    }
+}
+
+async fn running_output(session: &DesktopSession) -> ComputerUseOutput {
+    ComputerUseOutput::Running {
+        session_id: session.session_id().to_string(),
+        environment: session.environment().clone(),
+        viewer: session.viewer.status().await,
     }
 }
 
@@ -807,6 +827,7 @@ fn input_operation(request: &ComputerUseRequest) -> Option<InputOperation> {
         ComputerUseRequest::GetScreenshot(_)
         | ComputerUseRequest::SaveScreenshot(_)
         | ComputerUseRequest::GetEnvironment(_)
+        | ComputerUseRequest::SetHumanControl(_)
         | ComputerUseRequest::Start(_)
         | ComputerUseRequest::Stop(_) => None,
     }

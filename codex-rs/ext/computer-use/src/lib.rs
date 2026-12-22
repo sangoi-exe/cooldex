@@ -9,6 +9,8 @@ mod server;
 mod session;
 mod sky;
 mod vendor;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod viewer;
 
 pub use extension::CODEX_COMPUTER_USE_MCP_BIN_ENV_VAR;
 pub use extension::CODEX_COMPUTER_USE_OPENBOX_BIN_ENV_VAR;
@@ -31,6 +33,7 @@ pub use protocol::SKY_DEFAULT_MOUSE_SIZE_PX;
 pub use protocol::SKY_DEFAULT_POST_ACTION_SLEEP_MS;
 pub use protocol::SKY_DEFAULT_TIMEOUT_MS;
 pub use protocol::ScreenshotPayload;
+pub use protocol::ViewerStatus;
 pub use runtime::LocalComputerUseRuntime;
 pub use runtime::LocalComputerUseRuntimeConfig;
 pub use server::ComputerUseRuntime;

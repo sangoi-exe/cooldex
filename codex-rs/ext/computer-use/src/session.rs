@@ -29,6 +29,7 @@ mod imp {
     use crate::protocol::SCREENSHOT_VIEWPORT_DPI;
     use crate::protocol::SCREENSHOT_VIEWPORT_HEIGHT;
     use crate::protocol::SCREENSHOT_VIEWPORT_WIDTH;
+    use crate::viewer::Viewer;
 
     const SESSION_DIR_MODE: u32 = 0o700;
     const XAUTHORITY_MODE: u32 = 0o600;
@@ -85,6 +86,7 @@ mod imp {
         xauthority_path: PathBuf,
         sky_output_dir: PathBuf,
         environment: DesktopEnvironment,
+        pub(crate) viewer: Viewer,
         openbox: OwnedChild,
         xvfb: OwnedChild,
         shutdown_grace_period: Duration,
@@ -104,10 +106,10 @@ mod imp {
             let session_dir = config.temp_root.join(&session_id);
             create_private_dir(&session_dir).map_err(session_start_failed)?;
             let xauthority_path = session_dir.join(".Xauthority");
-            if let Err(error) = write_xauthority_file(&xauthority_path) {
+            let cookie = write_xauthority_file(&xauthority_path).map_err(|error| {
                 let _ = cleanup_private_session_dir(&session_dir);
-                return Err(session_start_failed(error));
-            }
+                session_start_failed(error)
+            })?;
             let sky_output_dir = session_dir.join("sky-output");
             if let Err(error) = create_private_dir(&sky_output_dir) {
                 let _ = cleanup_private_session_dir(&session_dir);
@@ -166,12 +168,23 @@ mod imp {
                 return Err(error);
             }
 
+            let viewer = match Viewer::open(&environment, cookie).await {
+                Ok(viewer) => viewer,
+                Err(error) => {
+                    let _ = openbox.terminate(config.shutdown_grace_period).await;
+                    let _ = xvfb.terminate(config.shutdown_grace_period).await;
+                    let _ = cleanup_private_session_dir(&session_dir);
+                    return Err(session_start_failed(error));
+                }
+            };
+
             Ok(Self {
                 session_id,
                 session_dir,
                 xauthority_path,
                 sky_output_dir,
                 environment,
+                viewer,
                 openbox,
                 xvfb,
                 shutdown_grace_period: config.shutdown_grace_period,
@@ -201,10 +214,18 @@ mod imp {
         pub async fn ensure_healthy(&mut self) -> Result<(), ComputerUseError> {
             self.xvfb.ensure_running("Xvfb").await?;
             self.openbox.ensure_running("Openbox").await?;
+            if self.viewer.is_finished() {
+                return Err(ComputerUseError::new(
+                    ComputerUseErrorCode::SessionUnhealthy,
+                    "Computer Use viewer exited unexpectedly",
+                    /*retryable*/ true,
+                ));
+            }
             Ok(())
         }
 
         pub async fn stop(mut self) -> Result<String, ComputerUseError> {
+            self.viewer.close().await;
             self.openbox
                 .terminate(self.shutdown_grace_period)
                 .await
@@ -311,7 +332,7 @@ mod imp {
         format!("computer-use-{:016x}", u64::from_be_bytes(bytes))
     }
 
-    fn write_xauthority_file(path: &Path) -> io::Result<()> {
+    fn write_xauthority_file(path: &Path) -> io::Result<[u8; XAUTHORITY_COOKIE_BYTES]> {
         let mut cookie = [0_u8; XAUTHORITY_COOKIE_BYTES];
         let mut rng = OsRng;
         rng.try_fill_bytes(&mut cookie).map_err(|error| {
@@ -325,7 +346,7 @@ mod imp {
             .open(path)?;
         write_xauthority_record(&mut file, &cookie)?;
         file.flush()?;
-        Ok(())
+        Ok(cookie)
     }
 
     fn write_xauthority_record(

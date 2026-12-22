@@ -670,6 +670,15 @@ patterns = [
 ]
 surfaces = ["cli"]
 
+# The session viewer embeds these resources in the Computer Use sidecar.
+[[path_rules]]
+patterns = [
+  "codex-rs/ext/computer-use/src/viewer/index.html",
+  "codex-rs/ext/computer-use/src/viewer/viewer.css",
+  "codex-rs/ext/computer-use/src/viewer/viewer.js",
+]
+packages = ["codex-computer-use-extension"]
+
 # Non-Rust inputs under this root also belong to the multi-env package.
 [[path_rules]]
 patterns = ["codex-rs/ext/multi-env-copy-file/**"]

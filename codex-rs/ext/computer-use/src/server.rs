@@ -42,25 +42,23 @@ use crate::protocol::PRESS_KEY_TOOL_NAME;
 use crate::protocol::PressKeyArgs;
 use crate::protocol::SAVE_SCREENSHOT_TOOL_NAME;
 use crate::protocol::SCROLL_TOOL_NAME;
+use crate::protocol::SET_HUMAN_CONTROL_TOOL_NAME;
 use crate::protocol::START_TOOL_NAME;
 use crate::protocol::STOP_TOOL_NAME;
 use crate::protocol::SaveScreenshotArgs;
 use crate::protocol::ScrollArgs;
+use crate::protocol::SetHumanControlArgs;
 use crate::protocol::StartArgs;
 use crate::protocol::StopArgs;
 use crate::protocol::TYPE_TEXT_TOOL_NAME;
 use crate::protocol::TypeTextArgs;
 use crate::sky::screenshot_content_block;
 
-const COMPUTER_USE_SERVER_INSTRUCTIONS: &str = "Use these tools to control the owned WSL/Linux Computer Use desktop. Call start first. \
-Use get_environment before launching GUI apps through shell or exec into the returned DISPLAY \
-and XAUTHORITY. Use get_screenshot to observe before coordinate-based input, perform one \
-mutating action at a time, then observe again instead of reusing stale coordinates or focus \
-assumptions. Call stop when you are done with the session.";
-const START_TOOL_DESCRIPTION: &str = "Start or reuse the owned Computer Use desktop session. Call this before get_environment, \
-get_screenshot, or any input tool.";
-const GET_ENVIRONMENT_TOOL_DESCRIPTION: &str = "Return DISPLAY and XAUTHORITY for the running Computer Use session so shell or exec can \
-launch GUI apps into this desktop.";
+const COMPUTER_USE_SERVER_INSTRUCTIONS: &str = "Control the owned WSL/Linux desktop. Call start first and immediately relay viewer.url and environment.display to the user through the caller. Use get_environment before launching GUI apps with the returned DISPLAY and XAUTHORITY. Use get_environment to check viewer.connected before granting control on request or when needed. Never ask for secrets in chat. During human control do not observe or act on the desktop. Revoke with set_human_control or check get_environment until viewer.human_control is false, then take a fresh screenshot. Take one action at a time. Use get_screenshot before coordinate input and after each action. Call stop when done.";
+const START_TOOL_DESCRIPTION: &str = "Start or reuse the owned desktop. Immediately relay viewer.url and environment.display to the user through the caller.";
+const GET_ENVIRONMENT_TOOL_DESCRIPTION: &str =
+    "Return DISPLAY, XAUTHORITY, the viewer link, connection status and who controls the desktop.";
+const SET_HUMAN_CONTROL_TOOL_DESCRIPTION: &str = "Set enabled=true to grant exclusive control to the connected viewer, or false to revoke it. Returns the updated session state.";
 const GET_SCREENSHOT_TOOL_DESCRIPTION: &str = "Capture the current desktop as an original-detail JPEG. Use this to observe state before \
 coordinate-based input and again after each mutating action.";
 const SAVE_SCREENSHOT_TOOL_DESCRIPTION: &str = "Capture the current desktop as an original-detail JPEG and save it to the configured screenshot directory. Returns the image and its saved path.";
@@ -257,6 +255,15 @@ pub fn computer_use_tools() -> Vec<Tool> {
                 .idempotent(true)
                 .open_world(false),
         ),
+        tool_definition::<SetHumanControlArgs>(
+            SET_HUMAN_CONTROL_TOOL_NAME,
+            SET_HUMAN_CONTROL_TOOL_DESCRIPTION,
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(true),
+        ),
         tool_definition::<GetScreenshotArgs>(
             GET_SCREENSHOT_TOOL_NAME,
             GET_SCREENSHOT_TOOL_DESCRIPTION,
@@ -411,6 +418,10 @@ fn parse_call_tool_request(
         }
         GET_ENVIRONMENT_TOOL_NAME => parse_tool_args::<GetEnvironmentArgs>(arguments, &tool_name)
             .map(ComputerUseRequest::GetEnvironment),
+        SET_HUMAN_CONTROL_TOOL_NAME => {
+            parse_tool_args::<SetHumanControlArgs>(arguments, &tool_name)
+                .map(ComputerUseRequest::SetHumanControl)
+        }
         GET_SCREENSHOT_TOOL_NAME => parse_tool_args::<GetScreenshotArgs>(arguments, &tool_name)
             .map(ComputerUseRequest::GetScreenshot),
         SAVE_SCREENSHOT_TOOL_NAME => parse_tool_args::<SaveScreenshotArgs>(arguments, &tool_name)

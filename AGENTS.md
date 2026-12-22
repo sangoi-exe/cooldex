@@ -78,7 +78,7 @@ Before any local source promotion, read the [complete lane procedure](docs/coold
 
 ## Computer Use Operator Contract
 
-Before changing Computer Use, read the [runtime and capture contract](docs/cooldex-runtime.md#computer-use-operator-contract) and [extension guide](codex-rs/ext/computer-use/AGENTS.md). Preserve the private display, high display range and complete runtime pair; no fallback to mixed sources.
+Before changing Computer Use, read the [runtime, viewer and capture contract](docs/cooldex-runtime.md#computer-use-operator-contract) and [extension guide](codex-rs/ext/computer-use/AGENTS.md). Preserve the private high-range display, session-local viewer and complete runtime pair; no mixed sources. Embedded viewer assets select the extension for validation.
 
 ## Upstream Defect Policy
 

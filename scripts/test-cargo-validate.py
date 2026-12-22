@@ -62,6 +62,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-cli": "cli",
             "codex-cloud-config": "cloud-config",
             "codex-collaboration-mode-templates": "collaboration-mode-templates",
+            "codex-computer-use-extension": "ext/computer-use",
             "codex-config": "config",
             "codex-config-schema": "config-schema",
             "codex-core": "core",
@@ -165,6 +166,7 @@ class CargoValidateTests(unittest.TestCase):
                             "doctest": package_name
                             not in {
                                 "codex-ansi-escape",
+                                "codex-computer-use-extension",
                                 "codex-diagnostics",
                                 "codex-direct-tool-timing",
                                 "codex-file-search",
@@ -1751,6 +1753,10 @@ class CargoValidateTests(unittest.TestCase):
             (
                 ("--file", "codex-rs/core/Cargo.toml"),
                 ("--wsl-test-filter", "codex-core", "test(=core_case)"),
+            ),
+            (
+                ("--file", "codex-rs/ext/computer-use/src/viewer/index.html"),
+                ("--wsl-test-filter", "codex-computer-use-extension", "test(viewer::)"),
             ),
             (
                 ("--file", "codex-rs/app-server/src/message_processor.rs"),

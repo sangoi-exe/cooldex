@@ -33,8 +33,14 @@ rmcp = { workspace = true, default-features = false, features = ["schemars", "se
 schemars = "1.2.1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync", "time"] }
 tracing = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+futures = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+x11rb = { version = "0.13.2", features = ["xfixes", "xtest"] }
 
 [dev-dependencies]
 codex-utils-cargo-bin = { workspace = true }

@@ -32,10 +32,13 @@ use crate::protocol::PRESS_KEY_TOOL_NAME;
 use crate::protocol::SAVE_SCREENSHOT_TOOL_NAME;
 use crate::protocol::SCREENSHOT_MIME_TYPE;
 use crate::protocol::SCROLL_TOOL_NAME;
+use crate::protocol::SET_HUMAN_CONTROL_TOOL_NAME;
 use crate::protocol::START_TOOL_NAME;
 use crate::protocol::STOP_TOOL_NAME;
 use crate::protocol::SaveScreenshotArgs;
+use crate::protocol::SetHumanControlArgs;
 use crate::protocol::TYPE_TEXT_TOOL_NAME;
+use crate::protocol::ViewerStatus;
 use crate::sky::validated_screenshot_payload_from_jpeg;
 use image::DynamicImage;
 use image::ImageBuffer;
@@ -93,6 +96,7 @@ fn tool_inventory_matches_contract() {
         vec![
             START_TOOL_NAME.to_string(),
             GET_ENVIRONMENT_TOOL_NAME.to_string(),
+            "set_human_control".to_string(),
             GET_SCREENSHOT_TOOL_NAME.to_string(),
             SAVE_SCREENSHOT_TOOL_NAME.to_string(),
             CLICK_TOOL_NAME.to_string(),
@@ -107,8 +111,9 @@ fn tool_inventory_matches_contract() {
     assert_eq!(
         descriptions,
         vec![
-            "Start or reuse the owned Computer Use desktop session. Call this before get_environment, get_screenshot, or any input tool.".to_string(),
-            "Return DISPLAY and XAUTHORITY for the running Computer Use session so shell or exec can launch GUI apps into this desktop.".to_string(),
+            "Start or reuse the owned desktop. Immediately relay viewer.url and environment.display to the user through the caller.".to_string(),
+            "Return DISPLAY, XAUTHORITY, the viewer link, connection status and who controls the desktop.".to_string(),
+            "Set enabled=true to grant exclusive control to the connected viewer, or false to revoke it. Returns the updated session state.".to_string(),
             "Capture the current desktop as an original-detail JPEG. Use this to observe state before coordinate-based input and again after each mutating action.".to_string(),
             "Capture the current desktop as an original-detail JPEG and save it to the configured screenshot directory. Returns the image and its saved path.".to_string(),
             "Click one desktop coordinate in the Computer Use display, then refresh your observation before the next action.".to_string(),
@@ -132,6 +137,11 @@ fn tool_inventory_matches_contract() {
             .destructive(false)
             .idempotent(true)
             .open_world(false),
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(true)
+            .open_world(true),
         ToolAnnotations::new()
             .read_only(true)
             .destructive(false)
@@ -197,7 +207,7 @@ fn server_info_instructions_match_operating_sequence() {
     assert_eq!(
         info.instructions.as_deref(),
         Some(
-            "Use these tools to control the owned WSL/Linux Computer Use desktop. Call start first. Use get_environment before launching GUI apps through shell or exec into the returned DISPLAY and XAUTHORITY. Use get_screenshot to observe before coordinate-based input, perform one mutating action at a time, then observe again instead of reusing stale coordinates or focus assumptions. Call stop when you are done with the session."
+            "Control the owned WSL/Linux desktop. Call start first and immediately relay viewer.url and environment.display to the user through the caller. Use get_environment before launching GUI apps with the returned DISPLAY and XAUTHORITY. Use get_environment to check viewer.connected before granting control on request or when needed. Never ask for secrets in chat. During human control do not observe or act on the desktop. Revoke with set_human_control or check get_environment until viewer.human_control is false, then take a fresh screenshot. Take one action at a time. Use get_screenshot before coordinate input and after each action. Call stop when done."
         )
     );
 }
@@ -205,6 +215,16 @@ fn server_info_instructions_match_operating_sequence() {
 #[test]
 fn input_schemas_expose_local_contract_descriptions() {
     let tools = computer_use_tools();
+    let control = tools
+        .iter()
+        .find(|tool| tool.name.as_ref() == SET_HUMAN_CONTROL_TOOL_NAME)
+        .expect("set_human_control tool");
+    assert_eq!(control.input_schema["required"], json!(["enabled"]));
+    assert_eq!(
+        control.input_schema["properties"]["enabled"]["type"],
+        "boolean"
+    );
+    assert_eq!(control.input_schema["additionalProperties"], false);
     let click_tool = tools
         .iter()
         .find(|tool| tool.name.as_ref() == CLICK_TOOL_NAME)
@@ -291,6 +311,11 @@ async fn dispatch_returns_visible_session_state_on_start_and_stop() {
             ComputerUseOutput::Running {
                 session_id: "session-123".to_string(),
                 environment: DesktopEnvironment::new(":99", "/tmp/.Xauthority"),
+                viewer: ViewerStatus {
+                    url: "http://127.0.0.1:1234/example/".to_string(),
+                    connected: false,
+                    human_control: false,
+                },
             },
             json!({
                 "ok": true,
@@ -304,6 +329,11 @@ async fn dispatch_returns_visible_session_state_on_start_and_stop() {
                     "depth": 24,
                     "dpi": 96,
                     "scale": 1,
+                },
+                "viewer": {
+                    "url": "http://127.0.0.1:1234/example/",
+                    "connected": false,
+                    "human_control": false,
                 },
             }),
         ),
@@ -501,10 +531,52 @@ async fn dispatch_save_screenshot_rejects_arguments_and_preserves_error_format()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dispatch_maps_parse_failures_to_invalid_argument_without_runtime_call() {
+async fn dispatch_requires_a_boolean_for_human_control() {
     let runtime = FakeRuntime::success(ComputerUseOutput::Running {
         session_id: "session-789".to_string(),
         environment: DesktopEnvironment::new(":99", "/tmp/.Xauthority"),
+        viewer: ViewerStatus {
+            url: "http://127.0.0.1:1234/example/".to_string(),
+            connected: true,
+            human_control: true,
+        },
+    });
+    for args in [
+        json!({}),
+        json!({"enabled": "true"}),
+        json!({"enabled": true, "extra": 1}),
+    ] {
+        let result = dispatch_tool_call(
+            &runtime,
+            CallToolRequestParams::new(SET_HUMAN_CONTROL_TOOL_NAME).with_arguments(arguments(args)),
+        )
+        .await
+        .expect("dispatch invalid control arguments");
+        assert_eq!(result.is_error, Some(true));
+    }
+    let result = dispatch_tool_call(
+        &runtime,
+        CallToolRequestParams::new(SET_HUMAN_CONTROL_TOOL_NAME)
+            .with_arguments(arguments(json!({"enabled": true}))),
+    )
+    .await
+    .expect("dispatch grant");
+    assert_eq!(
+        runtime.requests(),
+        vec![ComputerUseRequest::SetHumanControl(SetHumanControlArgs {
+            enabled: true
+        })]
+    );
+    assert_eq!(
+        result.structured_content.expect("running state")["viewer"]["human_control"],
+        true
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_maps_parse_failures_to_invalid_argument_without_runtime_call() {
+    let runtime = FakeRuntime::success(ComputerUseOutput::Stopped {
+        session_id: "session-789".to_string(),
     });
 
     let result = dispatch_tool_call(
