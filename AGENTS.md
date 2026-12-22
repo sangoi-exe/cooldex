@@ -33,23 +33,26 @@
 <!-- Merge-safety anchor: semantic integration retains registered resident read-only Recon evidence and direct-follower propagation even without textual conflicts. -->
 <!-- Merge-safety anchor: adoption, merge, and correction tests use clean committed candidates; a real merge checkpoint does not authorize publication. -->
 
-Start with the net upstream tree diff. Pin verified commit OIDs in Bash: `base` (local `main`, last examined), `tip` (observed `upstream/main`) and `fork` (actual `dev`). These local defaults may be stale; triage is read-only and never fetches or advances the cursor. Verify base is an ancestor of tip. The cursor need not be the merge-base and is not an adoption or test baseline; product version identifies a build or release.
+Compare product behavior by code, not by commit. Pin the local `dev` and requested reference OIDs as `fork` and `tip` (`main` means local `main`). Start with the two-tree diff below. Trace additions, moves and fork equivalents through live consumers and tests. For triage across the divergence, set `base` to the verified merge base. The interval alone misses fork-only changes.
 
-Use `--since` when the last assessment's task log identifies the upstream/fork pair and ancestry holds (base → previous upstream → tip, previous fork → fork). Otherwise use the full comparison. Choose an exact area with matching `source` rows from the TSV or omit `--area` for all matching source areas.
+For sync, use the last examined `main` as `base` and observed `upstream/main` as `tip`. The cursor prioritizes new work. It need not be the merge base and is not the adoption or test baseline. Product version identifies a build or release. An empty interval does not mean parity. Verify ancestry; local refs can be stale. Triage never fetches or moves refs.
 
 ```bash
+# Product comparison with local main. For sync, use the pinned base and tip above instead.
+fork=$(git rev-parse --verify 'refs/heads/dev^{commit}')
+tip=$(git rev-parse --verify 'refs/heads/main^{commit}')
+base=$(git merge-base --all "$fork" "$tip")  # verify one common base
+git diff --no-renames --name-status "$fork" "$tip"
 triage=(python3 tools/upstream-triage.py --base "$base" --upstream "$tip" --fork "$fork")
-# Incremental: set previous_upstream and previous_fork to the assessed OIDs.
-# Full: omit the next line and the recheck patch.
-triage+=(--since "$previous_upstream" "$previous_fork")
-"${triage[@]}"                  # summary
-"${triage[@]}" --paths          # complete TSV
+# Sync only: add --since for a logged pair if base → previous_upstream → tip and previous_fork → fork.
+# triage+=(--since "$previous_upstream" "$previous_fork")
+"${triage[@]}" --paths
 "${triage[@]}" --patch upstream --area codex-rs/tui
-"${triage[@]}" --patch recheck --area codex-rs/core
+# With --since: "${triage[@]}" --patch recheck --area codex-rs/core
 ```
 
-- Count rename endpoints separately. Read `upstream` first: changes since the previous upstream (or base), including reversals absent from the net diff. Of the remaining net paths, `recheck` covers those changed on the fork since the pair, not all fork changes. The rest are `carry`, not closed.
-- Patches focus on likely Rust `source` (including new files under `src/` in crates with fork manifests) and rename counterparts: previous upstream (or base) to tip, or previous fork to fork for rechecks. Inspect `related` changes for independent behavior, `removed` paths and `equal` entries (including paths absent from both tip and fork). Areas suggest navigation, not ownership. Git equality or difference cannot decide behavioral equivalence.
+- Count rename endpoints separately. `upstream` covers changes since the previous tip or base, including recent reversals. Of the remaining net paths, `recheck` covers changes since the previous fork; `carry` stays open.
+- Triage patches show likely Rust `source` in crates with fork manifests and paired renames, not the two-tree diff. Use an exact TSV area with source rows or omit `--area`. Inspect `related` (including new crates), `removed` and `equal` (possibly absent on both sides). Areas and Git identity do not decide behavior.
 - Apply [RSI](/home/lucas/.codex/.base_instructions/sangoi_base_instructions.md#proactive-maintenance-boundaries) to this sync procedure and `tools/upstream-triage.py`. Implement and validate concrete improvements in the same round. Keep triage read-only. Normal review applies.
 - Split independent components or contracts across parallel read-only `Recon Agent` assignments on the same OIDs. Require registered Recon for semantic integration and uncertain ownership. Related hunks can share one assignment. Have each compare upstream changes with the actual fork, identify changed contracts and direct followers, and report reviewed, blocked and unreviewed surfaces. Reconcile findings across components by current owner and behavioral family. Reopen judgments affected by changed dependencies even outside the inventory. Reconcile older pending families with later adoption and the actual fork; carry unresolved work even without net changes.
 - Account for every endpoint and family separately from semantic coverage (reviewed, blocked, unreviewed). Record immutable (base, tip], the assessed (tip, fork), any `--since` pair, families, coverage, gaps, dispositions (evaluated, incorporated, discarded, pending), destination fork commits and actual validation in the task log and `.sangoi/CHANGELOG.md`. Evaluated means examined to the stated depth, not approved, adopted or shipped. Consult and record individual commits only for intent, dependencies, supersession or disposition; hunks can differ.
@@ -174,7 +177,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 - [Compaction continuity](docs/cooldex-runtime.md#compaction-continuity) — `codex-rs/core/src/session/post_compact_recovery.rs` projects the window note and one-shot developer directive. `codex-rs/core/src/agents_md_manager.rs` stages the project instruction refresh for installation.
 - [MultiAgentV2 child identity and role configuration](docs/cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration) — fresh role projection and instruction sources, full-history identity, and child lifecycle owners.
 - [Native V2 coordination and turn lifecycle](docs/cooldex-runtime.md#native-v2-coordination-and-turn-lifecycle) — conditional wait, status presentation, terminal-error wake, admission, and finishing.
-- `scripts/cargo-guard.sh`, `scripts/cargo-validate.py`, `scripts/cargo-validation.toml`, and `scripts/cooldex/rust-blast-radius-guard.py` — guarded Rust execution, automatic WSL mapping, explicit native, affected-package WSL, and Python runtime case focus, validation policy, and impact-inventory owners.
+- `scripts/cargo-guard.sh`, `scripts/cargo-validate.py`, `scripts/cargo-validation.toml`, and `scripts/cooldex/rust-blast-radius-guard.py` — guarded Rust execution and WSL archive replay, automatic WSL mapping, explicit native, affected-package WSL, and Python runtime case focus, validation policy, and impact-inventory owners.
 - `codex-rs/utils/cache/src/lib.rs` and `codex-rs/utils/cache/Cargo.toml` — synchronous cache locking and outside-lock shared initialization without Tokio scheduler handoff; preserve the creator-thread lifetime seam during upstream merges.
 - `justfile` / `build-local-codex-package-inputs` — complete local source-input owner for the CLI, Code Mode host, exec server, bwrap, and Computer Use MCP; prepares the exact GNU V8 archive/binding pair through `scripts/codex_package/v8.py` before guarded Cargo.
 - `scripts/build_codex_package.py` and `scripts/codex_package/` — package assembly and layout validation. [Local staging and readback](docs/cooldex-operations.md#mechanical-staging-and-installed-readback) use `scripts/codex_package/local.py`; selection stays with the operator.
