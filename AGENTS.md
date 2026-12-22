@@ -33,12 +33,12 @@
 <!-- Merge-safety anchor: semantic integration retains registered resident read-only Recon evidence and direct-follower propagation even without textual conflicts. -->
 <!-- Merge-safety anchor: adoption, merge, and correction tests use clean committed candidates; a real merge checkpoint does not authorize publication. -->
 
-Compare product behavior by code, not by commit. Pin the local `dev` and requested reference OIDs as `fork` and `tip` (`main` means local `main`). Start with the two-tree diff below. Trace additions, moves and fork equivalents through live consumers and tests. For triage across the divergence, set `base` to the verified merge base. The interval alone misses fork-only changes.
+Compare code, not commits. Pin local `dev` and the requested ref as `fork` and `tip`. Start with the two-tree diff: triage alone misses fork-only changes. Trace additions, moves and equivalents through consumers and tests. Use the unique merge base for divergence triage.
 
-For sync, use the last examined `main` as `base` and observed `upstream/main` as `tip`. The cursor prioritizes new work. It need not be the merge base and is not the adoption or test baseline. Product version identifies a build or release. An empty interval does not mean parity. Verify ancestry; local refs can be stale. Triage never fetches or moves refs.
+For sync, `base` is the last examined `main`; `tip` is observed `upstream/main`. This cursor prioritizes new work, not adoption or tests. It need not be the merge base. An empty interval does not mean parity. Version identifies a build or release. Check ancestry and ref freshness. Triage never fetches or moves refs.
 
 ```bash
-# Product comparison with local main. For sync, use the pinned base and tip above instead.
+# Local main comparison. For sync, substitute the refs above.
 fork=$(git rev-parse --verify 'refs/heads/dev^{commit}')
 tip=$(git rev-parse --verify 'refs/heads/main^{commit}')
 base=$(git merge-base --all "$fork" "$tip")  # verify one common base

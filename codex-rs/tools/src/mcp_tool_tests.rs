@@ -44,6 +44,30 @@ fn code_mode_omits_only_inferred_types_after_mcp_compaction() {
 }
 
 #[test]
+fn boolean_item_schemas_survive_responses_normalization_in_code_mode() {
+    let external = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "values": {"type": "array", "items": true, "allOf": [{"items": {"type": "number"}}]},
+            "empty": {"type": "array", "items": false}
+        }
+    });
+    let tool = mcp_tool("plot", "Plot", external.clone());
+    let parsed = parse_mcp_tool(&tool).expect("parse MCP input");
+    let code_mode = parsed.input_schema.to_code_mode_value();
+    assert_eq!(code_mode, external);
+    assert_eq!(
+        codex_code_mode::render_json_schema_to_typescript(&code_mode),
+        "{ empty?: Array<never>; values?: Array<unknown> & Array<number>; }"
+    );
+    let mut direct = external;
+    direct["properties"]["values"]["items"] = serde_json::json!({"type": "string"});
+    direct["properties"]["empty"]["items"] = serde_json::json!({"type": "string"});
+    direct["properties"]["values"]["allOf"][0]["type"] = serde_json::json!("array");
+    assert_eq!(serde_json::to_value(&parsed.input_schema).unwrap(), direct);
+}
+
+#[test]
 fn code_mode_does_not_intersect_numeric_items_with_the_responses_string_default() {
     let mut wire = serde_json::json!({
         "type": "object",

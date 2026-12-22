@@ -332,7 +332,7 @@ impl ToolSearchHandler {
                 }) else {
                     continue;
                 };
-                // Ranked results stand alone, unlike catalog entries in a live V8 cell.
+                // Merge-safety anchor: ranked results reconstruct standalone declarations from the structured catalog.
                 let signature = definition.signature.as_deref().ok_or_else(|| {
                     FunctionCallError::Fatal(format!("missing Code Mode signature for {name}"))
                 })?;

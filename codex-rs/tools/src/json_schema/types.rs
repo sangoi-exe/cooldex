@@ -32,6 +32,14 @@ pub enum JsonSchemaType {
     Multiple(Box<[JsonSchemaPrimitiveType]>),
 }
 
+/// A type added only for Responses. A boolean schema replaces the entire node;
+/// otherwise Code Mode removes only the inferred type.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodeModeSchemaHint {
+    pub path: jsonptr::PointerBuf,
+    pub original_boolean: Option<bool>,
+}
+
 /// Generic JSON-Schema subset needed for our tool definitions.
 ///
 /// Stored strings and sequences do not grow, so they do not retain spare capacity.
@@ -41,10 +49,9 @@ pub struct JsonSchema {
     /// Explicit ordinary MCP server input schema limit; never sent as JSON Schema.
     #[serde(skip)]
     pub mcp_input_schema_max_bytes: Option<usize>,
-    /// Pointers from the schema root to types inferred for Responses compatibility.
-    /// Code Mode can render the schema without those inferred constraints.
+    /// Root-relative changes to undo when rendering the external tool in Code Mode.
     #[serde(skip)]
-    pub inferred_type_paths: Box<[jsonptr::PointerBuf]>,
+    pub code_mode_hints: Box<[CodeModeSchemaHint]>,
     #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub schema_ref: Option<Box<str>>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -82,15 +89,17 @@ pub struct JsonSchema {
 }
 
 impl JsonSchema {
-    // Merge-safety anchor: Code Mode drops inferred constraints without changing the Responses schema.
+    // Merge-safety anchor: restore boolean schemas and drop inferred types only for Code Mode.
     pub(crate) fn to_code_mode_value(&self) -> JsonValue {
         let mut schema = serde_json::to_value(self).expect("tool schema contains only JSON values");
-        for path in &self.inferred_type_paths {
-            if let Some(node) = schema
-                .pointer_mut(path.as_str())
-                .and_then(JsonValue::as_object_mut)
-            {
-                node.remove("type");
+        for hint in &self.code_mode_hints {
+            let Some(node) = schema.pointer_mut(hint.path.as_str()) else {
+                continue;
+            };
+            if let Some(original) = hint.original_boolean {
+                *node = JsonValue::Bool(original);
+            } else if let Some(object) = node.as_object_mut() {
+                object.remove("type");
             }
         }
         schema

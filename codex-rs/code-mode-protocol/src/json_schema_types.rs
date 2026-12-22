@@ -113,28 +113,11 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             return self.render_ref(map, context);
         }
 
-        if let Some(value) = map.get("const") {
-            return TypeExpression::atom(self.render_literal(value));
-        }
-
-        if let Some(values) = map.get("enum").and_then(JsonValue::as_array) {
-            let mut rendered = Vec::new();
-            for value in values {
-                let literal = self.render_literal(value);
-                if self.render_work_budget_exhausted {
-                    return TypeExpression::unknown();
-                }
-                if !self.consume_render_work(literal.len()) {
-                    return TypeExpression::unknown();
-                }
-                rendered.push(TypeExpression::atom(literal));
-            }
-            if !rendered.is_empty() {
-                return TypeExpression::union(rendered);
-            }
-        }
-
-        if !map.contains_key("type") && !matches!(context, SchemaContext::TypedComposition(_)) {
+        if !map.contains_key("type")
+            && !map.contains_key("const")
+            && !map.contains_key("enum")
+            && !matches!(context, SchemaContext::TypedComposition(_))
+        {
             // For a union like (null | object), apply every sibling at each
             // type. Object constraints inside a sibling allOf still allow null.
             for key in ["anyOf", "oneOf"] {
@@ -224,6 +207,28 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
         map: &serde_json::Map<String, JsonValue>,
         context: SchemaContext<'_>,
     ) -> TypeExpression {
+        // Merge-safety anchor: a literal is one constraint, not a shortcut past composition siblings.
+        if let Some(value) = map.get("const") {
+            return TypeExpression::atom(self.render_literal(value));
+        }
+
+        if let Some(values) = map.get("enum").and_then(JsonValue::as_array) {
+            let mut rendered = Vec::new();
+            for value in values {
+                let literal = self.render_literal(value);
+                if self.render_work_budget_exhausted {
+                    return TypeExpression::unknown();
+                }
+                if !self.consume_render_work(literal.len()) {
+                    return TypeExpression::unknown();
+                }
+                rendered.push(TypeExpression::atom(literal));
+            }
+            if !rendered.is_empty() {
+                return TypeExpression::union(rendered);
+            }
+        }
+
         if let Some(schema_type) = map.get("type") {
             if let Some(types) = schema_type.as_array() {
                 let mut rendered = Vec::new();
@@ -328,7 +333,12 @@ impl<'a> JsonSchemaTypeRenderer<'a> {
             return referenced_type;
         }
 
-        let sibling_type = self.render_map(&siblings, context);
+        // The referenced value can still be null when a sibling requires an object property.
+        let sibling_context = match context {
+            SchemaContext::Standalone => SchemaContext::Composition,
+            _ => context,
+        };
+        let sibling_type = self.render_map(&siblings, sibling_context);
         if referenced_type.is_unknown() {
             sibling_type
         } else if sibling_type.is_unknown() {

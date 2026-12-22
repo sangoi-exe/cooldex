@@ -78,6 +78,37 @@ fn renders_ref_siblings_uri_fragments_and_all_of_precedence() {
 }
 
 #[test]
+fn enum_and_const_do_not_hide_composition_siblings() {
+    let schema = json!({"enum": ["a", "b"], "allOf": [{"enum": ["a"]}]});
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        r#"("a" | "b") & "a""#,
+    );
+    let schema = json!({"const": "a", "anyOf": [{"type": "number"}, {"type": "null"}]});
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        r#""a" & (number | null)"#,
+    );
+}
+
+#[test]
+fn object_siblings_of_a_nullable_ref_constrain_only_objects() {
+    let schema = json!({
+        "$ref": "#/$defs/Person",
+        "properties": {"name": {"type": "string"}},
+        "required": ["name"],
+        "$defs": {"Person": {"anyOf": [{"type": "null"}, {"type": "object"}]}}
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "(null | { [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+            " & (null | boolean | number | string | unknown[] | { name: string; })",
+        ),
+    );
+}
+
+#[test]
 fn intersection_groups_a_union_but_not_an_operator_inside_a_literal() {
     let schema = json!({
         "type": "string",

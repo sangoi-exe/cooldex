@@ -88,6 +88,7 @@ pub fn collect_code_mode_tool_definitions<'a>(
 ) -> Vec<CodeModeToolDefinition> {
     let mut definitions =
         collect_code_mode_exec_prompt_tool_definitions(specs, code_mode_input_schema_max_bytes);
+    // Merge-safety anchor: the fork sends only structured signatures, never an inline catalog format.
     for definition in &mut definitions {
         definition.signature = Some(codex_code_mode::render_code_mode_signature(definition));
         definition.input_schema = None;
