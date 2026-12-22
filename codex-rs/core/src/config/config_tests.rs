@@ -84,7 +84,6 @@ use codex_model_provider::ProviderCapabilities;
 use codex_model_provider_info::WireApi;
 use codex_models_manager::bundled_models_response;
 use codex_network_proxy::NetworkMode;
-use codex_prompts::ResolvedMessage;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
@@ -12919,7 +12918,6 @@ root_agent_usage_hint_text = "Root guidance."
 subagent_usage_hint_text = "Subagent guidance."
 subagent_developer_instructions = "  Delegate carefully.  "
 preserve_fork_prefix = false
-multi_agent_mode_hint_text = "Custom mode guidance."
 tool_namespace = "agents"
 hide_spawn_agent_metadata = true
 expose_spawn_agent_model_overrides = false
@@ -12971,10 +12969,6 @@ max_concurrent_threads_per_session = 9
             .subagent_developer_instructions
             .as_deref(),
         Some("Delegate carefully.")
-    );
-    assert_eq!(
-        config.multi_agent_v2.multi_agent_mode_hint_text.as_deref(),
-        Some("Custom mode guidance.")
     );
     assert_eq!(
         config.multi_agent_v2.tool_namespace.as_deref(),
@@ -13071,15 +13065,12 @@ max_concurrent_threads_per_session = 17
 
     let config = resolve_multi_agent_v2_config(&config_toml);
     let concurrency_guidance = "There are 17 available concurrency slots, meaning that up to 17 agents can be active at once, including you.";
-    let messages = ResolvedModelMessages::bundled().multi_agent();
     assert!(config.wait_agent_enabled);
     for wait_agent_enabled in [true, false] {
         let mut config = config.clone();
         config.wait_agent_enabled = wait_agent_enabled;
-        let usage_hints = resolve_usage_hints(
-            &config, messages, /*omit_update_plan_instructions*/ false,
-        )
-        .expect("default usage hints should stay within the rendered limit");
+        let usage_hints = resolve_usage_hints(&config)
+            .expect("default usage hints should stay within the rendered limit");
         for hint in [usage_hints.root, usage_hints.subagent] {
             let hint = hint
                 .expect("default usage hints should be present")
@@ -13092,50 +13083,31 @@ max_concurrent_threads_per_session = 17
             );
         }
     }
-
-    let mut empty_messages = messages;
-    empty_messages.root = ResolvedMessage::Catalog("");
-    empty_messages.subagent = ResolvedMessage::Catalog("");
-    let usage_hints = resolve_usage_hints(
-        &config,
-        empty_messages,
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect("empty usage hints should stay within the rendered limit");
-    assert!(usage_hints.root.is_none() && usage_hints.subagent.is_none());
 }
 
-// Merge-safety anchor: usage-hint budgets measure complete configured/composed rendered text through native text projection, including composed marker overhead and multibyte bytes, not bodies or ContentItem envelopes.
+// Merge-safety anchor: usage-hint budgets measure complete rendered text in bytes, not characters or ContentItem envelopes.
 #[test]
-fn multi_agent_v2_usage_hint_limit_applies_after_configured_and_composed_rendering() {
+fn multi_agent_v2_usage_hint_limit_applies_to_rendered_multibyte_text() {
     let mut config = resolve_multi_agent_v2_config(&ConfigToml::default());
     let exact_bound = "é".repeat(
         codex_utils_string::approx_bytes_for_tokens(MAX_MULTI_AGENT_USAGE_HINT_TOKENS) / "é".len(),
     );
     config.root_agent_usage_hint_text = Some(exact_bound.clone());
 
-    let configured = resolve_usage_hints(
-        &config,
-        ResolvedModelMessages::bundled().multi_agent(),
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect("configured usage hint at the rendered limit should resolve")
-    .root
-    .expect("configured root usage hint should be present")
-    .render()
-    .expect_text();
+    let configured = resolve_usage_hints(&config)
+        .expect("configured usage hint at the rendered limit should resolve")
+        .root
+        .expect("configured root usage hint should be present")
+        .render()
+        .expect_text();
     assert_eq!(
         codex_utils_string::approx_token_count(&configured),
         MAX_MULTI_AGENT_USAGE_HINT_TOKENS
     );
 
     config.root_agent_usage_hint_text = Some(format!("{exact_bound}x"));
-    let configured_error = resolve_usage_hints(
-        &config,
-        ResolvedModelMessages::bundled().multi_agent(),
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect_err("configured usage hint one byte over the rendered limit should fail");
+    let configured_error = resolve_usage_hints(&config)
+        .expect_err("configured usage hint one byte over the rendered limit should fail");
     assert!(
         configured_error
             .to_string()
@@ -13143,67 +13115,6 @@ fn multi_agent_v2_usage_hint_limit_applies_after_configured_and_composed_renderi
     );
     assert!(
         configured_error
-            .to_string()
-            .contains("10001 estimated tokens")
-    );
-
-    let config = resolve_multi_agent_v2_config(&ConfigToml::default());
-    let mut probe_messages = ResolvedModelMessages::bundled().multi_agent();
-    probe_messages.root = ResolvedMessage::Catalog("x");
-    let probe = resolve_usage_hints(
-        &config,
-        probe_messages,
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect("short catalog hint should resolve")
-    .root
-    .expect("catalog root usage hint should be present")
-    .render()
-    .expect_text();
-    let fixed_rendered_bytes = probe.len() - 1;
-    let composed_base_bytes =
-        codex_utils_string::approx_bytes_for_tokens(MAX_MULTI_AGENT_USAGE_HINT_TOKENS)
-            - fixed_rendered_bytes;
-    let composed_base = format!(
-        "{}{}",
-        "é".repeat(composed_base_bytes / "é".len()),
-        "x".repeat(composed_base_bytes % "é".len())
-    );
-    let mut exact_messages = ResolvedModelMessages::bundled().multi_agent();
-    exact_messages.root = ResolvedMessage::Catalog(&composed_base);
-    let composed = resolve_usage_hints(
-        &config,
-        exact_messages,
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect("composed usage hint at the rendered limit should resolve")
-    .root
-    .expect("composed root usage hint should be present")
-    .render()
-    .expect_text();
-    assert!(composed.starts_with("<multi_agent_role>"));
-    assert!(composed.ends_with("</multi_agent_role>"));
-    assert_eq!(
-        codex_utils_string::approx_token_count(&composed),
-        MAX_MULTI_AGENT_USAGE_HINT_TOKENS
-    );
-
-    let over_bound_composed_base = format!("{composed_base}x");
-    let mut over_bound_messages = ResolvedModelMessages::bundled().multi_agent();
-    over_bound_messages.root = ResolvedMessage::Catalog(&over_bound_composed_base);
-    let composed_error = resolve_usage_hints(
-        &config,
-        over_bound_messages,
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect_err("composed catalog hint one byte over the rendered limit should fail");
-    assert!(
-        composed_error
-            .to_string()
-            .contains("model multi-agent root usage hint")
-    );
-    assert!(
-        composed_error
             .to_string()
             .contains("10001 estimated tokens")
     );
@@ -13231,13 +13142,8 @@ expose_spawn_agent_model_overrides = true
         config.subagent_usage_hint_text.as_deref(),
         Some("## `update_plan`\nSubagent guidance.")
     );
-    let mut messages = ResolvedModelMessages::bundled().multi_agent();
-    messages.root = ResolvedMessage::Catalog("Catalog root base.");
-    messages.subagent = ResolvedMessage::Catalog("Catalog subagent base.");
-    let usage_hints = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ true,
-    )
-    .expect("configured usage hints should stay within the rendered limit");
+    let usage_hints = resolve_usage_hints(&config)
+        .expect("configured usage hints should stay within the rendered limit");
     assert_eq!(
         (
             usage_hints.root.map(|hint| hint.body().expect_text()),
@@ -13257,16 +13163,11 @@ fn multi_agent_v2_exposes_model_overrides_by_default() {
 
     let mut config = resolve_multi_agent_v2_config(&config_toml);
     assert!(config.expose_spawn_agent_model_overrides);
-    let messages = ResolvedModelMessages::bundled().multi_agent();
-    let usage_hints = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ false,
-    )
-    .expect("default usage hints should stay within the rendered limit");
+    let usage_hints = resolve_usage_hints(&config)
+        .expect("default usage hints should stay within the rendered limit");
     config.expose_spawn_agent_model_overrides = false;
-    let usage_hints_without_model_overrides = resolve_usage_hints(
-        &config, messages, /*omit_update_plan_instructions*/ false,
-    )
-    .expect("default usage hints should stay within the rendered limit");
+    let usage_hints_without_model_overrides = resolve_usage_hints(&config)
+        .expect("default usage hints should stay within the rendered limit");
 
     for (hint, hint_without_model_overrides) in [
         (usage_hints.root, usage_hints_without_model_overrides.root),
@@ -13344,11 +13245,10 @@ sleep_tool = true
 }
 
 #[test]
-fn multi_agent_v2_defaults_policy_and_normalizes_mode_explanation() {
+fn multi_agent_v2_defaults_to_explicit_and_accepts_adaptive_policy() {
     let config_toml = toml::from_str(
         r#"[features.multi_agent_v2]
 policy = "adaptive"
-multi_agent_mode_hint_text = "  Explain this policy.  "
 subagent_developer_instructions = "  \t  "
 "#,
     )
@@ -13357,20 +13257,14 @@ subagent_developer_instructions = "  \t  "
     let expected = MultiAgentV2Config {
         policy: MultiAgentV2Policy::Adaptive,
         subagent_developer_instructions: Some(String::new()),
-        multi_agent_mode_hint_text: Some("Explain this policy.".to_string()),
         ..resolve_multi_agent_v2_config(&ConfigToml::default())
     };
     assert_eq!(resolve_multi_agent_v2_config(&config_toml), expected);
 
-    let empty_config_toml = toml::from_str(
-        r#"[features.multi_agent_v2]
-multi_agent_mode_hint_text = "   "
-"#,
-    )
-    .expect("empty multi-agent v2 explanation should parse");
-    let empty = resolve_multi_agent_v2_config(&empty_config_toml);
-    assert_eq!(empty.policy, MultiAgentV2Policy::ExplicitRequestOnly);
-    assert_eq!(empty.multi_agent_mode_hint_text, None);
+    assert_eq!(
+        resolve_multi_agent_v2_config(&ConfigToml::default()).policy,
+        MultiAgentV2Policy::ExplicitRequestOnly
+    );
 }
 
 #[tokio::test]
@@ -13391,15 +13285,8 @@ subagent_usage_hint_text = ""
         .build()
         .await?;
 
-    let mut messages = ResolvedModelMessages::bundled().multi_agent();
-    messages.root = ResolvedMessage::Catalog("catalog root");
-    messages.subagent = ResolvedMessage::Catalog("catalog subagent");
-    let usage_hints = resolve_usage_hints(
-        &config.multi_agent_v2,
-        messages,
-        /*omit_update_plan_instructions*/ false,
-    )
-    .expect("empty usage hints should stay within the rendered limit");
+    let usage_hints = resolve_usage_hints(&config.multi_agent_v2)
+        .expect("empty usage hints should stay within the rendered limit");
     assert_eq!(
         (
             config.multi_agent_v2.root_agent_usage_hint_text.as_deref(),

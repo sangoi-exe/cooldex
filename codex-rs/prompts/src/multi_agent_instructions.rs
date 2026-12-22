@@ -1,114 +1,66 @@
-//! Assembles multi-agent role instructions from selected text and runtime capabilities.
-//! The segment owns rendering and attribution; consumers select and capture its inputs.
+//! Renders the operational role once, keeping raw text and marker state together for full-history forks.
 
-use crate::without_update_plan_instructions;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::input_text;
 use codex_protocol::protocol::AgentUsageHintInstructions;
 
-const DEFAULT_MULTI_AGENT_V2_MODEL_OVERRIDE_USAGE_HINT_TEXT: &str = "Full-history forks (`fork_turns` omitted or `\"all\"`) inherit the parent model and reasoning effort and do not accept overrides. Only set `model` or `reasoning_effort` when explicitly requested by the user, applicable `AGENTS.md` instructions, or skill instructions; when doing so, set `fork_turns` to `\"none\"`.";
-const DEFAULT_MULTI_AGENT_V2_WAIT_AGENT_USAGE_HINT_TEXT: &str =
-    "When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.";
-const DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT: &str = r#"Note that collaboration tools cannot be called from inside `functions.exec`. Call `spawn_agent`, `send_message`, `followup_task`, `wait_agent`, `interrupt_agent`, and `list_agents` only as direct tool calls using the recipient shown in their tool definitions, such as `to=functions.collaboration.spawn_agent`, since they are intentionally absent from the `functions.exec` `tools.*` namespace. Available tools in `functions.exec` are explicitly described with a `tools` namespace in the developer message.
+const MODEL_OVERRIDES: &str = "Full-history forks (`fork_turns` omitted or `\"all\"`) inherit the parent model and reasoning effort. Only set `model` or `reasoning_effort` when explicitly requested by the user, applicable `AGENTS.md` instructions, or skill instructions; when doing so, set `fork_turns` to `\"none\"`.";
+// Merge-safety anchor: a targeted wait can return before completion without consuming the message.
+const WAIT_GUIDANCE: &str = "When calling `wait_agent`, prefer longer waits (minutes) for generic mailbox activity or user input. For known targets, use `all_final` or `any_final` with `disable_timeout: true`. Targeted condition waits return for actual pending agent communication even when the targets are not finished. The message arrives separately from the wait result.";
+const SHARED_GUIDANCE: &str = r#"Your role and assignment determine whether you may delegate. Other agents can have different tools and permissions. Call directly exposed tools using the recipient shown in their definitions. In Code Mode, use only tools listed for that interface.
 
-All agents share the same directory. In detail:
-- All agents have access to the same container and filesystem as you.
-- All agents use the same current working directory.
-- As a result, edits made by one agent are immediately visible to all other agents.
-"#;
+Agents share the worktree. Coordinate writes and preserve changes by others. Agent messages identify the sender and recipient by task path. A follow-up task starts a turn on an idle agent; sending a message alone does not."#;
 
-/// Multi-agent role text and the captured capabilities used to render its context segment.
+// Merge-safety anchor: full-history identity stores the literal body and marker bit. Never infer either from rendered text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MultiAgentRoleInstructions {
-    /// Complete configured instructions, emitted verbatim without catalog markers.
-    Configured(String),
-    /// Selected catalog or bundled text, composed with captured runtime guidance.
-    Composed {
-        base: String,
-        marked: bool,
-        omit_update_plan_instructions: bool,
+pub struct MultiAgentRoleInstructions(AgentUsageHintInstructions);
+
+impl MultiAgentRoleInstructions {
+    pub const KIND: &'static str = "multi_agent.role_instructions";
+
+    pub fn unmarked(text: impl Into<String>) -> Self {
+        Self(AgentUsageHintInstructions {
+            text: text.into(),
+            marked: false,
+        })
+    }
+
+    pub fn marked(text: impl Into<String>) -> Self {
+        Self(AgentUsageHintInstructions {
+            text: text.into(),
+            marked: true,
+        })
+    }
+
+    pub fn composed(
+        role: &'static str,
         max_concurrency: usize,
         wait_agent_enabled: bool,
         expose_model_overrides: bool,
-    },
-    /// Durable full-history hint text restored without recomposing current policy.
-    Captured { text: String, marked: bool },
-}
-
-impl MultiAgentRoleInstructions {
-    /// Content classification shared by role producers and inherited-history filtering.
-    pub const KIND: &str = "multi_agent.role_instructions";
-
-    pub fn unmarked(text: impl Into<String>) -> Self {
-        Self::Captured {
-            text: text.into(),
-            marked: false,
-        }
-    }
-
-    pub fn catalog(text: impl Into<String>) -> Self {
-        Self::Captured {
-            text: text.into(),
-            marked: true,
-        }
-    }
-
-    // Merge-safety anchor: durable full-history hint identity crosses the protocol boundary as
-    // raw text plus marker state; it must never recover either property by parsing rendered text.
-    pub fn from_agent_usage_hint_instructions(
-        AgentUsageHintInstructions { text, marked }: AgentUsageHintInstructions,
     ) -> Self {
-        Self::Captured { text, marked }
+        let mut text = format!("{role}\n\n{SHARED_GUIDANCE}\n\n");
+        if wait_agent_enabled {
+            text.push_str(WAIT_GUIDANCE);
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!(
+            "There are {max_concurrency} available concurrency slots, meaning that up to {max_concurrency} agents can be active at once, including you."
+        ));
+        if expose_model_overrides {
+            text.push_str("\n\n");
+            text.push_str(MODEL_OVERRIDES);
+        }
+        Self::marked(text)
+    }
+
+    pub fn from_agent_usage_hint_instructions(instructions: AgentUsageHintInstructions) -> Self {
+        Self(instructions)
     }
 
     pub fn into_agent_usage_hint_instructions(self) -> AgentUsageHintInstructions {
-        match self {
-            Self::Configured(text) => AgentUsageHintInstructions {
-                text,
-                marked: false,
-            },
-            Self::Captured { text, marked } => AgentUsageHintInstructions { text, marked },
-            instructions @ Self::Composed { marked, .. } => AgentUsageHintInstructions {
-                text: instructions.body_text(),
-                marked,
-            },
-        }
-    }
-
-    fn body_text(&self) -> String {
-        match self {
-            Self::Configured(text) | Self::Captured { text, .. } => text.clone(),
-            Self::Composed {
-                base,
-                omit_update_plan_instructions,
-                max_concurrency,
-                wait_agent_enabled,
-                expose_model_overrides,
-                ..
-            } => {
-                let base = if *omit_update_plan_instructions {
-                    without_update_plan_instructions(base)
-                } else {
-                    base.clone()
-                };
-                let wait_agent_guidance = if *wait_agent_enabled {
-                    format!("{DEFAULT_MULTI_AGENT_V2_WAIT_AGENT_USAGE_HINT_TEXT}\n\n")
-                } else {
-                    String::new()
-                };
-                let shared = DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT;
-                let mut text = format!(
-                    "{base}\n{shared}\n{wait_agent_guidance}There are {max_concurrency} available concurrency slots, meaning that up to {max_concurrency} agents can be active at once, including you."
-                );
-                if *expose_model_overrides {
-                    text.push_str("\n\n");
-                    text.push_str(DEFAULT_MULTI_AGENT_V2_MODEL_OVERRIDE_USAGE_HINT_TEXT);
-                }
-                text
-            }
-        }
+        self.0
     }
 }
 
@@ -122,13 +74,10 @@ impl ContextualUserFragment for MultiAgentRoleInstructions {
     }
 
     fn markers(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::Composed { marked: true, .. } | Self::Captured { marked: true, .. } => {
-                Self::type_markers()
-            }
-            Self::Configured(_)
-            | Self::Composed { marked: false, .. }
-            | Self::Captured { marked: false, .. } => ("", ""),
+        if self.0.marked {
+            Self::type_markers()
+        } else {
+            ("", "")
         }
     }
 
@@ -137,7 +86,7 @@ impl ContextualUserFragment for MultiAgentRoleInstructions {
     }
 
     fn body(&self) -> ContentItem {
-        input_text(self.body_text())
+        input_text(self.0.text.clone())
     }
 }
 

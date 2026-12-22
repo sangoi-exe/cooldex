@@ -3469,7 +3469,7 @@ mod tests {
                     toml::Value::Boolean(true),
                 ),
                 (
-                    "features.multi_agent_mode".to_string(),
+                    "features.multi_agent_v2".to_string(),
                     toml::Value::Boolean(true),
                 ),
                 (
@@ -3502,7 +3502,7 @@ mod tests {
                 overrides.get("suppress_unstable_features_warning").cloned(),
             ),
             (
-                Some(serde_json::json!({ "multi_agent_mode": true })),
+                Some(serde_json::json!({ "multi_agent_v2": true })),
                 Some(serde_json::json!({ "network_access": false })),
                 None,
                 Some(serde_json::json!(true)),

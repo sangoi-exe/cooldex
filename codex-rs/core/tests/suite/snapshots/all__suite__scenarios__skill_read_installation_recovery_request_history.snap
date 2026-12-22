@@ -6,7 +6,7 @@ Scenario: Astra reads Cloud instructions, discovers an omitted deployment instal
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=59588d5a42d2d281):
+00:additional_tools/developer (3; hash=9f5d64a410d7baee):
         - namespace/functions; hash=269d53c15e7eaed2
           - custom/exec
           - function/wait
@@ -14,7 +14,7 @@ Scenario: Astra reads Cloud instructions, discovers an omitted deployment instal
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents

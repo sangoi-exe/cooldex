@@ -15,14 +15,14 @@ Settings:
   stream: true
   text: {"verbosity":"low"}
   tool_choice: "auto"
-  tools (7; hash=c1bdecd570b2f40e):
-    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=77b6901d4506c8a4
+  tools (7; hash=0e1b21b78ad65415):
+    - custom/exec: Catalog exec instructions. Default yield: 1234 ms. `image(imageUrlOrItem: string | { image_url: s...; hash=8e8bd33f4b1295a0
     - function/wait: Catalog wait instructions: resume the yielded cell.; args=[cell_id, max_tokens, terminate, yield_time_ms]; hash=67bc0f04da3505b3
     - function/request_user_input: Request user input for one to three short questions and wait for the response. This tool is only ...; args=[questions]; hash=11d8704af928f2c7
     - function/request_user_input_async: Ask the user one or more questions during ongoing work. Use this tool only to request missing inf...; args=[questions]; hash=d6d74f33db330162
     - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
       - function/sleep
-    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+    - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
       - function/followup_task
       - function/interrupt_agent
       - function/list_agents
@@ -73,23 +73,17 @@ Settings:
         - mcp__codex_apps__calendar: Plan events and manage your calendar.
         </tools>
 02:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
 
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+    Your role and assignment determine whether you may delegate. Other agents can have different tools and p... Code Mode, use only tools listed for that interface. [hash=5a9e56335bc63224]
 
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    `send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.
-    <OMITTED 17 LINES; ~246 TOKENS; hash=780031e2df907944>
-    - All agents use the same current working directory.
-    - As a result, edits made by one agent are immediately visible to all other agents.
+    Agents share the worktree. Coordinate writes and preserve changes by others. Agent messages identify the...n on an idle agent; sending a message alone does not. [hash=a028bedda2af88bd]
 
-    When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.
+    When calling `wait_agent`, prefer longer waits (minutes) for generic mailbox activity or user input. For... The message arrives separately from the wait result. [hash=b41396d9d2457de6]
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=d5928243dc643bcc]
+    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort. Only... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=ce6890cf332f7788]
 03:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 04:message/user:

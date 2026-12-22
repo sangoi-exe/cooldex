@@ -67,7 +67,7 @@ fn direct_path_supported(tool_name: &codex_tools::ToolName, source: &ToolCallSou
         || (tool_name.is_default_namespace()
             && matches!(tool_name.name.as_str(),
                 crate::tools::code_mode::PUBLIC_TOOL_NAME | crate::tools::code_mode::WAIT_TOOL_NAME))
-        // Multi-agent tool namespaces can be overridden by the tool catalog.
+        // V2 configuration can change or remove the namespace.
         || matches!(tool_name.name.as_str(), "spawn_agent" | "send_input"
             | "close_agent" | "resume_agent" | "wait_agent" | "list_agents"
             | "followup_task" | "interrupt_agent" | "send_message"))
@@ -636,8 +636,6 @@ mod tests {
         let handler = crate::tools::multi_agent_tool::multi_agent_v2_handler(
             crate::tools::handlers::multi_agents_v2::WaitAgentHandler::default(),
             Some("custom_collaboration"),
-            /*description_override*/ None,
-            /*parameters_override*/ None,
         );
         let registry = ToolRegistry::from_tools([handler]);
         let registered = registry

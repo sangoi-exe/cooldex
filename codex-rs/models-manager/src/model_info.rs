@@ -51,8 +51,12 @@ pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig)
     }
 
     if let Some(base_instructions) = &config.base_instructions {
+        // Merge-safety anchor: a custom base owns skill and plugin guidance. Keep app guidance independent and use bundled wording for selected and recommended plugins.
+        model.include_skills_usage_instructions = false;
+        model.include_plugin_usage_instructions = false;
         let model_messages = model.model_messages.get_or_insert_default();
         model_messages.instructions_template = Some(base_instructions.clone());
+        model_messages.plugins = None;
     } else if config.personality == Some(Personality::None)
         && let Some(instructions_template) = model
             .model_messages

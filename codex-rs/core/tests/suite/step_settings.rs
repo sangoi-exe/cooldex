@@ -1391,11 +1391,16 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
     let initial_instructions = format!("Instructions for {MODEL_A}.");
     assert_eq!(requests[0].instructions_text(), initial_instructions);
     assert!(!requests[0].body_contains_text("<model_switch>"));
-    for text in [
-        format!("Root role for {MODEL_A}."),
-        format!("Delegation policy for {MODEL_A}."),
-    ] {
-        assert!(requests[0].body_contains_text(&text));
+    for request in &requests {
+        let messages = request.message_input_texts("developer");
+        for tag in ["<multi_agent_role>", "<multi_agent_mode>"] {
+            assert_eq!(
+                messages.iter().filter(|text| text.starts_with(tag)).count(),
+                1
+            );
+        }
+        assert!(!request.body_contains_text("Root role for "));
+        assert!(!request.body_contains_text("Delegation policy for "));
     }
     for pair in requests.windows(/*size*/ 2) {
         assert!(
@@ -1424,8 +1429,6 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
         for text in [
             format!("Default collaboration for {MODEL_B}."),
             format!("Approval instructions for {MODEL_B}."),
-            format!("Root role for {MODEL_B}."),
-            format!("Delegation policy for {MODEL_B}."),
         ] {
             assert_eq!(
                 developer_texts
@@ -2458,16 +2461,13 @@ async fn model_activation_uses_destination_metadata_defaults(
 }
 
 // Merge-safety anchor: full-history V2 spawn captures the invoking step's complete effective identity,
-// including the catalog-composed typed usage hint, without rewriting future thread settings.
+// including the local typed usage hint, without rewriting future thread settings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_history_spawn_inherits_active_step_identity() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     const SPAWN_CALL_ID: &str = "active-step-spawn";
     const CHILD_TASK: &str = "child: inherit active step identity";
-    let active_root_hint = format!("{MODEL_B} catalog root usage hint.");
-    let active_child_hint = format!("{MODEL_B} catalog child usage hint.");
-
     let server = start_mock_server().await;
     let spawn_args = serde_json::to_string(&json!({
         "message": CHILD_TASK,
@@ -2631,51 +2631,40 @@ async fn full_history_spawn_inherits_active_step_identity() -> Result<()> {
             "service_tier": "priority",
         })
     );
-    for (request_role, request) in [("parent", &parent_request), ("child", &child_request)] {
-        let developer_messages = request.message_input_texts("developer");
-        assert!(
-            developer_messages
-                .iter()
-                .any(|message| message.contains(&active_root_hint)),
-            "{request_role} request should retain the active step's catalog root hint"
-        );
-        assert!(
-            developer_messages
-                .iter()
-                .all(|message| !message.contains(&active_child_hint)),
-            "{request_role} request must not freshly resolve child-only guidance"
-        );
-    }
+    let role_messages = |request: &ResponsesRequest| {
+        let messages = request.message_input_texts("developer");
+        for message in &messages {
+            assert!(!message.contains("catalog root usage hint."));
+            assert!(!message.contains("catalog child usage hint."));
+        }
+        messages
+            .into_iter()
+            .filter(|text| text.starts_with("<multi_agent_role>"))
+            .collect::<Vec<_>>()
+    };
+    let parent_roles = role_messages(&parent_request);
+    assert_eq!(parent_roles.len(), 1);
+    assert!(parent_roles[0].contains("You are `/root`, the primary agent"));
+    assert_eq!(role_messages(&child_request), parent_roles);
 
     Ok(())
 }
 
-// Merge-safety anchor: every model's generated `spawn_agent` description retains full-history identity restrictions across an active model switch.
+// Merge-safety anchor: V2 and channel declarations remain local while async and Code Mode messages follow the active model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    const FULL_HISTORY_IDENTITY_GUIDANCE: &str = "Full-history forks (`fork_turns` omitted or set to `all`) inherit the parent agent type, provider, model, reasoning effort, reasoning summary, base instructions, developer instructions, and service tier as one identity. They reject `agent_type`, `model`, `reasoning_effort`, and `service_tier` overrides. Use `fork_turns=\"none\"` when an identity override is needed.";
-    const MULTI_AGENT_TOOLS: [&str; 6] = [
+    const MULTI_AGENT_TOOLS: [&str; 7] = [
         "spawn_agent",
         "send_message",
         "followup_task",
         "wait_agent",
         "interrupt_agent",
         "list_agents",
+        "post",
     ];
 
-    let parameters = |model: &str| {
-        json!({
-            "type": "object",
-            "properties": {
-                "target": {"type": "string", "description": format!("Agent on {model}.")},
-                "message": {"type": "string", "encrypted": true},
-            },
-            "required": ["target"],
-            "additionalProperties": false,
-        })
-    };
     let wait_parameters = |model: &str| {
         json!({
             "type": "object",
@@ -2738,8 +2727,16 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                     .push("send_user_message_async".to_string());
                 let tool_message = |name| {
                     Some(ToolMessage {
-                        description: Some(format!("{name} description for {}.", model.slug)),
-                        parameters: Some(parameters(&model.slug).to_string()),
+                        description: Some(format!("Catalog-only {name} for {}.", model.slug)),
+                        parameters: Some(
+                            json!({
+                                "type": "object",
+                                "properties": {"catalog_only": {"type": "string"}},
+                                "required": ["catalog_only"],
+                                "additionalProperties": false,
+                            })
+                            .to_string(),
+                        ),
                     })
                 };
                 model
@@ -2796,31 +2793,42 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
     })
     .await;
 
+    let requests = response_mock.requests();
+    assert_eq!(requests.len(), 2);
+    let before = requests[0].body_json();
+    let after = requests[1].body_json();
+    for name in MULTI_AGENT_TOOLS {
+        let tool = namespace_child_tool(&before, "collaboration", name).expect(name);
+        let description = tool["description"].as_str().expect("tool description");
+        assert!(!description.is_empty() && !description.contains("Catalog-only"));
+        assert!(
+            tool.pointer("/parameters/properties/catalog_only")
+                .is_none()
+        );
+        if name == "spawn_agent" {
+            assert!(description.contains("Full-history forks"));
+        }
+        if name == "post" {
+            assert_eq!(tool["parameters"]["required"], json!(["text"]));
+        }
+        assert_eq!(
+            namespace_child_tool(&after, "collaboration", name).expect(name),
+            tool
+        );
+    }
+
     assert_eq!(
-        response_mock
-            .requests()
+        [before, after]
             .iter()
-            .map(|request| {
-                let body = request.body_json();
+            .map(|body| {
                 let tool = |name: &str| {
                     body["tools"].as_array().expect("request tools")
                         .iter().find(|tool| tool["name"] == name).expect(name)
                 };
-                let multi_agent_messages = MULTI_AGENT_TOOLS.map(|name| {
-                    let tool = namespace_child_tool(&body, "collaboration", name).expect(name);
-                    (name.to_string(), json!({
-                        "description": tool["description"].as_str().expect("tool description").trim(),
-                        "parameters": tool["parameters"],
-                    }))
-                }).into_iter().collect::<serde_json::Map<String, Value>>();
-                let channel_post = namespace_child_tool(&body, "collaboration", "post").expect("post");
                 json!({
                     "model": body["model"],
                     "async_description": tool("request_user_input_async")["description"],
                     "async_parameters": tool("request_user_input_async")["parameters"],
-                    "multi_agent_messages": multi_agent_messages,
-                    "channel_post_description": channel_post["description"].as_str().expect("post description").lines().next(),
-                    "channel_post_required": channel_post["parameters"]["required"],
                     "exec_description": tool("exec")["description"],
                     "wait_description": tool("wait")["description"],
                     "wait_parameters": tool("wait")["parameters"],
@@ -2832,19 +2840,6 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                 "model": model,
                 "async_description": format!("Async message description for {model}."),
                 "async_parameters": async_parameters(model),
-                "multi_agent_messages": MULTI_AGENT_TOOLS
-                    .map(|name| (name.to_string(), json!({
-                        "description": if name == "spawn_agent" {
-                            format!("{name} description for {model}.\n{FULL_HISTORY_IDENTITY_GUIDANCE}")
-                        } else {
-                            format!("{name} description for {model}.")
-                        },
-                        "parameters": parameters(model),
-                    })))
-                    .into_iter()
-                    .collect::<serde_json::Map<String, Value>>(),
-                "channel_post_description": format!("post description for {model}."),
-                "channel_post_required": ["text"],
                 "exec_description": format!("Exec description for {model}.\n\nSome deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls."),
                 "wait_description": format!("Wait description for {model}."),
                 "wait_parameters": wait_parameters(model),

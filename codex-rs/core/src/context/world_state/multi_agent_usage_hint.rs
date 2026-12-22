@@ -9,7 +9,7 @@ use crate::context::MultiAgentUsageHint;
 use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ContentItemNamespace;
 
-/// Configured or model-owned multi-agent instructions currently visible to the model.
+/// The local or inherited role instructions currently visible to the model.
 #[derive(Clone, Debug)]
 pub(crate) struct MultiAgentUsageHintState {
     instructions: MultiAgentRoleInstructions,

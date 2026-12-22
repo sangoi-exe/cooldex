@@ -1161,9 +1161,6 @@
             "multi_agent": {
               "type": "boolean"
             },
-            "multi_agent_mode": {
-              "type": "boolean"
-            },
             "multi_agent_v2": {
               "$ref": "#/definitions/FeatureToml_for_MultiAgentV2ConfigToml"
             },
@@ -3091,9 +3088,6 @@
           "minimum": 0.0,
           "type": "integer"
         },
-        "multi_agent_mode_hint_text": {
-          "type": "string"
-        },
         "non_code_mode_only": {
           "type": "boolean"
         },
@@ -3123,10 +3117,6 @@
           "minLength": 1,
           "pattern": "^[a-zA-Z0-9_-]+$",
           "type": "string"
-        },
-        "usage_hint_enabled": {
-          "description": "Deprecated compatibility field. Its value is ignored.",
-          "type": "boolean"
         },
         "usage_hint_text": {
           "type": "string"
@@ -7817,9 +7807,6 @@
           "type": "boolean"
         },
         "multi_agent": {
-          "type": "boolean"
-        },
-        "multi_agent_mode": {
           "type": "boolean"
         },
         "multi_agent_v2": {

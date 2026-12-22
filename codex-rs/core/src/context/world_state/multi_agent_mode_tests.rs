@@ -5,19 +5,10 @@ use crate::context::world_state::WorldState;
 use crate::context::world_state::test_support::FragmentSectionTestExt as _;
 use codex_protocol::models::ResponseItem;
 use codex_protocol_test_support::ContentItemTestExt;
-use codex_utils_output_truncation::approx_token_count;
 use pretty_assertions::assert_eq;
 
-// Merge-safety anchor: mode fixtures construct effective policy snapshots so explanation changes remain part of contextual rendering.
 fn state(policy: MultiAgentV2Policy) -> MultiAgentModeState {
-    MultiAgentModeState::new(Some(MultiAgentModeInstructions::new(policy, None)))
-}
-
-fn state_with_explanation(policy: MultiAgentV2Policy, explanation: &str) -> MultiAgentModeState {
-    MultiAgentModeState::new(Some(MultiAgentModeInstructions::new(
-        policy,
-        Some(explanation),
-    )))
+    MultiAgentModeState::new(Some(MultiAgentModeInstructions { policy }))
 }
 
 #[test]
@@ -30,10 +21,6 @@ fn snapshots() {
     let explicit = state(MultiAgentV2Policy::ExplicitRequestOnly);
     let proactive = state(MultiAgentV2Policy::Proactive);
     let adaptive = state(MultiAgentV2Policy::Adaptive);
-    let explained = state_with_explanation(
-        MultiAgentV2Policy::ExplicitRequestOnly,
-        "This explains the selected policy.",
-    );
 
     insta::assert_snapshot!(render_section_cases(&[
         (Absent, Absent),
@@ -46,8 +33,6 @@ fn snapshots() {
         (Known(&proactive), Known(&adaptive)),
         (Known(&adaptive), Known(&adaptive)),
         (Known(&adaptive), Known(&inactive)),
-        (Known(&explicit), Known(&explained)),
-        (Known(&explained), Known(&explicit)),
         (Unknown, Known(&explicit)),
         (Unknown, Known(&inactive)),
     ]));
@@ -56,10 +41,9 @@ fn snapshots() {
 #[test]
 fn persisted_mode_is_restored_only_when_missing_from_history() {
     let state = state(MultiAgentV2Policy::Adaptive);
-    let retained: ResponseItem = ContextualUserFragment::into(MultiAgentModeInstructions::new(
-        MultiAgentV2Policy::Adaptive,
-        None,
-    ));
+    let retained: ResponseItem = ContextualUserFragment::into(MultiAgentModeInstructions {
+        policy: MultiAgentV2Policy::Adaptive,
+    });
     let mut world_state = WorldState::default();
     world_state.add_section(state);
     let snapshot = world_state.render_full().0;
@@ -95,7 +79,7 @@ fn unchanged_mode_is_reemitted_after_usage_hint_migration() {
         .expect("initial policy checkpoint");
     let current =
         state(MultiAgentV2Policy::Proactive).with_usage_hint(&MultiAgentUsageHintState::new(
-            MultiAgentRoleInstructions::Configured("Current usage instructions.".to_string()),
+            MultiAgentRoleInstructions::unmarked("Current usage instructions."),
         ));
 
     let instructions = current
@@ -105,23 +89,18 @@ fn unchanged_mode_is_reemitted_after_usage_hint_migration() {
 
     assert_eq!(
         instructions.render().expect_text(),
-        MultiAgentModeInstructions::new(MultiAgentV2Policy::Proactive, None)
-            .render()
-            .expect_text()
+        MultiAgentModeInstructions {
+            policy: MultiAgentV2Policy::Proactive
+        }
+        .render()
+        .expect_text()
     );
 }
 
 #[test]
-fn catalog_role_updates_remain_separate_from_active_mode() {
-    let catalog_role = |base: &str| MultiAgentRoleInstructions::Composed {
-        base: base.to_string(),
-        marked: true,
-        omit_update_plan_instructions: false,
-        max_concurrency: 2,
-        wait_agent_enabled: false,
-        expose_model_overrides: false,
-    };
-    let previous_hint = MultiAgentUsageHintState::new(catalog_role("Previous role."));
+fn marked_role_updates_remain_separate_from_active_mode() {
+    let previous_hint =
+        MultiAgentUsageHintState::new(MultiAgentRoleInstructions::marked("Previous role."));
     let previous_mode = state(MultiAgentV2Policy::Proactive).with_usage_hint(&previous_hint);
     let mut previous = WorldState::default();
     previous.add_section(previous_hint);
@@ -132,7 +111,7 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
         .map(ContextualUserFragment::into_boxed_response_item)
         .collect::<Vec<_>>();
 
-    let current_role = catalog_role("Current role.");
+    let current_role = MultiAgentRoleInstructions::marked("Current role.");
     let current_hint = MultiAgentUsageHintState::new(current_role.clone());
     let current_mode = state(MultiAgentV2Policy::Proactive).with_usage_hint(&current_hint);
     let mut current = WorldState::default();
@@ -144,7 +123,9 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
             .render_history_diff(Some(&previous_snapshot), &history)
             .1,
     );
-    let expected_mode = MultiAgentModeInstructions::new(MultiAgentV2Policy::Proactive, None);
+    let expected_mode = MultiAgentModeInstructions {
+        policy: MultiAgentV2Policy::Proactive,
+    };
     assert_eq!(
         updates,
         vec![
@@ -158,22 +139,23 @@ fn catalog_role_updates_remain_separate_from_active_mode() {
     );
 }
 
-// Merge-safety anchor: an explanation must fit alongside the complete policy in the same tagged 400-token message.
 #[test]
-fn adaptive_explanation_is_bounded_before_snapshot_and_rendering() {
-    let explained = state_with_explanation(
-        MultiAgentV2Policy::Adaptive,
-        "long explanation ".repeat(1_000).as_str(),
-    );
-    let (snapshot, fragment) = explained.render_fragment_diff(PreviousSectionState::Absent);
-    let snapshot = snapshot.expect("explained mode should update its snapshot");
-    let explanation = snapshot.explanation.expect("bounded explanation");
-    let rendered = fragment
-        .expect("explained mode should render")
-        .render()
-        .expect_text();
+fn recorded_explanation_triggers_one_clean_policy_update() {
+    let previous: MultiAgentModeSnapshot = serde_json::from_value(serde_json::json!({
+        "mode": "adaptive",
+        "explanation": "Earlier model guidance."
+    }))
+    .expect("recorded policy checkpoint");
+    let current = state(MultiAgentV2Policy::Adaptive);
+    let (snapshot, fragment) = current.render_fragment_diff(PreviousSectionState::Known(&previous));
+    let snapshot = snapshot.expect("replace the explained checkpoint");
+    let rendered = fragment.expect("refresh the policy").render().expect_text();
     assert!(rendered.contains("You may delegate without an explicit request"));
-    assert!(rendered.contains("not a reason by itself to delegate."));
-    assert!(rendered.contains(&explanation));
-    assert!(approx_token_count(&rendered) <= 400);
+    assert!(!rendered.contains("Earlier model guidance."));
+    assert_eq!(
+        serde_json::to_value(&snapshot).unwrap(),
+        serde_json::json!({"mode": "adaptive"})
+    );
+    let (snapshot, fragment) = current.render_fragment_diff(PreviousSectionState::Known(&snapshot));
+    assert!(snapshot.is_none() && fragment.is_none());
 }

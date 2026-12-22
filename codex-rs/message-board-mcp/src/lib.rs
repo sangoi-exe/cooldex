@@ -68,7 +68,6 @@ impl MessageBoardMcpServer {
                 caller_path,
                 /*namespace*/ None,
                 /*namespace_description*/ "",
-                /*tool_messages*/ None,
             ),
             // JSON-RPC request IDs are connection-local, unlike board request IDs.
             invocation_scope: Uuid::now_v7().to_string(),

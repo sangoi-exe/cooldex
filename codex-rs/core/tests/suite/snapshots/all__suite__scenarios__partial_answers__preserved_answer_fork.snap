@@ -6,12 +6,12 @@ Scenario: A worker inherits the parent prefix and captured developer identity un
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=c5b1afadbcea1684):
+00:additional_tools/developer (2; hash=2914ada096b0bbd9):
         - namespace/functions; hash=6b4335184edf0b0f
           - custom/exec
           - function/wait
           - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -46,12 +46,12 @@ Scenario: A worker inherits the parent prefix and captured developer identity un
 
 ## Window 2 (after request 3: input diverged at item 12)
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=c5b1afadbcea1684):
+00:additional_tools/developer (2; hash=2914ada096b0bbd9):
         - namespace/functions; hash=6b4335184edf0b0f
           - custom/exec
           - function/wait
           - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents

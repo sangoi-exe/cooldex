@@ -121,7 +121,7 @@ const V2_DEFAULT_MODEL: &str = "gpt-5.6-terra";
 const V2_DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 const V2_REQUESTED_MODEL: &str = "gpt-5.6-sol";
 const V2_REQUESTED_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
-const CATALOG_MARKED_USAGE_HINT_MODEL: &str = "gpt-6-astra";
+const LITE_PARENT_MODEL: &str = "gpt-6-astra";
 const CONFIGURED_CHILD_INSTRUCTIONS: &str = "Use the configured V2 child snapshot.";
 const ROLE_CHILD_INSTRUCTIONS: &str = "Use the role-specific V2 child snapshot.";
 const ROLE_MODEL: &str = "gpt-5.5";
@@ -130,7 +130,6 @@ const SUBAGENT_START_CONTEXT: &str = "subagent start context reaches child";
 const SUBAGENT_STOP_CONTINUATION: &str = "continue only the child";
 const INTERNAL_SUBAGENT_PROMPT: &str = "internal subagent: compact";
 const ADAPTIVE_POLICY: &str = "Adaptive multi-agent delegation is active.";
-const FULL_HISTORY_MULTI_AGENT_MODE_HINT: &str = "Consider the cost of sharing context.";
 const FULL_HISTORY_ROOT_USAGE_HINT: &str = "Root-only delegation guidance.";
 const FULL_HISTORY_SUBAGENT_USAGE_HINT: &str = "Child-only delegation guidance.";
 const FULL_HISTORY_PROACTIVE_POLICY: &str = "Proactive multi-agent delegation is active.";
@@ -1692,9 +1691,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
     Ok(())
 }
 
-// Merge-safety anchor: full-history V2 request fixtures keep parent and child usage hints
-// deliberately unequal and capture catalog-marked roles from normal requests, so stale or fresh
-// child re-resolution cannot masquerade as inherited identity.
+// Merge-safety anchor: distinct parent and child hints expose fresh resolution instead of inherited V2 identity.
 #[derive(Clone, Copy)]
 enum FullHistoryV2ModelSelection {
     InheritedIdentity,
@@ -1702,7 +1699,7 @@ enum FullHistoryV2ModelSelection {
     CurrentTimeReminders,
     MultiAgentModeInstructions,
     MultiAgentModePolicyInheritance,
-    CatalogMarkedUsageHint,
+    LiteLocalUsageHint,
 }
 
 #[test_case(FullHistoryV2ModelSelection::InheritedIdentity; "full-history child inherits parent identity")]
@@ -1710,7 +1707,7 @@ enum FullHistoryV2ModelSelection {
 #[test_case(FullHistoryV2ModelSelection::CurrentTimeReminders; "full fork appends current-time reminders after inherited notices")]
 #[test_case(FullHistoryV2ModelSelection::MultiAgentModeInstructions; "full fork retains inherited multi-agent mode instructions")]
 #[test_case(FullHistoryV2ModelSelection::MultiAgentModePolicyInheritance; "full fork inherits explicit policy state")]
-#[test_case(FullHistoryV2ModelSelection::CatalogMarkedUsageHint; "full fork preserves catalog-marked parent usage hint")]
+#[test_case(FullHistoryV2ModelSelection::LiteLocalUsageHint; "Lite full fork preserves the marked local parent hint")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_context(
     selection: FullHistoryV2ModelSelection,
@@ -1729,10 +1726,12 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     )
     .await;
     let world_state_identity = matches!(selection, FullHistoryV2ModelSelection::WorldStateIdentity);
-    let catalog_marked_usage_hint = matches!(
-        selection,
-        FullHistoryV2ModelSelection::CatalogMarkedUsageHint
-    );
+    let lite_parent = matches!(selection, FullHistoryV2ModelSelection::LiteLocalUsageHint);
+    let parent_model = if lite_parent {
+        LITE_PARENT_MODEL
+    } else {
+        INHERITED_MODEL
+    };
     let spawn_args = json!({
         "message": CHILD_PROMPT,
         "task_name": "worker",
@@ -1790,7 +1789,7 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
         let model_catalog = config.model_catalog.get_or_insert_with(|| {
             bundled_models_response().expect("bundled models.json should parse")
         });
-        for model in [INHERITED_MODEL, V2_DEFAULT_MODEL] {
+        for model in [parent_model, V2_DEFAULT_MODEL] {
             let model_info = model_catalog
                 .models
                 .iter_mut()
@@ -1806,8 +1805,8 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
                 .multi_agent
                 .get_or_insert_with(MultiAgentMessages::default);
             multi_agent.role = Some(MultiAgentRoleMessages {
-                root: Some(format!("{model} root role.")),
-                subagent: Some(format!("{model} subagent role.")),
+                root: Some(format!("Catalog-only root role for {model}.")),
+                subagent: Some(format!("Catalog-only subagent role for {model}.")),
             });
         }
         if world_state_identity {
@@ -1838,8 +1837,6 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
             FullHistoryV2ModelSelection::MultiAgentModeInstructions
         ) {
             config.multi_agent_v2.policy = MultiAgentV2Policy::Adaptive;
-            config.multi_agent_v2.multi_agent_mode_hint_text =
-                Some(FULL_HISTORY_MULTI_AGENT_MODE_HINT.to_string());
         }
         if matches!(
             selection,
@@ -1850,18 +1847,6 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
             config.multi_agent_v2.subagent_usage_hint_text =
                 Some(FULL_HISTORY_SUBAGENT_USAGE_HINT.to_string());
         }
-        if catalog_marked_usage_hint {
-            assert!(
-                config.multi_agent_v2.root_agent_usage_hint_text.is_none()
-                    && config.multi_agent_v2.subagent_usage_hint_text.is_none(),
-                "catalog role fixture must not configure a root or subagent usage hint"
-            );
-        }
-        let parent_model = if catalog_marked_usage_hint {
-            CATALOG_MARKED_USAGE_HINT_MODEL
-        } else {
-            INHERITED_MODEL
-        };
         config.model = Some(parent_model.to_string());
         config.model_reasoning_effort = Some(INHERITED_REASONING_EFFORT);
         config.agent_default_subagent_model = Some(V2_DEFAULT_MODEL.to_string());
@@ -1894,7 +1879,7 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
         builder =
             builder.with_external_time_provider(std::sync::Arc::new(FailFirstClockRead::default()));
     }
-    let test = if catalog_marked_usage_hint {
+    let test = if lite_parent {
         builder.build_with_auto_env(&server).await?
     } else {
         builder.build(&server).await?
@@ -1910,13 +1895,13 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     test.submit_turn(TURN_0_FORK_PROMPT).await?;
     let parent_request = seed_turn.single_request();
     let parent_body = parent_request.body_json();
-    let parent_instructions = if catalog_marked_usage_hint {
+    let parent_instructions = if lite_parent {
         None
     } else {
         Some(parent_request.instructions_text())
     };
-    // Merge-safety anchor: catalog-marked Astra hints retain the parent's Lite declarations and standalone developer base-instruction group.
-    let parent_base_instruction_group = if catalog_marked_usage_hint {
+    // Merge-safety anchor: Lite full-history forks retain the parent's declarations and standalone developer base-instruction group.
+    let parent_base_instruction_group = if lite_parent {
         assert!(
             parent_body.get("instructions").is_none(),
             "Lite should keep base instructions in developer input"
@@ -1988,7 +1973,11 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
         .filter(|part| part["type"] == "input_text")
         .filter_map(|part| part["text"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
-    if catalog_marked_usage_hint {
+    for request in [&parent_request, &child_request] {
+        assert!(!request.body_contains_text("Catalog-only root role"));
+        assert!(!request.body_contains_text("Catalog-only subagent role"));
+    }
+    if lite_parent {
         let marked_usage_hint_groups = |request: &ResponsesRequest| {
             request
                 .message_input_text_groups("developer")
@@ -2006,12 +1995,13 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
         assert_eq!(
             parent_marked_usage_hints.len(),
             1,
-            "catalog parent should emit exactly one standalone marked usage hint"
+            "Lite parent should emit exactly one standalone marked usage hint"
         );
+        assert!(parent_marked_usage_hints[0][0].contains("You are `/root`, the primary agent."));
         assert_eq!(
             marked_usage_hint_groups(&child_request),
             parent_marked_usage_hints,
-            "the first full-history child request should retain exactly the captured parent catalog hint without fresh child guidance"
+            "the first full-history child request should retain exactly the captured local parent hint without fresh child guidance"
         );
     }
     if matches!(
@@ -2025,9 +2015,7 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
                 .count()
         };
         assert!(child_developer_messages.iter().any(|text| {
-            text.starts_with(MULTI_AGENT_MODE_OPEN_TAG)
-                && text.contains(ADAPTIVE_POLICY)
-                && text.contains(FULL_HISTORY_MULTI_AGENT_MODE_HINT)
+            text.starts_with(MULTI_AGENT_MODE_OPEN_TAG) && text.contains(ADAPTIVE_POLICY)
         }));
         assert_eq!(
             (

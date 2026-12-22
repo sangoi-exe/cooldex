@@ -700,6 +700,8 @@ pub struct IndirectDescriptionPrefixes {
     pub mcp_servers: Option<std::collections::BTreeMap<String, String>>,
 }
 
+// Merge-safety anchor: the V2 references in the catalog schema below describe upstream fields.
+// Cooldex decodes them but uses native V2 and channel descriptions and parameters.
 /// Model-owned messages for a built-in tool.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ToolMessage {
@@ -929,7 +931,8 @@ pub struct MultiAgentRoleMessages {
     pub subagent: Option<String>,
 }
 
-// Merge-safety anchor: proactive model guidance remains policy-driven rather than tied to a model tier.
+// Merge-safety anchor: keep the upstream role and mode payloads intact. Cooldex selects its
+// own role instructions and policy without reading catalog explanations.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct MultiAgentModeMessages {
     pub explicit: Option<String>,

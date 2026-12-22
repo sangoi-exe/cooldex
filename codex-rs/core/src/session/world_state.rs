@@ -405,11 +405,12 @@ impl Session {
             .map(ContentItemNamespace::from)
             .unwrap_or(ContentItemNamespace::Functions);
         let mut multi_agent_mode = MultiAgentModeState::new(
-            super::multi_agents::effective_multi_agent_mode(step_context),
+            super::multi_agents::effective_multi_agent_mode(turn_context),
         )
         .with_namespace(v2_namespace.clone());
         // Merge-safety anchor: invalid usage-hint identity propagates as an error instead of silently omitting the contextual section.
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(step_context)? {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text_for_turn(turn_context)?
+        {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);

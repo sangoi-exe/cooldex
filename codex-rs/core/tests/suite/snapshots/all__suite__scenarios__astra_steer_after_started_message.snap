@@ -6,7 +6,7 @@ Scenario: Astra finishes a started message before receiving queued human inputs 
 
 ## Window 1
 -- request 1 (request) --
-00:additional_tools/developer (3; hash=cb20e4f1176c1812):
+00:additional_tools/developer (3; hash=8923e0c0c452fe37):
         - namespace/functions; hash=209e3236954c7ad1
           - custom/exec
           - function/wait
@@ -14,7 +14,7 @@ Scenario: Astra finishes a started message before receiving queued human inputs 
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents

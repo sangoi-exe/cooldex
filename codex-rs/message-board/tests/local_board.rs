@@ -937,7 +937,6 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
         AgentPath::root(),
         Some("collaboration"),
         "Shared tools",
-        /*tool_messages*/ None,
     );
     let tool = |name: &str| {
         tools
@@ -1055,7 +1054,6 @@ async fn check_tools_cover_channel_discussions_subscriptions_and_escaped_preview
         AgentPath::root(),
         Some("collaboration"),
         "Shared tools",
-        /*tool_messages*/ None,
     );
     assert_eq!(
         tools
@@ -1174,7 +1172,6 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
         AgentPath::root(),
         Some("collaboration"),
         "Shared tools",
-        /*tool_messages*/ None,
     );
     let call = board_tool_call;
     let tool = |name: &str| {
@@ -1535,7 +1532,6 @@ async fn check_tools_validate_arguments_deduplicate_calls_and_bound_unicode_resu
         child_path,
         Some("collaboration"),
         "Shared tools",
-        /*tool_messages*/ None,
     );
     host.fail_clock.store(true, Ordering::SeqCst);
     child_tools[0]

@@ -15,6 +15,8 @@ use codex_protocol::openai_models::MultiAgentModeMessages;
 use codex_protocol::openai_models::MultiAgentRoleMessages;
 use codex_protocol::openai_models::MultiAgentToolMessages;
 use codex_protocol::openai_models::PermissionMessages;
+use codex_protocol::openai_models::PluginMessages;
+use codex_protocol::openai_models::PluginRecommendationMessages;
 use codex_protocol::openai_models::ToolMessage;
 use codex_protocol::openai_models::ToolMessages;
 use pretty_assertions::assert_eq;
@@ -27,11 +29,14 @@ fn config_with_personality(personality: Option<Personality>) -> ModelsManagerCon
 }
 
 #[test]
-fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
+fn base_instruction_override_is_literal_and_preserves_unrelated_catalog_messages() {
     let override_instructions = "override {{ personality }}\n# Personality\nKeep me";
     let persistent_instructions = "Follow up on the active task.";
     let async_message_description = "Catalog async message description.";
     let mut model = model_info_from_slug("unknown-model");
+    model.include_skills_usage_instructions = true;
+    model.include_plugin_usage_instructions = true;
+    model.include_apps_usage_instructions = true;
     let approvals = ApprovalMessages {
         on_request: Some("user approvals".to_string()),
         on_request_auto_review: Some("auto approvals".to_string()),
@@ -93,7 +98,12 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
         apps: Some(AppsMessages {
             usage_instructions: Some("Catalog Apps instructions.".to_string()),
         }),
-        plugins: None,
+        plugins: Some(PluginMessages {
+            recommendations: Some(PluginRecommendationMessages {
+                intro: Some("Catalog recommendations.".to_string()),
+            }),
+            ..Default::default()
+        }),
         content_filter_guidance: None,
         persistent_instructions: Some(persistent_instructions.to_string()),
         tools: Some(ToolMessages {
@@ -121,6 +131,8 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
         guardian_v2: Some(guardian_v2),
     };
     model.model_messages = Some(messages.clone());
+    let stock = with_config_overrides(model.clone(), &ModelsManagerConfig::default());
+    assert_eq!(stock, model);
     let config = ModelsManagerConfig {
         base_instructions: Some(override_instructions.to_string()),
         personality: Some(Personality::None),
@@ -130,6 +142,10 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
     let updated = with_config_overrides(model, &config);
 
     messages.instructions_template = Some(override_instructions.to_string());
+    messages.plugins = None;
+    assert!(!updated.include_skills_usage_instructions);
+    assert!(!updated.include_plugin_usage_instructions);
+    assert!(updated.include_apps_usage_instructions);
     assert_eq!(updated.model_messages, Some(messages));
     assert_eq!(render_model_instructions(&updated), override_instructions);
 }

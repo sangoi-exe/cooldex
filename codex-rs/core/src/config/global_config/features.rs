@@ -46,9 +46,6 @@ fn classify(option: &FixedOption) -> anyhow::Result<Policy> {
         ["features", name] => return scalar(option, name),
         ["features", "token_budget", field] => token_budget_policy(option, field)?,
         ["features", "current_time_reminder", field] => current_time_policy(option, field)?,
-        ["features", "multi_agent_v2", "usage_hint_enabled"] => {
-            excluded("This compatibility setting is ignored.")
-        }
         [
             "features",
             section @ ("async_compaction"
@@ -274,8 +271,7 @@ fn multi_agent_policy(field: &str) -> anyhow::Result<Policy> {
         "usage_hint_text"
         | "root_agent_usage_hint_text"
         | "subagent_usage_hint_text"
-        | "subagent_developer_instructions"
-        | "multi_agent_mode_hint_text" => commented(
+        | "subagent_developer_instructions" => commented(
             toml::Value::String("Custom instructions".into()),
             "Omission preserves the built-in or inherited instructions.",
         ),
@@ -539,7 +535,6 @@ mod tests {
             &["features", "remote_compaction_v2"][..],
             &["features", "transcript_v2"][..],
             &["features", "web_search_request"][..],
-            &["features", "multi_agent_v2", "usage_hint_enabled"][..],
         ] {
             assert!(
                 matches!(policy(parts), Policy::Excluded { .. }),

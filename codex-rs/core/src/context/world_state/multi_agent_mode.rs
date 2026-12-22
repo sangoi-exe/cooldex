@@ -34,11 +34,12 @@ impl From<MultiAgentV2Policy> for RecordedMode {
     }
 }
 
-// Merge-safety anchor: serialized mode state retains bounded explanation and usage-hint identity,
-// rerendering whenever either changes.
+// Merge-safety anchor: a checkpoint with an old explanation must differ from the clean policy
+// once. The explanation is comparison data, never a source of instructions.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct MultiAgentModeSnapshot {
     mode: Option<RecordedMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     explanation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage_hint_hash: Option<WorldStateHash>,
@@ -91,18 +92,15 @@ impl WorldStateSection for MultiAgentModeState {
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> SectionTransition<Self::Snapshot> {
         let snapshot = MultiAgentModeSnapshot {
-            mode: self.instructions.as_ref().map(|mode| mode.policy.into()),
-            explanation: self
-                .instructions
-                .as_ref()
-                .and_then(|mode| mode.explanation.clone()),
+            mode: self.instructions.map(|mode| mode.policy.into()),
+            explanation: None,
             usage_hint_hash: self.usage_hint_hash.clone(),
         };
-        let instructions = match (&self.instructions, previous) {
+        let instructions = match (self.instructions, previous) {
             (Some(_), PreviousSectionState::Known(previous)) if *previous == snapshot => {
                 return (None, Vec::new());
             }
-            (Some(instructions), _) => instructions.clone(),
+            (Some(instructions), _) => instructions,
             (None, PreviousSectionState::Unknown)
             | (
                 None,
@@ -110,7 +108,9 @@ impl WorldStateSection for MultiAgentModeState {
                     mode: Some(RecordedMode::Proactive | RecordedMode::Adaptive),
                     ..
                 }),
-            ) => MultiAgentModeInstructions::new(MultiAgentV2Policy::ExplicitRequestOnly, None),
+            ) => MultiAgentModeInstructions {
+                policy: MultiAgentV2Policy::ExplicitRequestOnly,
+            },
             (None, PreviousSectionState::Absent | PreviousSectionState::Known(_)) => {
                 return (Some(snapshot), Vec::new());
             }

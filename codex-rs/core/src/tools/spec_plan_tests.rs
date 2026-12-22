@@ -3214,18 +3214,8 @@ async fn multi_agent_v2_can_use_configured_tool_namespace() {
 
 #[test]
 fn multi_agent_v2_namespace_wrapper_preserves_the_plain_tool_contract() {
-    let plain = multi_agent_v2_handler(
-        SendMessageHandlerV2,
-        /*namespace*/ None,
-        /*description_override*/ None,
-        /*parameters_override*/ None,
-    );
-    let namespaced = multi_agent_v2_handler(
-        SendMessageHandlerV2,
-        Some("agents"),
-        /*description_override*/ None,
-        /*parameters_override*/ None,
-    );
+    let plain = multi_agent_v2_handler(SendMessageHandlerV2, /*namespace*/ None);
+    let namespaced = multi_agent_v2_handler(SendMessageHandlerV2, Some("agents"));
 
     assert_eq!(plain.tool_name(), ToolName::plain("send_message"));
     assert_eq!(

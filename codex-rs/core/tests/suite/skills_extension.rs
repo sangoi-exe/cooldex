@@ -52,7 +52,10 @@ use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::mcp_policy::EnvironmentMcpPolicy;
 use codex_protocol::models::FileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::openai_models::GenericPluginMessages;
 use codex_protocol::openai_models::ModelsResponse;
+use codex_protocol::openai_models::PluginMessages;
+use codex_protocol::openai_models::SelectedPluginMessages;
 use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -633,12 +636,16 @@ async fn rendered_catalogs_for_turns(
     Ok((developer_texts, client_warning_messages))
 }
 
-// Merge-safety anchor: replacing Astra's base must not replace the capability catalog or the user's explicit skill inputs.
-#[test_case(false; "generic usage guidance")]
-#[test_case(true; "bundled Astra with a custom base")]
+// Merge-safety anchor: custom bases suppress generic skill and plugin guidance, not catalogs, explicit selections or independent app controls.
+#[test_case("gpt-5.5", false, true; "generic usage guidance")]
+#[test_case("gpt-5.5", true, true; "custom base with app guidance")]
+#[test_case("gpt-5.5", true, false; "custom base without app guidance")]
+#[test_case("gpt-6-astra", true, true; "bundled Astra with a custom base")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
-    custom_astra_base: bool,
+    model: &'static str,
+    custom_base: bool,
+    include_apps: bool,
 ) -> Result<()> {
     skip_if_wine_exec!(
         Ok(()),
@@ -647,6 +654,7 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
     skip_if_no_network!(Ok(()));
 
     const CUSTOM_BASE: &str = "Use the custom operator instructions.";
+    const CATALOG_PLUGIN_INTRO: &str = "Catalog plugin usage guidance.";
     const HOST_SKILL_BODY: &str = "Use the host skill instructions.";
     const REPO_SKILL_BODY: &str = "Use the repository skill instructions.";
     const PLUGIN_SKILL_BODY: &str = "Use the legacy plugin skill instructions.";
@@ -736,11 +744,27 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
                 .enable(Feature::Apps)
                 .expect("test config should allow feature update");
             config.chatgpt_base_url = apps_server.chatgpt_base_url;
+            config.include_apps_instructions = include_apps;
+            if custom_base {
+                config.base_instructions = Some(CUSTOM_BASE.to_string());
+            }
         });
-    if custom_astra_base {
-        builder = builder.with_model("gpt-6-astra").with_config(|config| {
+    if model == "gpt-6-astra" {
+        builder = builder.with_model(model).with_config(|config| {
             config.model_catalog = Some(bundled_models_response().expect("bundled model catalog"));
-            config.base_instructions = Some(CUSTOM_BASE.to_string());
+        });
+    } else {
+        builder = builder.with_model_info_override(model, |model| {
+            model.include_skills_usage_instructions = true;
+            model.include_plugin_usage_instructions = true;
+            model.include_apps_usage_instructions = true;
+            model.model_messages.get_or_insert_default().plugins = Some(PluginMessages {
+                generic: Some(GenericPluginMessages {
+                    intro: Some(CATALOG_PLUGIN_INTRO.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
         });
     }
     let test = builder.build_with_auto_env(&server).await?;
@@ -786,12 +810,16 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
     let skills_pos = developer_text
         .find("## Skills")
         .expect("expected skills section in developer message");
-    if custom_astra_base {
+    if custom_base {
         assert_eq!(request.instructions_text(), CUSTOM_BASE);
         assert!(!developer_text.contains("# Using skills"));
         assert!(!developer_text.contains("### How to use skills"));
-        assert!(!developer_text.contains("<apps_instructions>"));
+        assert_eq!(
+            developer_text.contains("<apps_instructions>"),
+            include_apps && model != "gpt-6-astra"
+        );
         assert!(!developer_text.contains("<plugins_instructions>"));
+        assert!(!developer_text.contains(CATALOG_PLUGIN_INTRO));
         let tools = developer_messages
             .iter()
             .find(|text| text.starts_with("<tools>"))
@@ -801,6 +829,8 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills(
             "{tools}"
         );
     } else {
+        assert!(developer_text.contains("### How to use skills"));
+        assert!(developer_text.contains(CATALOG_PLUGIN_INTRO));
         let apps_pos = developer_text
             .find("## Apps")
             .expect("expected apps section in developer message");
@@ -928,8 +958,15 @@ async fn agent_plugin_skill_prompt_stays_bounded_without_skills_extension() -> R
     Ok(())
 }
 
+#[test_case(true, false, "The user selected the `sample` plugin."; "simplified selection")]
+#[test_case(false, false, "Catalog selection: sample."; "catalog selection")]
+#[test_case(false, true, "Capabilities from the `sample` plugin:"; "custom base selection")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
+async fn explicit_skill_prompt_precedes_plugin_instructions(
+    simplified: bool,
+    custom_base: bool,
+    expected_intro: &str,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let response = mount_sse_once(
@@ -960,7 +997,27 @@ async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
         catalog_extensions(SkillCatalog::default(), /*include_host_provider*/ true);
     let mut builder = test_codex()
         .with_home(codex_home)
-        .with_extensions(extensions);
+        .with_extensions(extensions)
+        .with_model_info_override("gpt-5.5", |model| {
+            model.model_messages.get_or_insert_default().plugins = Some(PluginMessages {
+                selected: Some(SelectedPluginMessages {
+                    intro: Some("Catalog selection: {{ plugin_name }}.".to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        })
+        .with_config(move |config| {
+            if !simplified {
+                config
+                    .features
+                    .disable(Feature::SimplifiedSelectionHints)
+                    .expect("disable simplified selection hints");
+            }
+            if custom_base {
+                config.base_instructions = Some("Custom base.".to_string());
+            }
+        });
     let test = builder.build_with_auto_env(&server).await?;
 
     test.codex
@@ -996,8 +1053,14 @@ async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
             .unwrap_or_else(|| panic!("missing prompt containing `{expected}`: {input:?}"))
     };
     let skill_position = prompt_position("<skill>\n<name>sample:sample-search</name>");
-    let plugin_position = prompt_position("The user selected the `sample` plugin.");
+    let plugin_position = prompt_position(expected_intro);
     assert_eq!(input[plugin_position]["role"], "developer");
+    if !simplified {
+        assert_eq!(
+            prompt_position("Skills from this plugin are prefixed with `sample:`."),
+            plugin_position
+        );
+    }
     assert!(
         skill_position < plugin_position,
         "host skill prompts should precede plugin instructions: {input:?}"

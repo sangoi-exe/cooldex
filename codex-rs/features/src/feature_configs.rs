@@ -188,9 +188,6 @@ pub struct MultiAgentV2ConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0, max = 3600000))]
     pub default_wait_timeout_ms: Option<i64>,
-    /// Deprecated compatibility field. Its value is ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage_hint_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_hint_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,8 +201,6 @@ pub struct MultiAgentV2ConfigToml {
     /// Defaults to true. Legacy compaction without a reusable context baseline still rebuilds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_fork_prefix: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub multi_agent_mode_hint_text: Option<String>,
     /// Base instructions for fresh V2 children. The global setting is snapshotted at config load as the child default; a role setting is snapshotted at spawn for that role's own child. The selected child base survives turns and reloads, while fresh descendants use the global default unless their own role overrides it. Relative paths resolve against CODEX_HOME.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_instructions_file: Option<PathBuf>,

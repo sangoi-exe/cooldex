@@ -330,8 +330,7 @@ fn identity_debug_redacts_instruction_and_provider_details() {
 // and inherited absence without treating either state as ordinary mutable resolution.
 #[test]
 fn full_history_capture_preserves_typed_hint_or_inherited_absence() {
-    let marked =
-        snapshot().for_full_history(Some(MultiAgentRoleInstructions::catalog(HINT_SECRET)));
+    let marked = snapshot().for_full_history(Some(MultiAgentRoleInstructions::marked(HINT_SECRET)));
     assert_eq!(
         marked.agent_usage_hint_binding,
         AgentUsageHintBinding::Inherited {
@@ -359,7 +358,7 @@ fn usage_hint_instruction_conversion_preserves_raw_text_and_markers() {
             false,
         ),
         (
-            MultiAgentRoleInstructions::catalog("marked hint"),
+            MultiAgentRoleInstructions::marked("marked hint"),
             "marked hint",
             true,
         ),
@@ -369,7 +368,7 @@ fn usage_hint_instruction_conversion_preserves_raw_text_and_markers() {
             false,
         ),
         (
-            MultiAgentRoleInstructions::catalog(LITERAL_MARKERS),
+            MultiAgentRoleInstructions::marked(LITERAL_MARKERS),
             LITERAL_MARKERS,
             true,
         ),

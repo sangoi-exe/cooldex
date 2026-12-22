@@ -24,7 +24,6 @@ use codex_context_fragments::to_annotated_content;
 use codex_history::InitialHistory;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
-use codex_prompts::ResolvedModelMessages;
 use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::error::CodexErr;
@@ -267,11 +266,7 @@ pub(super) async fn prepare_forked_history(
     let multi_agent_v2_usage_hint_texts_to_filter: Vec<String> =
         if multi_agent_version == MultiAgentVersion::V2 {
             let parent_config = parent_thread.session.get_config().await;
-            let parent_usage_hints = resolve_usage_hints_unchecked(
-                &parent_config.multi_agent_v2,
-                ResolvedModelMessages::bundled().multi_agent(),
-                !parent_config.update_plan_enabled,
-            );
+            let parent_usage_hints = resolve_usage_hints_unchecked(&parent_config.multi_agent_v2);
             [parent_usage_hints.root, parent_usage_hints.subagent]
                 .into_iter()
                 .flatten()

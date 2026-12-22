@@ -25,6 +25,8 @@ responses_format = "catalog"
 
 Skills are disabled by default. An ordered `[[skills.config]]` rule with an explicit `enabled = true` opts in a matching skill by name or path; later matching rules take precedence. A rule selects the logical skill only through sources already allowed to expose it, and cannot enable a denied source.
 
+With a custom base, Cooldex keeps the skill catalog but omits generic skill and plugin instructions on all models. Leave `[skills].include_instructions` enabled to receive the catalog. Explicit selections and plugin recommendations use local wording. Set the top-level `include_apps_instructions = false` to omit the separate app guide without disabling app tools. See [instruction resolution](cooldex-runtime.md#root-instructions-effective-configuration-and-profiles).
+
 Individual plugins are also disabled by default. After normal operational initialization creates the appendix described below, you can add rules like these to `$CODEX_HOME/config-extensions.toml`:
 
 ```toml
@@ -144,7 +146,7 @@ policy = "adaptive"
 
 The default, `explicit_request_only`, requires an explicit delegation request from the user or applicable project or skill instructions. `proactive` encourages useful parallel delegation. `adaptive` permits delegation without a request, but splitting a task is not a goal. The agent weighs parallelism, specialization, independent evidence and context savings against coordination and lost continuity.
 
-The policy changes [model guidance](cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration), not tool availability, role permissions or concurrency. Load the updated configuration in a new session or a cold resume. A `multi_agent_mode_hint_text` explanation does not replace the policy.
+The policy changes [model guidance](cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration), not tool availability, role permissions or concurrency. Load the updated configuration in a new session or a cold resume. The model catalog cannot replace the V2 policy, role guidance or native delegation and channel declarations. A cold resume preserves earlier conversation content. Start a new session for a clean prefix.
 
 <!-- Merge-safety anchor: fresh V2 child instructions select role content without replacing the inherited global default or full-history identity. -->
 ### V2 child instruction files

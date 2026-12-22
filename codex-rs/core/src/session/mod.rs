@@ -2527,7 +2527,7 @@ impl Session {
                 .clone(),
         )
         .for_full_history(multi_agents::usage_hint_text_for_identity_snapshot(
-            step_context,
+            &step_context.turn,
         ))
     }
 
@@ -4501,15 +4501,7 @@ impl Session {
             let extension_data =
                 codex_extension_api::ExtensionData::new(turn_context.sub_id.clone());
             extension_data.insert_arc(Arc::clone(&settings.model_info.model));
-            if let Some(messages) = settings
-                .model_info
-                .model_messages
-                .as_ref()
-                .and_then(|messages| messages.tools.as_ref())
-                .and_then(|tools| tools.multi_agent.as_ref())
-            {
-                extension_data.insert(messages.clone());
-            }
+            // Merge-safety anchor: channel declarations use native specs, not per-step catalog overrides.
             let model_messages = ResolvedModelMessages::from_model(&settings.model_info);
             if let Some(messages) = model_messages.history() {
                 extension_data.insert(messages.clone());

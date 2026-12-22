@@ -25,7 +25,6 @@ use crate::ThreadSort;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::openai_models::MultiAgentToolMessages;
 use codex_tools::FunctionCallError;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolCall;
@@ -45,8 +44,8 @@ const MAX_RESPONSE_BYTES: usize = 8_000;
 
 /// Creates only the selected tools, in the supplied order, without registering them.
 /// The caller and its path must come from the host's authoritative tree metadata.
-/// Namespace metadata must match the consumer's other tools. Optional model-catalog
-/// descriptions override the bundled descriptions without changing tool parameters.
+/// Namespace metadata must match the consumer's other tools.
+// Merge-safety anchor: native and MCP channel declarations share fixed descriptions and schemas.
 pub fn message_board_tools(
     tools: &[MessageBoardTool],
     board: Arc<dyn AgentMessageBoard>,
@@ -54,20 +53,11 @@ pub fn message_board_tools(
     caller_path: AgentPath,
     namespace: Option<&str>,
     namespace_description: &str,
-    tool_messages: Option<&MultiAgentToolMessages>,
 ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
     tools
         .iter()
         .copied()
         .map(|tool| {
-            let name = tool.name();
-            let tool_message = tool_messages.and_then(|tools| tools.by_name(name));
-            if tool_message.is_some_and(|tool| tool.parameters.is_some()) {
-                tracing::warn!(
-                    tool = name,
-                    "Channel tool parameters cannot be overridden; using bundled parameters"
-                );
-            }
             Arc::new(BoardTool {
                 board: board.clone(),
                 caller,
@@ -75,7 +65,6 @@ pub fn message_board_tools(
                 tool,
                 namespace: namespace.map(str::to_owned),
                 namespace_description: namespace_description.to_owned(),
-                description: tool_message.and_then(|tool| tool.description.clone()),
             }) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
         })
         .collect()
@@ -88,7 +77,6 @@ struct BoardTool {
     tool: MessageBoardTool,
     namespace: Option<String>,
     namespace_description: String,
-    description: Option<String>,
 }
 
 impl<'call> ToolExecutor<ToolCall<'call>> for BoardTool {
@@ -100,7 +88,6 @@ impl<'call> ToolExecutor<ToolCall<'call>> for BoardTool {
             self.tool,
             self.namespace.as_deref(),
             &self.namespace_description,
-            self.description.as_deref(),
         )
     }
     fn supports_parallel_tool_calls(&self) -> bool {

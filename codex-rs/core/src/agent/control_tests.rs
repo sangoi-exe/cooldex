@@ -1724,7 +1724,7 @@ async fn ensure_v2_agent_loaded_restores_child_with_compressed_ancestor() {
 }
 
 #[test_case::test_case(FullHistoryUsageHintSource::Configured; "configured hint")]
-#[test_case::test_case(FullHistoryUsageHintSource::CatalogMarked; "catalog-marked hint")]
+#[test_case::test_case(FullHistoryUsageHintSource::LocalMarked; "local marked hint")]
 #[tokio::test]
 async fn ensure_v2_agent_loaded_restores_full_history_usage_hint_binding(
     usage_hint_source: FullHistoryUsageHintSource,
@@ -1738,7 +1738,7 @@ async fn ensure_v2_agent_loaded_restores_full_history_usage_hint_binding(
 }
 
 #[test_case::test_case(FullHistoryUsageHintSource::Configured; "configured hint")]
-#[test_case::test_case(FullHistoryUsageHintSource::CatalogMarked; "catalog-marked hint")]
+#[test_case::test_case(FullHistoryUsageHintSource::LocalMarked; "local marked hint")]
 #[tokio::test]
 async fn resumed_v2_root_restores_paginated_full_history_usage_hint_binding(
     usage_hint_source: FullHistoryUsageHintSource,
@@ -2315,7 +2315,7 @@ enum V2ReloadExpectation {
 #[derive(Clone, Copy)]
 enum FullHistoryUsageHintSource {
     Configured,
-    CatalogMarked,
+    LocalMarked,
 }
 
 const COMPACTED_COLD_DEVELOPER_INSTRUCTIONS: &str =
@@ -2382,7 +2382,7 @@ async fn assert_reloaded_usage_hint(child: &CodexThread, step: &StepContext, exp
 }
 
 // Merge-safety anchor: V2 reload and fork tests retain persisted identity, raw usage-hint text,
-// catalog marker state, and post-compaction recovery-proof invariants as rollout fields evolve.
+// marker state, and post-compaction recovery-proof invariants as rollout fields evolve.
 async fn check_v2_agent_reload(
     route: V2ReloadRoute,
     expectation: V2ReloadExpectation,
@@ -2436,13 +2436,12 @@ async fn check_v2_agent_reload(
                 config.multi_agent_v2.subagent_usage_hint_text =
                     Some("full-history parent subagent guidance".to_string());
             }
-            FullHistoryUsageHintSource::CatalogMarked => {
+            FullHistoryUsageHintSource::LocalMarked => {
                 assert!(
                     config.multi_agent_v2.root_agent_usage_hint_text.is_none()
                         && config.multi_agent_v2.subagent_usage_hint_text.is_none(),
-                    "catalog fixture must not configure a root or subagent usage hint"
+                    "local role fixture must not configure a root or subagent usage hint"
                 );
-                config.model = Some("gpt-6-astra".to_string());
             }
         }
     }
@@ -2564,7 +2563,7 @@ enabled = false
             AgentUsageHintBinding::Inherited {
                 instructions: Some(AgentUsageHintInstructions {
                     text: expected_usage_hint_text.clone(),
-                    marked: matches!(usage_hint_source, FullHistoryUsageHintSource::CatalogMarked),
+                    marked: matches!(usage_hint_source, FullHistoryUsageHintSource::LocalMarked),
                 }),
             },
             "parent full-history binding should freeze the effective usage-hint text and marker"
@@ -5591,14 +5590,12 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history(
     let turn_context = parent_thread.session.new_default_turn().await;
     let parent_spawn_call_id = "spawn-call-compacted-usage-hints".to_string();
     child_config.multi_agent_v2.preserve_fork_prefix = preserve_fork_prefix;
-    let catalog_role = |base: &str| MultiAgentRoleInstructions::Composed {
-        base: base.to_string(),
-        marked,
-        omit_update_plan_instructions: false,
-        max_concurrency: 2,
-        wait_agent_enabled: false,
-        expose_model_overrides: false,
-    };
+    let historical_role = MultiAgentRoleInstructions::from_agent_usage_hint_instructions(
+        AgentUsageHintInstructions {
+            text: "Catalog parent root guidance.".to_string(),
+            marked,
+        },
+    );
     let parent_task = InterAgentCommunication::new(
         AgentPath::root(),
         AgentPath::root().join("worker").expect("valid worker path"),
@@ -5629,9 +5626,9 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history(
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         },
-        ContextualUserFragment::into(catalog_role("Catalog parent root guidance.")),
-        ContextualUserFragment::into(MultiAgentRoleInstructions::Configured(
-            "Parent root guidance.".to_string(),
+        ContextualUserFragment::into(historical_role),
+        ContextualUserFragment::into(MultiAgentRoleInstructions::unmarked(
+            "Parent root guidance.",
         )),
         parent_task.to_model_input_item(),
         ResponseItem::Message {

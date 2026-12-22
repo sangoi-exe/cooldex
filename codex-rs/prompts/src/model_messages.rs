@@ -9,21 +9,19 @@ use codex_protocol::openai_models::IndirectDescriptionPrefixes;
 use codex_protocol::openai_models::McpResourceToolMessages;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelMessages;
-use codex_protocol::openai_models::ToolMessage;
 use permissions::ResolvedApprovalMessages;
 use permissions::ResolvedPermissionMessages;
 
 mod collaboration;
 mod guardian;
 mod incremental_tools;
-mod multi_agent;
+pub mod multi_agent;
 pub(crate) mod permissions;
 mod plugins;
 
 pub use collaboration::ResolvedCollaborationModeMessages;
 pub use guardian::ResolvedAutoReviewMessages;
 pub use incremental_tools::ResolvedIncrementalToolMessages;
-pub use multi_agent::ResolvedMultiAgentMessages;
 pub use plugins::ResolvedGenericPluginMessages;
 pub use plugins::ResolvedPluginRecommendationMessages;
 pub use plugins::ResolvedSelectedPluginMessages;
@@ -118,14 +116,6 @@ impl<'a> ResolvedModelMessages<'a> {
         )
     }
 
-    /// Resolves multi-agent messages while preserving their catalog or bundled source.
-    pub fn multi_agent(&self) -> ResolvedMultiAgentMessages<'a> {
-        ResolvedMultiAgentMessages::new(
-            self.catalog_messages
-                .and_then(|messages| messages.multi_agent.as_ref()),
-        )
-    }
-
     /// Resolves auto-review timeout instructions.
     pub fn auto_review(&self) -> ResolvedAutoReviewMessages<'a> {
         ResolvedAutoReviewMessages::new(
@@ -188,24 +178,6 @@ impl<'a> ResolvedModelMessages<'a> {
             .as_ref()?
             .parameters
             .as_deref()
-    }
-
-    /// Selects a V2 tool's static description by its name, independently of its runtime namespace.
-    /// Missing text retains the tool's bundled description; an empty string replaces it.
-    pub fn multi_agent_tool_description_override(&self, tool_name: &str) -> Option<&'a str> {
-        self.multi_agent_tool(tool_name)?.description.as_deref()
-    }
-
-    /// Selects a V2 tool's complete parameter schema; parsing belongs to the tool consumer.
-    pub fn multi_agent_tool_parameters_override(&self, tool_name: &str) -> Option<&'a str> {
-        self.multi_agent_tool(tool_name)?.parameters.as_deref()
-    }
-
-    fn multi_agent_tool(self, tool_name: &str) -> Option<&'a ToolMessage> {
-        self.catalog_messages
-            .and_then(|messages| messages.tools.as_ref())
-            .and_then(|tools| tools.multi_agent.as_ref())?
-            .by_name(tool_name)
     }
 
     /// Selects resource helper messages; schema parsing belongs to the tool owner.

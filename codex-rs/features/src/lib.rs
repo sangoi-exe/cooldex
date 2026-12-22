@@ -243,6 +243,7 @@ pub enum Feature {
     SystemProxyFallback,
     /// Enable collab tools.
     Collab,
+    // Merge-safety anchor: V2 policy is a structured setting, not a legacy mode toggle.
     /// Enable task-path-based multi-agent routing.
     MultiAgentV2,
     /// Keep spawn model choices in append-only context instead of tool descriptions.
@@ -267,8 +268,6 @@ pub enum Feature {
     AgentMessageBoard,
     /// Expose a tree-scoped in-memory message board through HTTP MCP.
     AgentMessageBoardMcp,
-    /// Removed compatibility flag retained as a no-op.
-    MultiAgentMode,
     /// Removed compatibility flag for the deleted agent-job tools.
     SpawnCsv,
     /// Enable apps.
@@ -1652,12 +1651,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::AgentMessageBoardMcp,
         key: "agent_message_board_mcp",
         stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::MultiAgentMode,
-        key: "multi_agent_mode",
-        stage: Stage::Removed,
         default_enabled: false,
     },
     FeatureSpec {

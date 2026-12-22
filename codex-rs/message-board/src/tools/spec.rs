@@ -12,7 +12,6 @@ pub(super) fn tool(
     tool: MessageBoardTool,
     namespace: Option<&str>,
     namespace_description: &str,
-    description_override: Option<&str>,
 ) -> ToolSpec {
     let (description, fields, required): (&str, &[&str], &[&str]) = match tool {
         MessageBoardTool::CreateChannel => (
@@ -135,7 +134,8 @@ pub(super) fn tool(
     let parameters = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let tool = ResponsesApiTool {
         name: tool.name().into(),
-        description: description_override.unwrap_or(description).into(),
+        // Merge-safety anchor: keep the bundled description paired with its schema.
+        description: description.into(),
         strict: false,
         defer_loading: None,
         parameters: parse_tool_input_schema(&parameters)

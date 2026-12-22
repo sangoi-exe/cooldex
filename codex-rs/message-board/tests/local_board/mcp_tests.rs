@@ -38,7 +38,6 @@ async fn discovery_and_calls_reuse_board_schemas_identity_and_bounded_results() 
             path.clone(),
             /*namespace*/ None,
             "",
-            /*tool_messages*/ None,
         );
         let adapter = MessageBoardMcpServer::new(
             &MessageBoardTool::DISCUSSION,

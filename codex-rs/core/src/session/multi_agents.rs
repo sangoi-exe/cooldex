@@ -3,12 +3,8 @@ use crate::config::MultiAgentV2Config;
 use crate::context::ContextualUserFragment;
 use crate::context::MultiAgentModeInstructions;
 use crate::context::MultiAgentRoleInstructions;
-use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
-use codex_features::MultiAgentV2Policy;
-use codex_prompts::ResolvedMessage;
-use codex_prompts::ResolvedModelMessages;
-use codex_prompts::ResolvedMultiAgentMessages;
+use codex_prompts::multi_agent;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
@@ -19,129 +15,73 @@ use codex_protocol::protocol::SubAgentSource;
 
 pub(crate) const MAX_MULTI_AGENT_USAGE_HINT_TOKENS: usize = 10_000;
 
-// Merge-safety anchor: full-history V2 identity capture consumes this exact step snapshot so
-// active-only settings cannot be replaced by future thread defaults or a later catalog lookup.
-/// Uses the step's captured model messages for model-context assembly.
-pub(super) fn usage_hint_text(
-    step_context: &StepContext,
-) -> CodexResult<Option<MultiAgentRoleInstructions>> {
-    let turn_context = step_context.turn.as_ref();
-    usage_hint_text_for_source(
-        turn_context,
-        &turn_context.session_source,
-        ResolvedModelMessages::from_model(&step_context.settings.model_info).multi_agent(),
-    )
+enum V2Role {
+    Root,
+    Subagent,
 }
 
-/// Captures the invoking step's hint identity for a full-history child. Spawn admission validates
-/// the resulting binding before it can be persisted.
-pub(super) fn usage_hint_text_for_identity_snapshot(
-    step_context: &StepContext,
-) -> Option<MultiAgentRoleInstructions> {
-    let turn_context = step_context.turn.as_ref();
-    usage_hint_text_for_source_unchecked(
-        turn_context,
-        &turn_context.session_source,
-        ResolvedModelMessages::from_model(&step_context.settings.model_info).multi_agent(),
-    )
-}
-
-/// Uses the turn's frozen model identity only when a direct AgentControl caller has no invoking
-/// step context. Public V2 spawn uses `usage_hint_text` above.
-pub(crate) fn usage_hint_text_for_turn(
-    turn_context: &TurnContext,
-) -> CodexResult<Option<MultiAgentRoleInstructions>> {
-    usage_hint_text_for_source(
-        turn_context,
-        &turn_context.session_source,
-        ResolvedModelMessages::from_model(turn_context.model_info()).multi_agent(),
-    )
-}
-
-// Merge-safety anchor: V2 usage hints retain source filtering and captured-binding precedence;
-// inherited text/marker state is never re-resolved through mutable config or catalog data.
-fn usage_hint_text_for_source(
-    turn_context: &TurnContext,
-    session_source: &SessionSource,
-    multi_agent_messages: ResolvedMultiAgentMessages<'_>,
-) -> CodexResult<Option<MultiAgentRoleInstructions>> {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return Ok(None);
-    }
-
-    let subagent = match session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => true,
-        SessionSource::Cli
-        | SessionSource::VSCode
-        | SessionSource::Exec
-        | SessionSource::Mcp
-        | SessionSource::Custom(_)
-        | SessionSource::Unknown => false,
-        SessionSource::Internal(_) | SessionSource::SubAgent(_) => return Ok(None),
-    };
-
-    if let AgentUsageHintBinding::Inherited { instructions } =
-        &turn_context.config.agent_usage_hint_binding
-    {
-        return instructions
-            .clone()
-            .map(MultiAgentRoleInstructions::from_agent_usage_hint_instructions)
-            .map(|instructions| {
-                validate_usage_hint_instructions("agent_usage_hint_binding", &instructions)?;
-                Ok(instructions)
-            })
-            .transpose();
-    }
-
-    let snapshot = resolve_usage_hints(
-        &turn_context.config.multi_agent_v2,
-        multi_agent_messages,
-        !turn_context.config.update_plan_enabled && turn_context.config.model_catalog.is_none(),
-    )?;
-    Ok(if subagent {
-        snapshot.subagent
-    } else {
-        snapshot.root
-    })
-}
-
-fn usage_hint_text_for_source_unchecked(
-    turn_context: &TurnContext,
-    session_source: &SessionSource,
-    multi_agent_messages: ResolvedMultiAgentMessages<'_>,
-) -> Option<MultiAgentRoleInstructions> {
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+// Merge-safety anchor: only V2 roots and thread-spawn children receive delegation
+// guidance. The selected model and its reasoning effort do not decide eligibility or policy.
+fn v2_role(turn: &TurnContext) -> Option<V2Role> {
+    if turn.multi_agent_version != MultiAgentVersion::V2 {
         return None;
     }
 
-    let subagent = match session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => true,
+    match &turn.session_source {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => Some(V2Role::Subagent),
         SessionSource::Cli
         | SessionSource::VSCode
         | SessionSource::Exec
         | SessionSource::Mcp
         | SessionSource::Custom(_)
-        | SessionSource::Unknown => false,
-        SessionSource::Internal(_) | SessionSource::SubAgent(_) => return None,
-    };
+        | SessionSource::Unknown => Some(V2Role::Root),
+        SessionSource::Internal(_) | SessionSource::SubAgent(_) => None,
+    }
+}
 
-    if let AgentUsageHintBinding::Inherited { instructions } =
-        &turn_context.config.agent_usage_hint_binding
+pub(crate) fn effective_multi_agent_mode(turn: &TurnContext) -> Option<MultiAgentModeInstructions> {
+    v2_role(turn)?;
+    Some(MultiAgentModeInstructions {
+        policy: turn.config.multi_agent_v2.policy,
+    })
+}
+
+// Merge-safety anchor: a full-history binding freezes both the role and its absence. Never
+// re-resolve an inherited hint through the child's current settings.
+pub(crate) fn usage_hint_text_for_turn(
+    turn: &TurnContext,
+) -> CodexResult<Option<MultiAgentRoleInstructions>> {
+    let Some(role) = v2_role(turn) else {
+        return Ok(None);
+    };
+    if let AgentUsageHintBinding::Inherited { instructions } = &turn.config.agent_usage_hint_binding
     {
-        return instructions
+        validate_usage_hint_binding(
+            &turn.config.agent_usage_hint_binding,
+            "agent_usage_hint_binding",
+        )?;
+        return Ok(instructions
             .clone()
-            .map(MultiAgentRoleInstructions::from_agent_usage_hint_instructions);
+            .map(MultiAgentRoleInstructions::from_agent_usage_hint_instructions));
     }
 
-    let snapshot = resolve_usage_hints_unchecked(
-        &turn_context.config.multi_agent_v2,
-        multi_agent_messages,
-        !turn_context.config.update_plan_enabled && turn_context.config.model_catalog.is_none(),
-    );
-    if subagent {
-        snapshot.subagent
-    } else {
-        snapshot.root
+    let hints = resolve_usage_hints(&turn.config.multi_agent_v2)?;
+    Ok(match role {
+        V2Role::Root => hints.root,
+        V2Role::Subagent => hints.subagent,
+    })
+}
+
+/// Freeze the invoking turn's identity. Spawn admission validates the captured binding.
+pub(super) fn usage_hint_text_for_identity_snapshot(
+    turn: &TurnContext,
+) -> Option<MultiAgentRoleInstructions> {
+    let role = v2_role(turn)?;
+    match &turn.config.agent_usage_hint_binding {
+        AgentUsageHintBinding::Inherited { instructions } => instructions
+            .clone()
+            .map(MultiAgentRoleInstructions::from_agent_usage_hint_instructions),
+        AgentUsageHintBinding::Resolve => role.instructions(&turn.config.multi_agent_v2),
     }
 }
 
@@ -156,92 +96,58 @@ pub(crate) fn full_history_usage_hint_binding(
     })
 }
 
-pub(crate) fn resolve_usage_hints(
-    config: &MultiAgentV2Config,
-    multi_agent_messages: ResolvedMultiAgentMessages<'_>,
-    omit_update_plan_instructions: bool,
-) -> CodexResult<ResolvedMultiAgentV2UsageHints> {
-    let resolve_role = |configured: Option<&str>,
-                        configured_source: &str,
-                        message: ResolvedMessage<'_>,
-                        message_source: &str|
-     -> CodexResult<Option<MultiAgentRoleInstructions>> {
-        // Configured roles take precedence; empty configured or catalog roles suppress fallback.
-        if let Some(configured) = configured {
-            let instructions = (!configured.is_empty())
-                .then(|| MultiAgentRoleInstructions::Configured(configured.to_owned()));
-            return instructions
-                .map(|instructions| {
-                    validate_usage_hint_instructions(configured_source, &instructions)?;
-                    Ok(instructions)
-                })
-                .transpose();
-        }
-
-        let base = message.text();
-        if base.is_empty() {
-            return Ok(None);
-        }
-        let instructions = MultiAgentRoleInstructions::Composed {
-            base: base.to_owned(),
-            marked: message.catalog_override().is_some(),
-            omit_update_plan_instructions,
-            max_concurrency: config.max_concurrent_threads_per_session,
-            wait_agent_enabled: config.wait_agent_enabled,
-            expose_model_overrides: config.expose_spawn_agent_model_overrides,
+impl V2Role {
+    fn instructions(self, config: &MultiAgentV2Config) -> Option<MultiAgentRoleInstructions> {
+        let (configured, role) = match self {
+            Self::Root => (
+                config.root_agent_usage_hint_text.as_deref(),
+                multi_agent::ROOT_ROLE,
+            ),
+            Self::Subagent => (
+                config.subagent_usage_hint_text.as_deref(),
+                multi_agent::SUBAGENT_ROLE,
+            ),
         };
-        validate_usage_hint_instructions(message_source, &instructions)?;
-        Ok(Some(instructions))
-    };
-
-    Ok(ResolvedMultiAgentV2UsageHints {
-        root: resolve_role(
-            config.root_agent_usage_hint_text.as_deref(),
-            "features.multi_agent_v2.root_agent_usage_hint_text",
-            multi_agent_messages.root,
-            "model multi-agent root usage hint",
-        )?,
-        subagent: resolve_role(
-            config.subagent_usage_hint_text.as_deref(),
-            "features.multi_agent_v2.subagent_usage_hint_text",
-            multi_agent_messages.subagent,
-            "model multi-agent subagent usage hint",
-        )?,
-    })
+        match configured {
+            Some("") => None,
+            Some(text) => Some(MultiAgentRoleInstructions::unmarked(text)),
+            None => Some(MultiAgentRoleInstructions::composed(
+                role,
+                config.max_concurrent_threads_per_session,
+                config.wait_agent_enabled,
+                config.expose_spawn_agent_model_overrides,
+            )),
+        }
+    }
 }
 
-// Merge-safety anchor: legacy history recognition uses the existing renderer without revalidating activation-time identity; inherited retention is decided separately by its captured birth binding.
+pub(crate) fn resolve_usage_hints(
+    config: &MultiAgentV2Config,
+) -> CodexResult<ResolvedMultiAgentV2UsageHints> {
+    let hints = resolve_usage_hints_unchecked(config);
+    if let Some(root) = &hints.root {
+        validate_usage_hint_instructions(
+            "features.multi_agent_v2.root_agent_usage_hint_text",
+            root,
+        )?;
+    }
+    if let Some(subagent) = &hints.subagent {
+        validate_usage_hint_instructions(
+            "features.multi_agent_v2.subagent_usage_hint_text",
+            subagent,
+        )?;
+    }
+    Ok(hints)
+}
+
+// Merge-safety anchor: legacy history recognition does not revalidate activation-time identity.
+// The captured birth binding separately decides which role survives a full-history fork.
 pub(crate) fn resolve_usage_hints_unchecked(
     config: &MultiAgentV2Config,
-    multi_agent_messages: ResolvedMultiAgentMessages<'_>,
-    omit_update_plan_instructions: bool,
 ) -> ResolvedMultiAgentV2UsageHints {
-    let resolve_role = |configured: Option<&str>, message: ResolvedMessage<'_>| {
-        if let Some(configured) = configured {
-            return (!configured.is_empty())
-                .then(|| MultiAgentRoleInstructions::Configured(configured.to_owned()));
-        }
-
-        let base = message.text();
-        (!base.is_empty()).then(|| MultiAgentRoleInstructions::Composed {
-            base: base.to_owned(),
-            marked: message.catalog_override().is_some(),
-            omit_update_plan_instructions,
-            max_concurrency: config.max_concurrent_threads_per_session,
-            wait_agent_enabled: config.wait_agent_enabled,
-            expose_model_overrides: config.expose_spawn_agent_model_overrides,
-        })
-    };
-
     ResolvedMultiAgentV2UsageHints {
-        root: resolve_role(
-            config.root_agent_usage_hint_text.as_deref(),
-            multi_agent_messages.root,
-        ),
-        subagent: resolve_role(
-            config.subagent_usage_hint_text.as_deref(),
-            multi_agent_messages.subagent,
-        ),
+        root: V2Role::Root.instructions(config),
+        subagent: V2Role::Subagent.instructions(config),
     }
 }
 
@@ -278,40 +184,4 @@ pub(crate) fn validate_usage_hint_rendered(source: &str, rendered: &str) -> Code
         )));
     }
     Ok(())
-}
-
-// Merge-safety anchor: effective V2 mode follows explicit config policy, never reasoning effort,
-// and remains absent for internal or non-thread-spawn subagent sources.
-pub(crate) fn effective_multi_agent_mode(
-    step_context: &StepContext,
-) -> Option<MultiAgentModeInstructions> {
-    let turn_context = step_context.turn.as_ref();
-    if turn_context.multi_agent_version != MultiAgentVersion::V2 {
-        return None;
-    }
-
-    match &turn_context.session_source {
-        SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
-        | SessionSource::Cli
-        | SessionSource::VSCode
-        | SessionSource::Exec
-        | SessionSource::Mcp
-        | SessionSource::Custom(_)
-        | SessionSource::Unknown => {}
-        SessionSource::Internal(_) | SessionSource::SubAgent(_) => return None,
-    }
-
-    let messages =
-        ResolvedModelMessages::from_model(&step_context.settings.model_info).multi_agent();
-    let config = &turn_context.config.multi_agent_v2;
-    let explanation = config
-        .multi_agent_mode_hint_text
-        .as_deref()
-        .or(messages.hint)
-        .or_else(|| match config.policy {
-            MultiAgentV2Policy::ExplicitRequestOnly => messages.explicit.catalog_override(),
-            MultiAgentV2Policy::Proactive => messages.proactive.catalog_override(),
-            MultiAgentV2Policy::Adaptive => None,
-        });
-    Some(MultiAgentModeInstructions::new(config.policy, explanation))
 }

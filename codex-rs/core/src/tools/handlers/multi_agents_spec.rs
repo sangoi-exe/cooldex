@@ -109,10 +109,7 @@ pub fn create_spawn_agent_tool_v1(options: SpawnAgentToolOptions) -> ToolSpec {
     })
 }
 
-pub fn create_spawn_agent_tool_v2(
-    options: SpawnAgentToolOptions,
-    description_override: Option<&str>,
-) -> ToolSpec {
+pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
     let available_models_description = (!options.model_catalog_in_context
         && options.expose_spawn_agent_model_overrides)
         .then(|| {
@@ -152,7 +149,6 @@ pub fn create_spawn_agent_tool_v2(
                 .then_some(SPAWN_AGENT_MODEL_CATALOG_GUIDANCE),
             inherited_model_guidance,
             options.usage_hint_text,
-            description_override,
         ),
         strict: false,
         defer_loading: None,
@@ -795,7 +791,6 @@ fn spawn_agent_tool_description_v2(
     model_catalog_guidance: Option<&str>,
     inherited_model_guidance: Option<&str>,
     usage_hint_text: Option<String>,
-    description: Option<&str>,
 ) -> String {
     let model_catalog_guidance = model_catalog_guidance.unwrap_or_default();
     let inherited_model_guidance = inherited_model_guidance.unwrap_or_default();
@@ -809,28 +804,19 @@ fn spawn_agent_tool_description_v2(
             String::new(),
         )
     };
-    // Merge-safety anchor: V2 full-history identity restrictions apply independently of model-catalog placement and override exposure, including custom descriptions.
-    let tool_description = if let Some(description) = description {
-        format!(
-            r#"
-{catalog_prefix}        {description}
-{SPAWN_AGENT_V2_FULL_HISTORY_IDENTITY_GUIDANCE}
-{inherited_model_guidance}{catalog_suffix}"#
-        )
-    } else {
-        format!(
-            r#"
+    // Merge-safety anchor: local V2 capability and full-history identity guidance applies regardless of model catalog placement or override exposure.
+    let tool_description = format!(
+        r#"
 {catalog_prefix}        Spawns an agent to work on the specified task. If your current task is `/root/task1` and you spawn_agent with task_name "task_3" the agent will have canonical task name `/root/task1/task_3`.
 You are then able to refer to this agent as `task_3` or `/root/task1/task_3` interchangeably. However an agent `/root/task2/task_3` would only be able to communicate with this agent via its canonical name `/root/task1/task_3`.
-The spawned agent will have the same tools as you and the ability to spawn its own subagents.
+A child may have different tools from yours and may delegate only if its role and runtime allow it.
 {SPAWN_AGENT_V2_FULL_HISTORY_IDENTITY_GUIDANCE}
 {inherited_model_guidance}{catalog_suffix}
-It will be able to send you and other running agents messages, and its final answer will be provided to you when it finishes.
+When messaging is available, the child can send messages to you and other running agents. You receive its final answer when it finishes.
 The new agent's canonical task name will be provided to it along with the message.
 
 Passing `fork_turns="none"` will not pass surrounding context. Omitted `fork_turns` and `fork_turns="all"` copy full history and the parent's atomic identity; use `fork_turns="none"` to start fresh when resolving a child identity."#
-        )
-    };
+    );
 
     if let Some(usage_hint_text) = usage_hint_text {
         return format!(

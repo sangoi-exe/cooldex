@@ -16,7 +16,7 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=cb20e4f1176c1812):
+00:additional_tools/developer (3; hash=8923e0c0c452fe37):
         - namespace/functions; hash=209e3236954c7ad1
           - custom/exec
           - function/wait
@@ -24,7 +24,7 @@ Settings:
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -94,23 +94,17 @@ Settings:
         Never use the `request_user_input` tool for permission requests or permission-related escalations.
         </collaboration_mode>
 03:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
 
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+    Your role and assignment determine whether you may delegate. Other agents can have different tools and p... Code Mode, use only tools listed for that interface. [hash=5a9e56335bc63224]
 
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    `send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.
-    <OMITTED 17 LINES; ~246 TOKENS; hash=780031e2df907944>
-    - All agents use the same current working directory.
-    - As a result, edits made by one agent are immediately visible to all other agents.
+    Agents share the worktree. Coordinate writes and preserve changes by others. Agent messages identify the...n on an idle agent; sending a message alone does not. [hash=a028bedda2af88bd]
 
-    When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.
+    When calling `wait_agent`, prefer longer waits (minutes) for generic mailbox activity or user input. For... The message arrives separately from the wait result. [hash=b41396d9d2457de6]
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=d5928243dc643bcc]
+    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort. Only... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=ce6890cf332f7788]
 04:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 05:message/user[2]:
@@ -186,7 +180,7 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 06)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (3; hash=cb20e4f1176c1812):
+00:additional_tools/developer (3; hash=8923e0c0c452fe37):
         - namespace/functions; hash=209e3236954c7ad1
           - custom/exec
           - function/wait
@@ -194,7 +188,7 @@ Settings: same as window 1
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0b24b9deb48b2465
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -264,23 +258,17 @@ Settings: same as window 1
         Never use the `request_user_input` tool for permission requests or permission-related escalations.
         </collaboration_mode>
 03:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
+    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
 
-    At the start of your turn, you are the active agent.
-    You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.
-    All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.
+    Your role and assignment determine whether you may delegate. Other agents can have different tools and p... Code Mode, use only tools listed for that interface. [hash=5a9e56335bc63224]
 
-    You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task an...message to a running agent without triggering a turn. [hash=7d40ff8b58977202]
-    `send_message` calls may be read by a human, so ensure they are legible. Always put proper spaces between words and/or numbers.
-    <OMITTED 17 LINES; ~246 TOKENS; hash=780031e2df907944>
-    - All agents use the same current working directory.
-    - As a result, edits made by one agent are immediately visible to all other agents.
+    Agents share the worktree. Coordinate writes and preserve changes by others. Agent messages identify the...n on an idle agent; sending a message alone does not. [hash=a028bedda2af88bd]
 
-    When calling `wait_agent`, prefer longer waits (minutes) to avoid busy polling.
+    When calling `wait_agent`, prefer longer waits (minutes) for generic mailbox activity or user input. For... The message arrives separately from the wait result. [hash=b41396d9d2457de6]
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=d5928243dc643bcc]
+    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort. Only... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=ce6890cf332f7788]
 04:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 05:message/user[2]:

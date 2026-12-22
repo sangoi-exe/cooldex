@@ -1427,7 +1427,6 @@ pub struct MultiAgentV2Config {
     pub subagent_usage_hint_text: Option<String>,
     pub subagent_developer_instructions: Option<String>,
     pub preserve_fork_prefix: bool,
-    pub multi_agent_mode_hint_text: Option<String>,
     #[serde(skip)]
     pub subagent_instructions: Option<Arc<str>>,
     pub tool_namespace: Option<String>,
@@ -1454,7 +1453,6 @@ impl MultiAgentV2Config {
             subagent_usage_hint_text: None,
             subagent_developer_instructions: None,
             preserve_fork_prefix: true,
-            multi_agent_mode_hint_text: None,
             subagent_instructions: None,
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
             hide_spawn_agent_metadata: true,
@@ -3019,12 +3017,6 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
     let preserve_fork_prefix = base
         .and_then(|config| config.preserve_fork_prefix)
         .unwrap_or(default.preserve_fork_prefix);
-    let multi_agent_mode_hint_text = base
-        .and_then(|config| config.multi_agent_mode_hint_text.as_ref())
-        .map(|hint_text| hint_text.trim())
-        .filter(|hint_text| !hint_text.is_empty())
-        .map(str::to_string)
-        .or(default.multi_agent_mode_hint_text);
     let tool_namespace = base
         .and_then(|config| config.tool_namespace.as_ref())
         .cloned()
@@ -3044,7 +3036,6 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
         subagent_usage_hint_text,
         subagent_developer_instructions,
         preserve_fork_prefix,
-        multi_agent_mode_hint_text,
         subagent_instructions: None,
         tool_namespace,
         hide_spawn_agent_metadata,

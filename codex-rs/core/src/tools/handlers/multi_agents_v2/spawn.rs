@@ -14,21 +14,15 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolSpec;
 
+// Merge-safety anchor: V2 spawn composes its guidance from local options, not a model-supplied description.
 #[derive(Default)]
 pub(crate) struct Handler {
     options: SpawnAgentToolOptions,
-    description_override: Option<String>,
 }
 
 impl Handler {
-    pub(crate) fn new(
-        options: SpawnAgentToolOptions,
-        description_override: Option<String>,
-    ) -> Self {
-        Self {
-            options,
-            description_override,
-        }
+    pub(crate) fn new(options: SpawnAgentToolOptions) -> Self {
+        Self { options }
     }
 }
 
@@ -38,7 +32,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_spawn_agent_tool_v2(self.options.clone(), self.description_override.as_deref())
+        create_spawn_agent_tool_v2(self.options.clone())
     }
 
     fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>

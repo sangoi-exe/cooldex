@@ -2400,15 +2400,26 @@ async fn multi_agent_catalog_parameters(disable_native_tools: bool) -> Result<()
         test.codex.multi_agent_version(),
         Some(codex_protocol::protocol::MultiAgentVersion::V2)
     );
+    // Merge-safety anchor: Lite exposes the native optional filter, not the catalog's required path_prefix.
+    let first = mock.requests()[0].body_json();
+    let list_agents = initial_responses_lite_tools(&first)
+        .iter()
+        .find(|tool| tool["name"] == "collaboration")
+        .and_then(|namespace| namespace["tools"].as_array())
+        .and_then(|tools| tools.iter().find(|tool| tool["name"] == "list_agents"));
     let (name, description) = if disable_native_tools {
+        assert!(list_agents.is_none());
         (
             "multi_agent_native_tools_hidden",
             "Native tools are unavailable while the V2 runtime and its instructions remain enabled.",
         )
     } else {
+        let parameters = &list_agents.expect("native list_agents")["parameters"];
+        assert_eq!(parameters["properties"]["path_prefix"]["type"], "string");
+        assert!(parameters.get("required").is_none());
         (
             "multi_agent_catalog_parameters",
-            "Astra calls list_agents using the selected catalog parameter schema.",
+            "Astra calls list_agents with a native path filter that remains optional despite the catalog requirement.",
         )
     };
     insta::assert_snapshot!(
@@ -3341,8 +3352,8 @@ async fn subagent_waits_for_its_inherited_environment_configuration() -> Result<
             "<ENVIRONMENTS_INSTRUCTIONS>",
         ),
         (
-            r"(?ms)(^\d+:message/developer:\n    You are (?:`/root`, the primary agent|an agent) in a team of agents[^\n]+)\n.*?(\n^\d+:message/developer:)",
-            "${1}\n    <STANDARD_MULTI_AGENT_INSTRUCTIONS>${2}",
+            r"(?ms)(^\d+:message/developer:\n    <multi_agent_role>[^\n]+)\n.*?(\n^\d+:message/developer:)",
+            "${1}\n    <STANDARD_MULTI_AGENT_INSTRUCTIONS></multi_agent_role>${2}",
         ),
         (
             r#"(environment_id"\s*:\s*"|<environment id=")(?:local|remote)"#,

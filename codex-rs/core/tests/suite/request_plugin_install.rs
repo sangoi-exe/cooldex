@@ -610,6 +610,7 @@ async fn startup_recommendations_use_developer_message(
 }
 
 #[test_case("custom"; "custom")]
+#[test_case("custom_base"; "custom base")]
 #[test_case("absent"; "absent")]
 #[test_case("null"; "null")]
 #[test_case("empty"; "empty")]
@@ -631,7 +632,7 @@ async fn catalog_plugin_recommendations_use_receiving_model(case: &str) -> Resul
     .await;
     let custom = "  Catalog recommendations: {{literal}}.\r\n";
     let recommendations = match case {
-        "custom" | "disabled" => json!({"intro": custom}),
+        "custom" | "custom_base" | "disabled" => json!({"intro": custom}),
         "absent" => json!({}),
         "null" => json!({"intro": null}),
         "empty" => json!({"intro": ""}),
@@ -640,10 +641,14 @@ async fn catalog_plugin_recommendations_use_receiving_model(case: &str) -> Resul
         _ => unreachable!("declared test case"),
     };
     let enabled = case != "disabled";
+    let custom_base = case == "custom_base";
     let test = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             configure_apps_without_search_tool(config, &apps.chatgpt_base_url);
+            if custom_base {
+                config.base_instructions = Some("Use the operator base.".to_string());
+            }
             config.features.disable(Feature::ToolSuggest).unwrap();
             config
                 .features
@@ -722,7 +727,7 @@ async fn catalog_plugin_recommendations_use_receiving_model(case: &str) -> Resul
             .collect::<Vec<_>>();
         assert_eq!(
             actual, expected,
-            "the receiving model owns wording; runtime recommendation identities remain unchanged and appear once"
+            "resolved wording must preserve each recommended plugin exactly once"
         );
         assert!(!request.body_contains_text("Stale startup model recommendations."));
         assert!(
@@ -735,7 +740,11 @@ async fn catalog_plugin_recommendations_use_receiving_model(case: &str) -> Resul
     insta::assert_snapshot!(
         format!("catalog_plugin_recommendations_{case}"),
         context_snapshot::format_request_history_snapshot(
-            "The first receiving model controls recommendation wording without changing feature eligibility, developer role, runtime plugin identities or retained-history deduplication.",
+            if custom_base {
+                "A custom base keeps local recommendation wording and plugin identities across the model switch."
+            } else {
+                "The first receiving model controls recommendation wording without changing feature eligibility, developer role, runtime plugin identities or retained-history deduplication."
+            },
             &requests,
             &ContextSnapshotOptions::default()
                 .rewrite_known_segments()
