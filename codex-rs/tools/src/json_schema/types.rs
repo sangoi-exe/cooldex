@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Primitive JSON Schema type names we support in tool definitions.
 ///
@@ -32,6 +33,19 @@ pub enum JsonSchemaType {
     Multiple(Box<[JsonSchemaPrimitiveType]>),
 }
 
+/// Only positional schemas can need a different set of local definitions.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CodeModeProjection {
+    FromDirect(Box<[CodeModeSchemaHint]>),
+    Prepared(Arc<JsonValue>),
+}
+
+impl Default for CodeModeProjection {
+    fn default() -> Self {
+        Self::FromDirect(Box::default())
+    }
+}
+
 /// A change to the Responses subset that applies only to Code Mode declarations.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodeModeSchemaHint {
@@ -56,9 +70,9 @@ pub struct JsonSchema {
     /// Explicit ordinary MCP server input schema limit; never sent as JSON Schema.
     #[serde(skip)]
     pub mcp_input_schema_max_bytes: Option<usize>,
-    /// Root-relative changes to undo when rendering the external tool in Code Mode.
+    /// External tool constraints not represented by the direct Responses parameters.
     #[serde(skip)]
-    pub code_mode_hints: Box<[CodeModeSchemaHint]>,
+    pub code_mode: CodeModeProjection,
     #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub schema_ref: Option<Box<str>>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -98,8 +112,12 @@ pub struct JsonSchema {
 impl JsonSchema {
     // Merge-safety anchor: direct Responses parameters omit tuple positions and lower boolean schemas.
     pub(crate) fn to_code_mode_value(&self) -> JsonValue {
+        let hints = match &self.code_mode {
+            CodeModeProjection::FromDirect(hints) => hints,
+            CodeModeProjection::Prepared(value) => return value.as_ref().clone(),
+        };
         let mut schema = serde_json::to_value(self).expect("tool schema contains only JSON values");
-        for hint in &self.code_mode_hints {
+        for hint in hints {
             let Some(node) = schema.pointer_mut(hint.path.as_str()) else {
                 continue;
             };

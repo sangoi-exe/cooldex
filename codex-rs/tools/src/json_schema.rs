@@ -5,24 +5,31 @@ mod traversal;
 mod types;
 
 pub use types::AdditionalProperties;
-pub use types::CodeModeSchemaHint;
 pub use types::JsonSchema;
 pub use types::JsonSchemaPrimitiveType;
 pub use types::JsonSchemaType;
 
 use compaction::DEFAULT_COMPACT_TOOL_SCHEMA_BYTES;
 use compaction::compact_large_tool_schema;
-use traversal::DefinitionTraversal;
 use traversal::for_each_schema_child;
+use types::CodeModeProjection;
 use types::CodeModeSchemaChange;
+use types::CodeModeSchemaHint;
 
 use serde_json::Value as JsonValue;
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const DEFINITION_TABLE_KEYS: [&str; 2] = ["$defs", "definitions"];
 const SCHEMA_CHILD_KEYS: [&str; 4] = ["items", "anyOf", "oneOf", "allOf"];
 const COMPOSITION_SCHEMA_KEYS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaTarget {
+    Responses,
+    CodeMode,
+}
 
 /// Parse catalog parameters without normalization or compaction.
 /// Consumers own fallback and transport-specific requirements.
@@ -37,7 +44,7 @@ pub fn parse_catalog_tool_parameters(parameters: &str) -> Result<JsonSchema, &'s
 
 /// Parse the tool `input_schema` or return an error for invalid schema.
 pub fn parse_tool_input_schema(input_schema: &JsonValue) -> Result<JsonSchema, serde_json::Error> {
-    let (mut value, _) = prepare_tool_input_schema(input_schema);
+    let (mut value, _) = prepare_tool_input_schema(input_schema, SchemaTarget::Responses);
     compact_large_tool_schema(&mut value, DEFAULT_COMPACT_TOOL_SCHEMA_BYTES);
     deserialize_tool_input_schema(value)
 }
@@ -47,11 +54,30 @@ pub(crate) fn parse_external_tool_input_schema(
     input_schema: &JsonValue,
     max_bytes: Option<usize>,
 ) -> Result<JsonSchema, serde_json::Error> {
-    let (mut value, mut hints) = prepare_tool_input_schema(input_schema);
-    compact_large_tool_schema(
-        &mut value,
-        max_bytes.unwrap_or(DEFAULT_COMPACT_TOOL_SCHEMA_BYTES),
-    );
+    let max_bytes = max_bytes.unwrap_or(DEFAULT_COMPACT_TOOL_SCHEMA_BYTES);
+    let (mut direct, hints) = prepare_tool_input_schema(input_schema, SchemaTarget::Responses);
+    compact_large_tool_schema(&mut direct, max_bytes);
+    if !hints
+        .iter()
+        .any(|hint| matches!(hint.change, CodeModeSchemaChange::PrefixItems(_)))
+    {
+        return deserialize_with_code_mode_hints(direct, hints);
+    }
+
+    // Merge-safety anchor: a position can be the only reference to a definition.
+    // Counting that definition in Responses can trigger a lossy compaction pass.
+    let mut schema = deserialize_tool_input_schema(direct)?;
+    let (mut positional, hints) = prepare_tool_input_schema(input_schema, SchemaTarget::CodeMode);
+    compact_large_tool_schema(&mut positional, max_bytes);
+    let projected = deserialize_with_code_mode_hints(positional, hints)?;
+    schema.code_mode = CodeModeProjection::Prepared(Arc::new(projected.to_code_mode_value()));
+    Ok(schema)
+}
+
+fn deserialize_with_code_mode_hints(
+    mut value: JsonValue,
+    mut hints: Vec<CodeModeSchemaHint>,
+) -> Result<JsonSchema, serde_json::Error> {
     // Compaction and definition pruning can discard a whole subtree, but never move one.
     hints.retain_mut(|hint| {
         let Some(node) = value.pointer_mut(hint.path.as_str()) else {
@@ -67,7 +93,7 @@ pub(crate) fn parse_external_tool_input_schema(
         node["type"].is_string()
     });
     let mut schema = deserialize_tool_input_schema(value)?;
-    schema.code_mode_hints = hints.into_boxed_slice();
+    schema.code_mode = CodeModeProjection::FromDirect(hints.into_boxed_slice());
     Ok(schema)
 }
 
@@ -75,14 +101,17 @@ pub(crate) fn parse_external_tool_input_schema(
 pub fn parse_tool_input_schema_without_compaction(
     input_schema: &JsonValue,
 ) -> Result<JsonSchema, serde_json::Error> {
-    let (value, _) = prepare_tool_input_schema(input_schema);
+    let (value, _) = prepare_tool_input_schema(input_schema, SchemaTarget::Responses);
     deserialize_tool_input_schema(value)
 }
 
-fn prepare_tool_input_schema(input_schema: &JsonValue) -> (JsonValue, Vec<CodeModeSchemaHint>) {
+fn prepare_tool_input_schema(
+    input_schema: &JsonValue,
+    target: SchemaTarget,
+) -> (JsonValue, Vec<CodeModeSchemaHint>) {
     let mut schema = input_schema.clone();
-    let hints = sanitize_json_schema(&mut schema);
-    prune_unreachable_definitions(&mut schema);
+    let hints = sanitize_json_schema(&mut schema, target);
+    prune_unreachable_definitions(&mut schema, target);
     (schema, hints)
 }
 
@@ -112,7 +141,7 @@ fn has_composition_keyword(map: &serde_json::Map<String, JsonValue>) -> bool {
 /// - Fills required child fields for object/array schema types, including
 ///   nullable unions, with permissive defaults when absent.
 /// - Coerces object schemas with no recognized schema hints into `{}`.
-fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
+fn sanitize_json_schema(value: &mut JsonValue, target: SchemaTarget) -> Vec<CodeModeSchemaHint> {
     // Build pointers on the way out, so an explicit type needs no path allocation.
     let mut hints = Vec::new();
     match value {
@@ -126,7 +155,7 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
         }
         JsonValue::Array(values) => {
             for (index, value) in values.iter_mut().enumerate() {
-                for mut hint in sanitize_json_schema(value) {
+                for mut hint in sanitize_json_schema(value, target) {
                     hint.path.push_front(index);
                     hints.push(hint);
                 }
@@ -144,22 +173,25 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
                     continue;
                 };
                 for (name, value) in table {
-                    for mut hint in sanitize_json_schema(value) {
+                    for mut hint in sanitize_json_schema(value, target) {
                         hint.path.push_front(name.as_str());
                         hint.path.push_front(key);
                         hints.push(hint);
                     }
                 }
             }
-            // Merge-safety anchor: Responses never serializes prefixItems. Keep the
-            // surviving positions for Code Mode without applying wire defaults to them.
-            if let Some(JsonValue::Array(prefix)) = map.get("prefixItems")
-                && !prefix.is_empty()
-            {
-                hints.push(CodeModeSchemaHint {
-                    change: CodeModeSchemaChange::PrefixItems(Box::default()),
-                    ..Default::default()
-                });
+            // Merge-safety anchor: Responses omits positions but examines their
+            // sanitized values inside reachable definitions. Code Mode renders them.
+            if let Some(prefix) = map.get_mut("prefixItems") {
+                if target == SchemaTarget::Responses {
+                    let _ = sanitize_json_schema(prefix, target);
+                }
+                if prefix.as_array().is_some_and(|items| !items.is_empty()) {
+                    hints.push(CodeModeSchemaHint {
+                        change: CodeModeSchemaChange::PrefixItems(Box::default()),
+                        ..Default::default()
+                    });
+                }
             }
             for key in SCHEMA_CHILD_KEYS
                 .into_iter()
@@ -168,7 +200,7 @@ fn sanitize_json_schema(value: &mut JsonValue) -> Vec<CodeModeSchemaHint> {
                 if let Some(value) = map.get_mut(key)
                     && !(key == "additionalProperties" && value.is_boolean())
                 {
-                    for mut hint in sanitize_json_schema(value) {
+                    for mut hint in sanitize_json_schema(value, target) {
                         hint.path.push_front(key);
                         hints.push(hint);
                     }
@@ -247,8 +279,8 @@ struct DefinitionPointer {
 
 /// Prune unused root definition entries to avoid sending tokens for definitions
 /// the tool schema never references.
-fn prune_unreachable_definitions(value: &mut JsonValue) {
-    let reachable = collect_reachable_definitions(value);
+fn prune_unreachable_definitions(value: &mut JsonValue, target: SchemaTarget) {
+    let reachable = collect_reachable_definitions(value, target);
     let JsonValue::Object(map) = value else {
         return;
     };
@@ -279,11 +311,14 @@ fn prune_schema_table(
     }
 }
 
-fn collect_reachable_definitions(value: &JsonValue) -> BTreeSet<DefinitionPointer> {
+fn collect_reachable_definitions(
+    value: &JsonValue,
+    target: SchemaTarget,
+) -> BTreeSet<DefinitionPointer> {
     let mut reachable = BTreeSet::new();
     let mut pending = Vec::new();
 
-    collect_refs_outside_definitions(value, &mut pending);
+    collect_schema_refs(value, target, &mut pending);
 
     while let Some(pointer) = pending.pop() {
         if !reachable.insert(pointer.clone()) {
@@ -291,24 +326,29 @@ fn collect_reachable_definitions(value: &JsonValue) -> BTreeSet<DefinitionPointe
         }
 
         if let Some(definition) = definition_for_pointer(value, &pointer) {
-            collect_refs(definition, &mut pending);
+            // Merge-safety anchor: Responses scans all values of a reached definition.
+            // Code Mode must not treat instance data as schema references.
+            match target {
+                SchemaTarget::Responses => collect_refs(definition, &mut pending),
+                SchemaTarget::CodeMode => collect_schema_refs(definition, target, &mut pending),
+            }
         }
     }
 
     reachable
 }
 
-fn collect_refs_outside_definitions(value: &JsonValue, refs: &mut Vec<DefinitionPointer>) {
+fn collect_schema_refs(value: &JsonValue, target: SchemaTarget, refs: &mut Vec<DefinitionPointer>) {
     match value {
         JsonValue::Array(values) => {
             for value in values {
-                collect_refs_outside_definitions(value, refs);
+                collect_schema_refs(value, target, refs);
             }
         }
         JsonValue::Object(map) => {
             collect_ref_from_map(map, refs);
-            for_each_schema_child(map, DefinitionTraversal::Skip, &mut |value| {
-                collect_refs_outside_definitions(value, refs);
+            for_each_schema_child(map, target, &mut |value| {
+                collect_schema_refs(value, target, refs);
             });
         }
         _ => {}

@@ -111,6 +111,71 @@ fn code_mode_preserves_closed_tuple_positions_after_mcp_compaction() {
 }
 
 #[test]
+fn code_mode_compacts_positional_definitions_independently_of_responses() {
+    let tool = mcp_tool(
+        "plot",
+        "Plot",
+        serde_json::json!({
+            "type": "object",
+            "description": "Keep on the wire.",
+            "properties": {
+                "nested": {
+                    "type": "array", "minItems": 1, "items": false,
+                    "prefixItems": [{"$ref": "#/$defs/Row"}]
+                },
+                "indirect": {"$ref": "#/$defs/T"}
+            },
+            "$defs": {
+                "Row": {
+                    "type": "array", "minItems": 1, "items": false,
+                    "prefixItems": [{"$ref": "#/definitions/Label"}]
+                },
+                "T": {
+                    "type": "array", "items": false,
+                    "prefixItems": [{"not": {"$ref": "#/$defs/Unused"}}]
+                },
+                "Unused": {"type": "boolean"}
+            },
+            "definitions": {"Label": {"type": "string", "description": "guidance".repeat(100)}}
+        }),
+    );
+    let direct = serde_json::json!({
+        "type": "object",
+        "description": "Keep on the wire.",
+        "properties": {
+            "nested": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+            "indirect": {"$ref": "#/$defs/T"}
+        },
+        "$defs": {"T": {"type": "array", "items": {"type": "string"}}}
+    });
+    let project = |budget| {
+        let parsed = super::parse_mcp_tool_with_schema_max_bytes(&tool, budget).unwrap();
+        assert_eq!(serde_json::to_value(&parsed.input_schema).unwrap(), direct);
+        parsed.input_schema.to_code_mode_value()
+    };
+
+    let retained = project(512);
+    assert!(retained["$defs"].get("Unused").is_none());
+    assert_eq!(
+        retained["definitions"],
+        serde_json::json!({"Label": {"type": "string"}})
+    );
+    assert_eq!(
+        codex_code_mode::render_json_schema_to_typescript(&retained),
+        "{ indirect?: [(unknown)?]; nested?: [[string]]; }"
+    );
+
+    // The direct schema fits exactly; Code Mode must drop the definition tables.
+    let compacted = project(serde_json::to_vec(&direct).unwrap().len());
+    assert!(compacted.get("$defs").is_none());
+    assert!(compacted.get("definitions").is_none());
+    assert_eq!(
+        compacted["properties"]["nested"]["prefixItems"],
+        serde_json::json!([{}])
+    );
+}
+
+#[test]
 fn code_mode_does_not_intersect_numeric_items_with_the_responses_string_default() {
     let mut wire = serde_json::json!({
         "type": "object",

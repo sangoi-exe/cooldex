@@ -2,6 +2,7 @@
 
 use super::DEFINITION_TABLE_KEYS;
 use super::SCHEMA_CHILD_KEYS;
+use super::SchemaTarget;
 use serde_json::Value as JsonValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,7 +13,7 @@ pub(super) enum DefinitionTraversal {
 
 pub(super) fn for_each_schema_child(
     map: &serde_json::Map<String, JsonValue>,
-    definition_traversal: DefinitionTraversal,
+    target: SchemaTarget,
     visitor: &mut impl FnMut(&JsonValue),
 ) {
     if let Some(properties) = map.get("properties")
@@ -35,16 +36,11 @@ pub(super) fn for_each_schema_child(
         visitor(additional_properties);
     }
 
-    if definition_traversal == DefinitionTraversal::Include {
-        for key in DEFINITION_TABLE_KEYS {
-            if let Some(definitions) = map.get(key)
-                && let Some(definitions_map) = definitions.as_object()
-            {
-                for value in definitions_map.values() {
-                    visitor(value);
-                }
-            }
-        }
+    // Merge-safety anchor: only the Code Mode inventory follows positional references here.
+    if target == SchemaTarget::CodeMode
+        && let Some(prefix) = map.get("prefixItems")
+    {
+        visitor(prefix);
     }
 }
 
@@ -61,8 +57,7 @@ pub(super) fn for_each_schema_child_mut(
         }
     }
 
-    // Merge-safety anchor: compact Code Mode positions without making their
-    // references part of the direct Responses definition inventory.
+    // Merge-safety anchor: apply each compaction pass to positions as well as the tail.
     for key in SCHEMA_CHILD_KEYS.into_iter().chain(["prefixItems"]) {
         if let Some(value) = map.get_mut(key) {
             visitor(value);
