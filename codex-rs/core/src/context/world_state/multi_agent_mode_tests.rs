@@ -139,6 +139,7 @@ fn marked_role_updates_remain_separate_from_active_mode() {
     );
 }
 
+// Merge-safety anchor: a recorded explanation triggers one clean policy update, never a replay of the explanation.
 #[test]
 fn recorded_explanation_triggers_one_clean_policy_update() {
     let previous: MultiAgentModeSnapshot = serde_json::from_value(serde_json::json!({

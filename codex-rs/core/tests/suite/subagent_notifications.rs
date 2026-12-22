@@ -1997,7 +1997,10 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
             1,
             "Lite parent should emit exactly one standalone marked usage hint"
         );
-        assert!(parent_marked_usage_hints[0][0].contains("You are `/root`, the primary agent."));
+        let role = &parent_marked_usage_hints[0][0];
+        assert!(role.contains("If your task path is `/root`, you answer the user."));
+        assert!(role.contains("Otherwise, your final answer goes to your parent agent."));
+        assert!(!role.contains("You are `/root`"));
         assert_eq!(
             marked_usage_hint_groups(&child_request),
             parent_marked_usage_hints,

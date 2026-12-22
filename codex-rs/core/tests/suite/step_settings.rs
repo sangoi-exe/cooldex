@@ -2644,7 +2644,7 @@ async fn full_history_spawn_inherits_active_step_identity() -> Result<()> {
     };
     let parent_roles = role_messages(&parent_request);
     assert_eq!(parent_roles.len(), 1);
-    assert!(parent_roles[0].contains("You are `/root`, the primary agent"));
+    assert!(parent_roles[0].contains("If your task path is `/root`"));
     assert_eq!(role_messages(&child_request), parent_roles);
 
     Ok(())

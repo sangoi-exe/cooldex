@@ -1,8 +1,7 @@
 //! Local V2 text. The selected model supplies capabilities, not delegation policy.
 
-// Merge-safety anchor: role guidance describes coordination without granting tools or descendant authority.
-pub const ROOT_ROLE: &str =
-    "You are `/root`, the primary agent. Your final answer goes to the user.";
+// Merge-safety anchor: full-history children inherit this exact text, not the root's path or audience.
+pub const ROOT_ROLE: &str = "If your task path is `/root`, you answer the user. Otherwise, your final answer goes to your parent agent.";
 pub const SUBAGENT_ROLE: &str =
     "You are an agent in a team of agents. Your final answer goes to your parent agent.";
 

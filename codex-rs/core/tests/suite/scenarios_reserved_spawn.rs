@@ -25,6 +25,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::dynamic_tools::DynamicToolCallRequest;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::AgentUsageHintBinding;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_thread_store::AddThreadAttachmentParams;
 use codex_thread_store::ListThreadAttachmentsParams;
@@ -267,11 +268,14 @@ async fn same_manager_creation_preserves_live_bindings_and_attachments(
     ));
     let child_network_policy = worker.config().await.application_network_policy.clone();
     assert_eq!(child_network_policy, network_policy);
-    assert_eq!(
-        worker.rollout_path().context("child rollout")?.is_file(),
-        fork_history,
-        "only copied history should be materialized at creation"
-    );
+    // Merge-safety anchor: fresh V2 children also persist their settings at birth.
+    // Only copied history sets a boundary before the child's own records.
+    let meta =
+        codex_rollout::read_session_meta_line(&worker.rollout_path().context("child rollout")?)
+            .await?
+            .meta;
+    assert_eq!(meta.id, child_id);
+    assert_eq!(meta.subagent_history_start_ordinal.is_some(), fork_history);
     // Once creation returns, ending the spawning invocation leaves the idle child available.
     finish_spawn_tool(&server, &parent, &invocation).await?;
     let child_request = responses::mount_sse_once(
@@ -377,6 +381,96 @@ async fn full_history_host_child_exposes_inherited_tools_in_full_responses() -> 
     );
     worker.shutdown_and_wait().await?;
     parent.shutdown_and_wait().await?;
+    Ok(())
+}
+
+// Merge-safety anchor: a fresh host spawn must not inherit a full-history parent's hint or its absence.
+#[test_case::test_case(true; "inherited_text")]
+#[test_case::test_case(false; "inherited_absence")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_host_grandchild_resolves_subagent_hint(root_has_hint: bool) -> Result<()> {
+    const ROOT_HINT: &str = "Coordinate the host tree.";
+    const CHILD_HINT: &str = "Report to the host parent.";
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let (test, root, controller) = host_spawn_fixture(
+        &server,
+        test_codex().with_config(move |config| {
+            config.multi_agent_v2.root_agent_usage_hint_text =
+                Some(if root_has_hint { ROOT_HINT } else { "" }.into());
+            config.multi_agent_v2.subagent_usage_hint_text = Some(CHILD_HINT.into());
+        }),
+        NetworkPolicy::unmanaged(),
+        /*thread_instructions_provider*/ None,
+    )
+    .await?;
+    let reservation = |thread_id| HostThreadSpawnReservation {
+        thread_id,
+        control: controller.clone(),
+        turn_admission: None,
+        usage_accounting: None,
+    };
+    let invocation =
+        host_spawn_invocation(&server, &root, "spawn-worker", "Start a worker.").await?;
+    let context = root.tool_invocation(&invocation.turn_id, &invocation.call_id)?;
+    let worker_id = ThreadId::new();
+    root.create_child(
+        &context,
+        create_request("worker", /*fork_history*/ true),
+        reservation(worker_id),
+    )
+    .await?;
+    finish_spawn_tool(&server, &root, &invocation).await?;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    let config = worker.config().await;
+    let AgentUsageHintBinding::Inherited { instructions } = &config.agent_usage_hint_binding else {
+        panic!("full-history worker must inherit the root binding");
+    };
+    assert_eq!(
+        instructions.as_ref().map(|hint| hint.text.as_str()),
+        root_has_hint.then_some(ROOT_HINT)
+    );
+
+    let invocation =
+        host_spawn_invocation(&server, &worker, "spawn-helper", "Start a helper.").await?;
+    let context = worker.tool_invocation(&invocation.turn_id, &invocation.call_id)?;
+    let helper_id = ThreadId::new();
+    worker
+        .create_child(
+            &context,
+            create_request("helper", /*fork_history*/ false),
+            reservation(helper_id),
+        )
+        .await?;
+    finish_spawn_tool(&server, &worker, &invocation).await?;
+    let helper = test.thread_manager.get_thread(helper_id).await?;
+    let response = responses::mount_sse_once(&server, sse(vec![ev_completed("helper-done")])).await;
+    helper
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![text("Report status.")]))
+        .await?;
+    wait_for_successful_turn(&helper).await;
+    let request = response.single_request();
+    assert!(
+        request
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| text.contains(CHILD_HINT))
+    );
+    assert!(!request.body_contains_text(ROOT_HINT));
+
+    helper.flush_rollout().await?;
+    let meta =
+        codex_rollout::read_session_meta_line(&helper.rollout_path().context("helper rollout")?)
+            .await?
+            .meta;
+    assert_eq!(meta.id, helper_id);
+    assert_eq!(
+        meta.agent_usage_hint_binding,
+        Some(AgentUsageHintBinding::Resolve)
+    );
+    helper.shutdown_and_wait().await?;
+    worker.shutdown_and_wait().await?;
+    root.shutdown_and_wait().await?;
     Ok(())
 }
 

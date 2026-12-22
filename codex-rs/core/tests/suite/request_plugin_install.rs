@@ -609,6 +609,7 @@ async fn startup_recommendations_use_developer_message(
     Ok(())
 }
 
+// Merge-safety anchor: a custom base replaces the receiving model's wording, not the recommended plugin identities.
 #[test_case("custom"; "custom")]
 #[test_case("custom_base"; "custom base")]
 #[test_case("absent"; "absent")]

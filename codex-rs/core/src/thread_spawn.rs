@@ -20,6 +20,7 @@ use crate::session::step_context::StepContext;
 use codex_protocol::AgentPath;
 use codex_protocol::error::CodexErr;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::protocol::AgentUsageHintBinding;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 
@@ -190,6 +191,10 @@ pub(crate) async fn prepare(
     });
     if let Some(identity) = expected_identity {
         identity.apply(&mut config, &mut spawn_source)?;
+    } else {
+        // Merge-safety anchor: host reservations bypass local control. A fresh child must not
+        // keep the invoking parent's inherited hint or inherited absence.
+        config.agent_usage_hint_binding = AgentUsageHintBinding::Resolve;
     }
     Ok((
         ChildSpawnSettings {

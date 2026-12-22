@@ -12066,10 +12066,9 @@ async fn build_initial_context_omits_multi_agent_v2_usage_hints_when_hint_is_emp
             matches!(
                 message.as_slice(),
                 ["Root guidance."] | ["Subagent guidance."]
-            ) || message.iter().any(|text| {
-                text.contains("You are `/root`, the primary agent")
-                    || text.contains("You are an agent in a team of agents")
-            })
+            ) || message
+                .iter()
+                .any(|text| text.starts_with("<multi_agent_role>"))
         }),
         "did not expect multi-agent v2 usage hint developer messages, got {developer_messages:?}"
     );

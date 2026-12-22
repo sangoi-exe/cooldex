@@ -89,7 +89,7 @@ Settings:
         - demo:s2: Cloud skill instructions. (cloud package: skill://cloud/s2)
         </skills_instructions>
 03:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
+    <multi_agent_role>If your task path is `/root`, you answer the user. Otherwise, your final answer goes to your parent agent.
 
     Your role and assignment determine whether you may delegate. Other agents can have different tools and p... Code Mode, use only tools listed for that interface. [hash=5a9e56335bc63224]
 

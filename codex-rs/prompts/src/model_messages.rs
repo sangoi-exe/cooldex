@@ -15,6 +15,7 @@ use permissions::ResolvedPermissionMessages;
 mod collaboration;
 mod guardian;
 mod incremental_tools;
+// Merge-safety anchor: V2 uses local role and policy text and native tool specs, not catalog resolvers.
 pub mod multi_agent;
 pub(crate) mod permissions;
 mod plugins;

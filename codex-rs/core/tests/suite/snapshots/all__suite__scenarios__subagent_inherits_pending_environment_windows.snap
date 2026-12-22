@@ -28,7 +28,7 @@ Scenario: A parent spawns a child before the selected environment is configured.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <ENVIRONMENTS_INSTRUCTIONS>
 02:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
+    <multi_agent_role>If your task path is `/root`, you answer the user. Otherwise, your final answer goes to your parent agent.
     <STANDARD_MULTI_AGENT_INSTRUCTIONS></multi_agent_role>
 03:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
@@ -165,7 +165,7 @@ Scenario: A parent spawns a child before the selected environment is configured.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <ENVIRONMENTS_INSTRUCTIONS>
 02:message/developer:
-    <multi_agent_role>You are `/root`, the primary agent. Your final answer goes to the user.
+    <multi_agent_role>If your task path is `/root`, you answer the user. Otherwise, your final answer goes to your parent agent.
     <STANDARD_MULTI_AGENT_INSTRUCTIONS></multi_agent_role>
 03:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]

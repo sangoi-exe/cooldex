@@ -28,6 +28,7 @@ fn config_with_personality(personality: Option<Personality>) -> ModelsManagerCon
     }
 }
 
+// Merge-safety anchor: custom bases suppress skill and plugin guides and plugin wording, but preserve app and unrelated metadata.
 #[test]
 fn base_instruction_override_is_literal_and_preserves_unrelated_catalog_messages() {
     let override_instructions = "override {{ personality }}\n# Personality\nKeep me";

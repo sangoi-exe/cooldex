@@ -208,7 +208,7 @@ async fn model_switch_keeps_local_role_and_policy(
             .iter()
             .position(|text| {
                 text.starts_with("<multi_agent_role>")
-                    && text.contains("You are `/root`, the primary agent")
+                    && text.contains("If your task path is `/root`")
                     && text.ends_with("</multi_agent_role>")
             })
             .expect("marked root guidance");
