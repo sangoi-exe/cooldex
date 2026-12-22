@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=9b238380c8b4a747):
-        - namespace/functions; hash=1425491f1bf295e1
+00:additional_tools/developer (3; hash=678b21ff8ce9f88e):
+        - namespace/functions; hash=609ededf96f6a088
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -108,12 +108,10 @@ Settings:
 10:message/developer:
     Your context window is nearly exhausted (only 0 tokens remaining) and will be automatically reset for yo... and history items will be persistent across windows. [hash=23016acc05795bc3]
 11:message/developer:
-    This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-12:additional_tools/developer (1; hash=4caf183d6d4bef1b):
-        - namespace/functions; hash=4fb8f88ea1b43a31
-          - custom/exec
-13:message/user:
+    The following `functions.exec` definitions are withdrawn. Discard their earlier documentation. Tools may...oving namespace instructions only withdraws guidance: [hash=abb9a9377ae49e5f]
+    - Tool: tools.recall
+12:message/user:
     Suggest my next message.
 -- request 3 (turn) --
-14:function_call/functions.get_context_remaining:{}
-15:function_call_output:You have 0 tokens left in this context window.
+13:function_call/functions.get_context_remaining:{}
+14:function_call_output:You have 0 tokens left in this context window.

@@ -16,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn; Before /compact) --
-00:additional_tools/developer (3; hash=8923e0c0c452fe37):
-        - namespace/functions; hash=209e3236954c7ad1
+00:additional_tools/developer (3; hash=2e7627d3cdb943f2):
+        - namespace/functions; hash=538c1a62894db5dc
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -101,8 +101,8 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 07)
 Settings: unavailable (items only)
 -- request 3 (items; Stored replacement before next turn) --
-00:additional_tools/developer (3; hash=8923e0c0c452fe37):
-        - namespace/functions; hash=209e3236954c7ad1
+00:additional_tools/developer (3; hash=2e7627d3cdb943f2):
+        - namespace/functions; hash=538c1a62894db5dc
           - custom/exec
           - function/wait
           - function/request_user_input
@@ -182,8 +182,8 @@ Settings: unavailable (items only)
 ## Window 3 (after request 3: input diverged at item 06)
 Settings: same as window 1
 -- request 4 (turn; First turn after /compact) --
-00:additional_tools/developer (3; hash=8923e0c0c452fe37):
-        - namespace/functions; hash=209e3236954c7ad1
+00:additional_tools/developer (3; hash=2e7627d3cdb943f2):
+        - namespace/functions; hash=538c1a62894db5dc
           - custom/exec
           - function/wait
           - function/request_user_input

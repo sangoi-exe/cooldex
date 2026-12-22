@@ -6,8 +6,8 @@ Scenario: Astra starts in one workspace, switches for the next step of the activ
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=4375122d44e7292a):
-        - namespace/functions; hash=58a9314295ec3bd4
+00:additional_tools/developer (3; hash=7df463c52cfc77b3):
+        - namespace/functions; hash=df602e18dd7af37d
           - custom/exec
           - function/wait
           - function/request_user_input
