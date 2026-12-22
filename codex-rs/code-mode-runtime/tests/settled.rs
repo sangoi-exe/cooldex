@@ -22,6 +22,7 @@ async fn assert_output(source: &str, expected: Value) {
             ExecuteRequest {
                 tool_call_id: "settled".to_string(),
                 enabled_tools: Vec::new(),
+                namespace_instructions: Default::default(),
                 source: source.to_string(),
                 yield_time_ms: Some(/*value*/ 5_000),
                 max_output_tokens: None,
@@ -228,6 +229,7 @@ async fn terminates_helpers_waiting_for_unsettled_inputs() {
                 ExecuteRequest {
                     tool_call_id: "settled".to_string(),
                     enabled_tools: Vec::new(),
+                    namespace_instructions: Default::default(),
                     source: source.to_string(),
                     yield_time_ms: None,
                     max_output_tokens: None,

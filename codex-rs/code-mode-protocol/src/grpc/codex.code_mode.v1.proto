@@ -87,6 +87,9 @@ message SessionOpened {
   string session_id = 1;
   // Absent (including from an older host) means the client owns truncation.
   optional OutputTruncation output_truncation = 2;
+  bool supports_catalog_revision = 3;
+  bool supports_tool_catalog_signature = 4;
+  bool supports_namespace_instructions = 5;
 }
 
 message CloseSessionRequest {
@@ -186,6 +189,8 @@ message ExecuteRequest {
   repeated ToolDefinition enabled_tools = 5;
   optional uint64 yield_time_ms = 6;
   optional uint64 max_output_tokens = 7;
+  optional uint64 catalog_revision = 8;
+  map<string, string> namespace_instructions = 9;
 }
 
 message ExecuteEvent {
@@ -272,6 +277,8 @@ message ToolDefinition {
   ToolKind kind = 4;
   optional bytes input_schema_json = 5;
   optional bytes output_schema_json = 6;
+  reserved 7;
+  optional string signature = 8;
 }
 
 message ToolName {

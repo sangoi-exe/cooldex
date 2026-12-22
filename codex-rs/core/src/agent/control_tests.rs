@@ -31,6 +31,7 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::context::MultiAgentUsageHint;
 use crate::context::SubagentNotification;
 use crate::context::world_state::IncrementalToolsHint;
+use crate::context::world_state::RemovedTools;
 use crate::context::world_state::split_prefix_updates;
 use crate::context::world_state::test_support::expect_fragments;
 use crate::init_state_db;
@@ -5172,6 +5173,8 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         role: "developer".to_string(),
         tools: Arc::from([serde_json::json!({"type": "function", "name": "parent_tool"})]),
     };
+    let withdrawal = RemovedTools::exec(vec!["Tool: tools.retired".to_string()]);
+    let withdrawal_text = withdrawal.render().expect_text();
     let tool_state = serde_json::json!({"top_level_tools": {"function:parent_tool": "hash"}})
         .as_object()
         .unwrap()
@@ -5267,6 +5270,8 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
                 },
                 trigger_message.to_response_input_item().into(),
                 tool_declarations.clone(),
+                ContextualUserFragment::into(IncrementalToolsHint("Updated exec entry.".to_string())),
+                ContextualUserFragment::into(withdrawal),
                 spawn_agent_call(&parent_spawn_call_id),
             ],
         )
@@ -5434,6 +5439,8 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         expected_final_answer,
         expected_standalone_output,
         tool_declarations,
+        parent_developer_message("Updated exec entry."),
+        parent_developer_message(&withdrawal_text),
     ];
     assert_eq!(
         strip_response_item_ids(&history_items),
@@ -5611,9 +5618,12 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history(
     let tools_update = ContextualUserFragment::into(IncrementalToolsHint(
         codex_prompts::ResolvedIncrementalToolMessages::default().tool_update_hint,
     ));
+    let withdrawal =
+        ContextualUserFragment::into(RemovedTools::exec(vec!["Tool: tools.retired".to_string()]));
     let replacement_history = vec![
         tools_update.clone(),
         tool_declarations.clone(),
+        withdrawal.clone(),
         ContextualUserFragment::into(crate::context::GuardianApprovedAction::new("parent-private-release".to_owned())),
         ResponseItem::Message {
             status: None,
@@ -5783,13 +5793,13 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history(
                         || matches!(item, ResponseItem::Message {
                             internal_chat_message_metadata_passthrough: Some(metadata), ..
                         } if metadata.content_item_kinds.as_ref().is_some_and(|kinds| {
-                            kinds.iter().any(|kind| kind.as_str() == IncrementalToolsHint::KIND)
+                            kinds.iter().any(|kind| matches!(kind.as_str(), IncrementalToolsHint::KIND | RemovedTools::KIND))
                         }))
                 })
                 .cloned()
                 .collect::<Vec<_>>()
         ),
-        vec![tools_update, tool_declarations],
+        vec![tools_update, tool_declarations, withdrawal],
         "full-history forks must retain tool update notices with declarations embedded in compaction checkpoints"
     );
     assert!(
@@ -6222,6 +6232,9 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
                 codex_prompts::ResolvedIncrementalToolMessages::default().tool_update_hint,
             ),
         )));
+        rollout_items.push(rollout_response_item(ContextualUserFragment::into(
+            RemovedTools::exec(vec!["Tool: tools.retired".to_string()]),
+        )));
         rollout_items.push(rollout_response_item(ResponseItem::AdditionalTools {
             id: None,
             role: "developer".to_string(),
@@ -6290,7 +6303,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
                         if matches!(&envelope.item, ResponseItem::Message {
                             internal_chat_message_metadata_passthrough: Some(metadata), ..
                         } if metadata.content_item_kinds.as_ref().is_some_and(|kinds| {
-                            kinds.iter().any(|kind| kind.as_str() == IncrementalToolsHint::KIND)
+                            kinds.iter().any(|kind| matches!(kind.as_str(), IncrementalToolsHint::KIND | RemovedTools::KIND))
                         })) =>
                         Some(envelope.item.clone()),
                     _ => None,

@@ -1081,10 +1081,10 @@ pub(super) async fn mcp_schema_max_bytes_scenario() -> Result<Vec<ResponsesReque
     wait_for_mcp_server(&test.codex, "expanded_schema").await?;
     let lookup = r#"
 const results = ["default_schema", "expanded_schema"].map(server => {
-  const description = ALL_TOOLS.find(({name}) => name === `mcp__${server}__search`)?.description ?? "";
-  return [description.includes("budget_description_marker"), description.includes("query: string;")];
+  const { signature } = ALL_TOOLS.find(({name}) => name === `mcp__${server}__search`);
+  return [signature.includes("budget_description_marker"), signature.includes("query: string;")];
 });
-const shared = ALL_TOOLS.find(({name}) => name === "mcp__default_schema__shared")?.description ?? "";
+const shared = ALL_TOOLS.find(({name}) => name === "mcp__default_schema__shared").signature;
 results.push([shared.includes("code_mode_description_marker"), shared.includes("term: string;")]);
 text(JSON.stringify(results));"#;
     let responses = responses::mount_sse_sequence(
@@ -3727,6 +3727,7 @@ async fn code_mode_only_searches_and_calls_deferred_app_tools(
     let apps_server =
         AppsTestServer::mount_with_tools(&server, Arc::new(Mutex::new(tools))).await?;
     let originating_item_id = "ctc_code_mode_origin";
+    // Merge-safety anchor: only ranked search embeds the declaration; ALL_TOOLS always exposes a separate signature.
     let lookup = if ranked_search {
         r#"
 const { tools: matches } = await tools.tool_search({
@@ -3745,16 +3746,19 @@ const tool = ALL_TOOLS.find(
 if (!tool) {
   text(JSON.stringify({ found: false }));
 } else {
+  const catalog = ALL_TOOLS.find(({ name }) => name === tool.name);
   const result = await tools[tool.name]({ timezone: "UTC" });
   text(JSON.stringify({
     found: true,
     rankedSearchAvailable: typeof tools.tool_search === "function",
     name: tool.name,
-    hasDeclaration: tool.description.includes("mcp__codex_apps__calendar_timezone_option_99(args:"),
-    hasSchemaDescription: tool.description.includes("schema_budget_marker"),
-    hasNamespacePrefix: tool.description.startsWith("Calendar search context.\n\n"),
-    descriptionPrefix: tool.description.split("\n\nexec tool declaration:")[0],
-    matchesCatalog: tool.description === ALL_TOOLS.find(({ name }) => name === tool.name)?.description,
+    hasDeclaration: catalog.signature.startsWith("mcp__codex_apps__calendar_timezone_option_99(args:"),
+    hasSchemaDescription: catalog.signature.includes("schema_budget_marker"),
+    description: catalog.description,
+    fields: Object.keys(tool).sort(),
+    matchesCatalog: typeof tools.tool_search === "function"
+      ? tool.description === catalog.description + "\n\nexec tool declaration:\n```ts\ndeclare const tools: { " + catalog.signature + " };\n```"
+      : tool.signature === catalog.signature && tool.description === catalog.description,
     isError: Boolean(result.isError),
     text: result.content?.[0]?.text ?? "",
   }));
@@ -3903,8 +3907,8 @@ if (!tool) {
             "name": "mcp__codex_apps__calendar_timezone_option_99",
             "hasDeclaration": true,
             "hasSchemaDescription": schema_max_bytes.is_some(),
-            "hasNamespacePrefix": true,
-            "descriptionPrefix": "Calendar search context.\n\nRead timezone option 99.\n\nPlan events and manage your calendar.",
+            "description": "Calendar search context.\n\nRead timezone option 99.\n\nPlan events and manage your calendar.",
+            "fields": if ranked_search { vec!["description", "name"] } else { vec!["description", "name", "signature"] },
             "matchesCatalog": true,
             "isError": false,
             "text": "called calendar_timezone_option_99 for  at  with ",
@@ -7565,6 +7569,7 @@ const result = await tools.editor__apply_patch("nested patch");
 text(JSON.stringify({
   name: tool?.name ?? null,
   description: tool?.description ?? null,
+  signature: tool?.signature ?? null,
   result,
 }));
 "#;
@@ -7659,7 +7664,8 @@ text(JSON.stringify({
         exec_output,
         serde_json::json!({
             "name": "editor__apply_patch",
-            "description": format!("Apply a raw editor patch (step 2).\n\nEditing tools.\n\nexec tool declaration:\n```ts\n{declaration}\n```"),
+            "description": "Apply a raw editor patch (step 2).\n\nEditing tools.",
+            "signature": "editor__apply_patch(input: string): Promise<unknown>;",
             "result": {
                 "namespace": "editor",
                 "name": "apply_patch",
@@ -7766,7 +7772,8 @@ text(JSON.stringify(tool));
         parsed,
         serde_json::json!({
             "name": "view_image",
-            "description": "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.\n\nexec tool declaration:\n```ts\ndeclare const tools: { view_image(args: {\n  // Local filesystem path to an image file.\n  path: string;\n}): Promise<{\n  // Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved.\n  detail: \"high\" | \"original\";\n  // Data URL for the loaded image.\n  image_url: string;\n}>; };\n```",
+            "description": "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
+            "signature": "view_image(args: {\n  // Local filesystem path to an image file.\n  path: string;\n}): Promise<{\n  // Image detail hint returned by view_image. Returns `high` for default resized behavior or `original` when original resolution is preserved.\n  detail: \"high\" | \"original\";\n  // Data URL for the loaded image.\n  image_url: string;\n}>;",
         })
     );
 
@@ -7806,12 +7813,11 @@ text(JSON.stringify(tool));
             "name": "mcp__rmcp__echo",
             "description": concat!(
                 "Echo back the provided message and include environment data.\n\n",
-                "Use these tools to exercise the rmcp test server.\n\n",
-                "exec tool declaration:\n",
-                "```ts\n",
-                "declare const tools: { mcp__rmcp__echo(args: { env_var?: string; message: string; }): ",
-                "Promise<CallToolResult<{ echo: string; env: string | null; }>>; };\n",
-                "```",
+                "Use these tools to exercise the rmcp test server.",
+            ),
+            "signature": concat!(
+                "mcp__rmcp__echo(args: { env_var?: string; message: string; }): ",
+                "Promise<CallToolResult<{ echo: string; env: string | null; }>>;",
             ),
         })
     );
@@ -8093,6 +8099,10 @@ async fn code_mode_renders_local_refs_in_outbound_exec_description() -> Result<(
                         "clauses": {
                             "type": "array",
                             "items": { "$ref": "#/$defs/Clause" }
+                        },
+                        "labels": {
+                            "oneOf": [{ "type": "null" }, { "type": "array" }],
+                            "items": { "type": "string" }
                         }
                     },
                     "$defs": {
@@ -8139,7 +8149,11 @@ async fn code_mode_renders_local_refs_in_outbound_exec_description() -> Result<(
                 .flatten()
         })
         .expect("Code Mode exec should remain available");
-    assert!(exec_description.contains("query?: string | { clauses?: Array<"));
+    let (_, alternative) = exec_description
+        .split_once("query?: string | ")
+        .expect("the recursive query accepts either a string or a clause object");
+    assert!(alternative.contains("{ clauses?: Array<"));
+    assert!(exec_description.contains("labels?: null | Array<string>"));
 
     Ok(())
 }

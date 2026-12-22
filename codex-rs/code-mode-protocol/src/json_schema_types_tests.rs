@@ -37,8 +37,13 @@ fn renders_recursive_local_refs_with_escaped_pointer_segments() {
     });
 
     let rendered = render_json_schema_to_typescript(&schema);
-    assert!(rendered.contains("clauses?: Array<{ query?: string | { clauses?: Array<{"));
-    assert!(rendered.contains("query?: string | { clauses?: Array<unknown>; };"));
+    let open = "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })";
+    assert_eq!(
+        rendered,
+        format!(
+            "{{ clauses?: Array<{{ query?: string | {open} & {{ clauses?: Array<{{ query?: string | {open} & {{ clauses?: Array<unknown>; }}; }}>; }}; }}>; }}"
+        )
+    );
 }
 
 #[test]
@@ -49,7 +54,7 @@ fn renders_ref_siblings_uri_fragments_and_all_of_precedence() {
             "enum": ["A"],
             "$defs": { "Label": { "type": "string" } }
         })),
-        r#"(string) & ("A")"#
+        r#"string & "A""#
     );
     assert_eq!(
         render_json_schema_to_typescript(&json!({
@@ -69,6 +74,190 @@ fn renders_ref_siblings_uri_fragments_and_all_of_precedence() {
             }
         })),
         "(string | number) & { value?: string; }"
+    );
+}
+
+#[test]
+fn intersection_groups_a_union_but_not_an_operator_inside_a_literal() {
+    let schema = json!({
+        "type": "string",
+        "allOf": [{"enum": ["a | b"]}, {"enum": ["a | b", "x"]}]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        r#"string & "a | b" & ("a | b" | "x")"#,
+    );
+}
+
+#[test]
+fn any_of_preserves_required_properties_and_array_item_types() {
+    let schema = json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": { "type": "string" },
+            "emails": { "type": "array", "items": { "type": "string" } }
+        },
+        "anyOf": [
+            { "properties": { "emails": { "type": "array" } }, "required": ["emails"] },
+            { "properties": { "phone": { "type": "string" } }, "required": ["phone"] }
+        ]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "{ emails?: Array<string>; name: string; } & ",
+            "({ emails: unknown[]; } | { phone: string; })",
+        ),
+    );
+}
+
+#[test]
+fn any_of_applies_object_keywords_only_to_the_object_alternative() {
+    let mut schema = json!({
+        "properties": {"name": {"type": "string"}},
+        "anyOf": [{"type": "null"}, {"type": "object"}]
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        "null | { name?: string; }"
+    );
+
+    schema["type"] = json!("object");
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "{ name?: string; } & (null | ",
+            "{ [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+        )
+    );
+}
+
+#[test]
+fn nullable_array_items_survive_at_the_render_budget_boundary() {
+    let schema = json!({
+        "oneOf": [{"type": "null"}, {"type": "array"}],
+        "items": {"enum": ["x & y", "z"]}
+    });
+    let expected = r#"null | Array<"x & y" | "z">"#;
+    assert_eq!(
+        render_json_schema_to_typescript_with_budget(&schema, expected.len()),
+        expected
+    );
+    assert_eq!(
+        render_json_schema_to_typescript_with_budget(&schema, expected.len() - 1),
+        "unknown"
+    );
+}
+
+#[test]
+fn nullable_object_keeps_null_when_properties_are_in_all_of() {
+    let schema = json!({
+        "anyOf": [{"type": "null"}, {"type": "object"}],
+        "allOf": [{"properties": {"name": {"type": "string"}}}]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "null | ({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+            " & { name?: string; }",
+        ),
+    );
+}
+
+#[test]
+fn nullable_union_keeps_the_object_type_when_both_branches_describe_its_properties() {
+    let properties = json!({"id": {"type": "string"}});
+    let schema = json!({
+        "anyOf": [{"type": "object", "properties": properties}, {"type": "null"}],
+        "allOf": [{"properties": properties}]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+            " & { id?: string; } | null",
+        ),
+    );
+}
+
+#[test]
+fn empty_object_properties_do_not_require_an_index_signature_in_a_composition() {
+    // A caller can pass an interface with an `id` field and no index signature.
+    let schema = json!({
+        "type": "object",
+        "properties": {},
+        "anyOf": [{
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        }]
+    });
+
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+            " & { id: string; }",
+        ),
+    );
+}
+
+#[test]
+fn any_of_and_all_of_can_require_properties_declared_by_a_sibling() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "email": {"type": "string"},
+            "name": {"type": "string"},
+            "phone": {"type": "string"}
+        },
+        "allOf": [{"required": ["name"]}],
+        "anyOf": [{"required": ["email"]}, {"required": ["phone"]}]
+    });
+    let open = "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })";
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        format!(
+            "{{ email?: string; name?: string; phone?: string; }} & \
+             ({{ email: unknown; }} & {open} | {{ phone: unknown; }} & {open}) & \
+             {{ name: unknown; }} & {open}"
+        )
+    );
+}
+
+#[test]
+fn required_additional_property_uses_its_schema_type() {
+    let schema = json!({
+        "type": "object",
+        "anyOf": [{"required": ["count"], "additionalProperties": {"type": "number"}}],
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })",
+            " & { count: number; [key: string]: number; }",
+        ),
+    );
+}
+
+#[test]
+fn closed_empty_object_excludes_primitives_in_an_intersection() {
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "anyOf": [{"type": "string"}, {"type": "object"}],
+    });
+    assert_eq!(
+        render_json_schema_to_typescript(&schema),
+        concat!(
+            "Record<string, never> & (string | { [key: string]: unknown }",
+            " | object & { [Symbol.iterator]?: never })",
+        ),
     );
 }
 
@@ -166,7 +355,7 @@ fn repeated_large_ref_expansions_exhaust_render_work_budget() {
     });
 
     let mut renderer = JsonSchemaTypeRenderer::new(&schema, DEFAULT_INPUT_SCHEMA_MAX_BYTES);
-    assert_eq!(renderer.render(&schema), "unknown");
+    assert_eq!(renderer.render(&schema), TypeExpression::unknown());
     assert!(renderer.render_work_budget_exhausted);
 }
 
@@ -182,7 +371,7 @@ fn oversized_ref_literal_exhausts_render_work_budget() {
     });
 
     let mut renderer = JsonSchemaTypeRenderer::new(&schema, DEFAULT_INPUT_SCHEMA_MAX_BYTES);
-    assert_eq!(renderer.render(&schema), "unknown");
+    assert_eq!(renderer.render(&schema), TypeExpression::unknown());
     assert!(renderer.render_work_budget_exhausted);
 }
 

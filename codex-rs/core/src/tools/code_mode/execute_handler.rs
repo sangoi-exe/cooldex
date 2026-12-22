@@ -9,6 +9,7 @@ use codex_tools::IndirectNamespacePrefixes;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::ExecContext;
@@ -26,14 +27,68 @@ type CodeModeNestedTool = (Arc<ToolSpec>, Option<Arc<dyn CoreToolRuntime>>);
 pub struct CodeModeExecuteHandler {
     spec: ToolSpec,
     nested_tool_specs: Vec<CodeModeNestedTool>,
+    namespace_instructions: HashMap<String, String>,
 }
 
 impl CodeModeExecuteHandler {
     pub(crate) fn new(spec: ToolSpec, nested_tool_specs: Vec<CodeModeNestedTool>) -> Self {
+        // Distinct connectors can share a final namespace. Conflicting instructions
+        // (including an empty/nonempty pair) must stay on the originating tools.
+        let mut shared = HashMap::new();
+        for (spec, _) in &nested_tool_specs {
+            if let ToolSpec::Namespace(namespace) = spec.as_ref() {
+                let text = namespace.description.trim();
+                let common = shared.entry(&namespace.name).or_insert(Some(text));
+                if *common != Some(text) {
+                    *common = None;
+                }
+            }
+        }
+        let namespace_instructions = shared
+            .into_iter()
+            .filter_map(|(name, text)| {
+                let text = text.filter(|text| !text.is_empty())?;
+                Some((name.clone(), text.to_owned()))
+            })
+            .collect();
         Self {
             spec,
             nested_tool_specs,
+            namespace_instructions,
         }
+    }
+
+    fn tool_catalog(
+        &self,
+        code_mode_input_schema_max_bytes: Option<usize>,
+        prefixes: &IndirectNamespacePrefixes<'_>,
+    ) -> Vec<codex_code_mode::ToolDefinition> {
+        let mut enabled_tools = Vec::with_capacity(self.nested_tool_specs.len());
+        for (spec, cached_runtime) in &self.nested_tool_specs {
+            let definitions = prepare_code_mode_tool_definitions(
+                cached_runtime.as_deref(),
+                spec,
+                code_mode_input_schema_max_bytes,
+            );
+            let start = enabled_tools.len();
+            match definitions {
+                Cow::Borrowed(definitions) => enabled_tools.extend_from_slice(definitions),
+                Cow::Owned(definitions) => enabled_tools.extend(definitions),
+            }
+            if let ToolSpec::Namespace(namespace) = spec.as_ref()
+                && !self.namespace_instructions.contains_key(&namespace.name)
+                && !namespace.description.trim().is_empty()
+            {
+                for tool in &mut enabled_tools[start..] {
+                    tool.description.push_str("\n\n");
+                    tool.description.push_str(namespace.description.trim());
+                }
+            }
+        }
+        enabled_tools.sort_by(|left, right| left.name.cmp(&right.name));
+        enabled_tools.dedup_by(|left, right| left.name == right.name);
+        prefixes.apply_code_mode(&mut enabled_tools, &self.namespace_instructions);
+        enabled_tools
     }
 
     async fn execute(
@@ -51,32 +106,20 @@ impl CodeModeExecuteHandler {
             session,
             turn: Arc::clone(&step_context.turn),
         };
-        let code_mode_input_schema_max_bytes = step_context
-            .turn
-            .config
-            .code_mode
-            .tool_input_schema_max_bytes;
-        let mut enabled_tools = Vec::with_capacity(self.nested_tool_specs.len());
-        for (spec, cached_runtime) in &self.nested_tool_specs {
-            let definitions = prepare_code_mode_tool_definitions(
-                cached_runtime.as_deref(),
-                || Cow::Borrowed(spec.as_ref()),
-                code_mode_input_schema_max_bytes,
-            );
-            match definitions {
-                Cow::Borrowed(definitions) => enabled_tools.extend_from_slice(definitions),
-                Cow::Owned(definitions) => enabled_tools.extend(definitions),
-            }
-        }
-        enabled_tools.sort_by(|left, right| left.name.cmp(&right.name));
-        enabled_tools.dedup_by(|left, right| left.name == right.name);
         let model_messages = ResolvedModelMessages::from_model(&step_context.settings.model_info);
-        IndirectNamespacePrefixes::new(
+        let prefixes = IndirectNamespacePrefixes::new(
             model_messages.indirect_description_prefixes(),
             step_context.tool_router.mcp_namespaces(),
         )
-        .map_err(|error| FunctionCallError::Fatal(error.to_string()))?
-        .apply_code_mode(&mut enabled_tools);
+        .map_err(|error| FunctionCallError::Fatal(error.to_string()))?;
+        let enabled_tools = self.tool_catalog(
+            step_context
+                .turn
+                .config
+                .code_mode
+                .tool_input_schema_max_bytes,
+            &prefixes,
+        );
         let started_at = std::time::Instant::now();
         let started_cell = exec
             .session
@@ -86,6 +129,7 @@ impl CodeModeExecuteHandler {
                 codex_code_mode::ExecuteRequest {
                     tool_call_id: call_id.clone(),
                     enabled_tools,
+                    namespace_instructions: self.namespace_instructions.clone(),
                     source: args.code.clone(),
                     yield_time_ms: args.yield_time_ms,
                     max_output_tokens: args.max_output_tokens,
@@ -273,3 +317,7 @@ impl CoreToolRuntime for CodeModeExecuteHandler {
         matches!(payload, ToolPayload::Custom { .. })
     }
 }
+
+#[cfg(test)]
+#[path = "execute_handler_tests.rs"]
+mod tests;

@@ -70,10 +70,12 @@ async fn assert_partial_results(provider: &dyn CodeModeSessionProvider) {
         let started = session
             .execute(ExecuteRequest {
                 tool_call_id: "settled".to_string(),
+                namespace_instructions: Default::default(),
                 enabled_tools: vec![ToolDefinition {
                     name: "slow".to_string(),
                     tool_name: ToolName::plain("slow"),
                     description: String::new(),
+                    signature: Some("slow(args: object): unknown".to_string()),
                     kind: CodeModeToolKind::Function,
                     input_schema: None,
                     input_schema_max_bytes: None,

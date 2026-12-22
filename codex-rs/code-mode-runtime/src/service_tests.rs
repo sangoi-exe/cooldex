@@ -525,6 +525,7 @@ fn execute_request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call_1".to_string(),
         enabled_tools: Vec::new(),
+        namespace_instructions: Default::default(),
         source: source.to_string(),
         yield_time_ms: Some(1),
         max_output_tokens: None,
@@ -540,11 +541,66 @@ fn echo_tool() -> ToolDefinition {
         name: "echo".to_string(),
         tool_name: ToolName::plain("echo"),
         description: String::new(),
+        signature: Some("echo(args: {}): Promise<unknown>".to_string()),
         kind: CodeModeToolKind::Function,
         input_schema: None,
         input_schema_max_bytes: None,
         output_schema: None,
     }
+}
+
+#[test]
+fn catalog_revisions_are_session_local_and_never_roll_back() {
+    let service = InProcessCodeModeSession::new();
+    let request = ExecuteRequest {
+        enabled_tools: vec![echo_tool()],
+        ..execute_request("")
+    };
+    assert_eq!(
+        service
+            .runtime_request(request.clone(), Some(0))
+            .err()
+            .as_deref(),
+        Some("invalid code-mode catalog revision")
+    );
+    let installed = service.runtime_request(request.clone(), Some(2)).unwrap();
+    assert_eq!(
+        InProcessCodeModeSession::new()
+            .runtime_request(execute_request(""), Some(2))
+            .err()
+            .as_deref(),
+        Some("unknown code-mode catalog revision")
+    );
+    let mut changed = request;
+    changed.enabled_tools[0].signature = Some("echo(args: {}): Promise<string>".into());
+    assert_eq!(
+        service
+            .runtime_request(changed.clone(), Some(2))
+            .err()
+            .as_deref(),
+        Some("conflicting code-mode catalog revision")
+    );
+    let late = service.runtime_request(changed.clone(), Some(1)).unwrap();
+    assert_eq!(
+        late.enabled_tools[0].signature,
+        "echo(args: {}): Promise<string>"
+    );
+    changed.enabled_tools[0].signature = None;
+    assert_eq!(
+        service.runtime_request(changed, Some(3)).err().as_deref(),
+        Some("missing code-mode signature for echo")
+    );
+    assert!(
+        service
+            .runtime_request(execute_request(""), None)
+            .unwrap()
+            .enabled_tools
+            .is_empty()
+    );
+    let reused = service
+        .runtime_request(execute_request(""), Some(2))
+        .unwrap();
+    assert!(Arc::ptr_eq(&installed.enabled_tools, &reused.enabled_tools));
 }
 
 async fn execute(service: &InProcessCodeModeSession, request: ExecuteRequest) -> RuntimeResponse {

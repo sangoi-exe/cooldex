@@ -42,7 +42,8 @@ pub fn augment_tool_spec_for_code_mode(
                             tool_name,
                             description: tool.description.clone(),
                             kind: CodeModeToolKind::Function,
-                            input_schema: serde_json::to_value(&tool.parameters).ok(),
+                            signature: None,
+                            input_schema: Some(tool.parameters.to_code_mode_value()),
                             input_schema_max_bytes: Some(effective_input_schema_max_bytes(
                                 tool.parameters.mcp_input_schema_max_bytes,
                                 code_mode_input_schema_max_bytes,
@@ -63,6 +64,7 @@ pub fn augment_tool_spec_for_code_mode(
                             tool_name,
                             description: tool.description.clone(),
                             kind: CodeModeToolKind::Freeform,
+                            signature: None,
                             input_schema: None,
                             input_schema_max_bytes: None,
                             output_schema: None,
@@ -78,41 +80,20 @@ pub fn augment_tool_spec_for_code_mode(
     }
 }
 
-/// Convert a supported nested tool spec into the code-mode runtime shape,
-/// including the code-mode-specific description sample.
-pub fn tool_spec_to_code_mode_tool_definition(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
-    let definition =
-        code_mode_tool_definition_for_spec(spec, /*code_mode_input_schema_max_bytes*/ None)?;
-    codex_code_mode::is_code_mode_nested_tool(&definition.name)
-        .then(|| codex_code_mode::augment_tool_definition(definition))
-}
-
+/// Prepare the JS catalog. Keep namespace guidance out of cached entries:
+/// only the selected tool set determines which instructions can be shared.
 pub fn collect_code_mode_tool_definitions<'a>(
     specs: impl IntoIterator<Item = &'a ToolSpec>,
     code_mode_input_schema_max_bytes: Option<usize>,
 ) -> Vec<CodeModeToolDefinition> {
-    let mut tool_definitions = specs
-        .into_iter()
-        .flat_map(|spec| {
-            let mut definitions =
-                code_mode_tool_definitions_for_spec(spec, code_mode_input_schema_max_bytes);
-            if let ToolSpec::Namespace(namespace) = spec {
-                let namespace_description = namespace.description.trim();
-                if !namespace_description.is_empty() {
-                    for definition in &mut definitions {
-                        definition.description =
-                            format!("{}\n\n{namespace_description}", definition.description);
-                    }
-                }
-            }
-            definitions
-        })
-        .filter(|definition| codex_code_mode::is_code_mode_nested_tool(&definition.name))
-        .map(codex_code_mode::augment_tool_definition)
-        .collect::<Vec<_>>();
-    tool_definitions.sort_by(|left, right| left.name.cmp(&right.name));
-    tool_definitions.dedup_by(|left, right| left.name == right.name);
-    tool_definitions
+    let mut definitions =
+        collect_code_mode_exec_prompt_tool_definitions(specs, code_mode_input_schema_max_bytes);
+    for definition in &mut definitions {
+        definition.signature = Some(codex_code_mode::render_code_mode_signature(definition));
+        definition.input_schema = None;
+        definition.output_schema = None;
+    }
+    definitions
 }
 
 pub fn collect_code_mode_exec_prompt_tool_definitions<'a>(
@@ -170,7 +151,8 @@ fn code_mode_tool_definitions_for_spec(
                 name,
                 description: tool.description.clone(),
                 kind: CodeModeToolKind::Function,
-                input_schema: serde_json::to_value(&tool.parameters).ok(),
+                signature: None,
+                input_schema: Some(tool.parameters.to_code_mode_value()),
                 input_schema_max_bytes: Some(effective_input_schema_max_bytes(
                     tool.parameters.mcp_input_schema_max_bytes,
                     code_mode_input_schema_max_bytes,
@@ -185,6 +167,7 @@ fn code_mode_tool_definitions_for_spec(
                 name,
                 description: tool.description.clone(),
                 kind: CodeModeToolKind::Freeform,
+                signature: None,
                 input_schema: None,
                 input_schema_max_bytes: None,
                 output_schema: None,
@@ -201,7 +184,8 @@ fn code_mode_tool_definitions_for_spec(
                         tool_name,
                         description: tool.description.clone(),
                         kind: CodeModeToolKind::Function,
-                        input_schema: serde_json::to_value(&tool.parameters).ok(),
+                        signature: None,
+                        input_schema: Some(tool.parameters.to_code_mode_value()),
                         input_schema_max_bytes: Some(effective_input_schema_max_bytes(
                             tool.parameters.mcp_input_schema_max_bytes,
                             code_mode_input_schema_max_bytes,
@@ -216,6 +200,7 @@ fn code_mode_tool_definitions_for_spec(
                         tool_name,
                         description: tool.description.clone(),
                         kind: CodeModeToolKind::Freeform,
+                        signature: None,
                         input_schema: None,
                         input_schema_max_bytes: None,
                         output_schema: None,
@@ -230,7 +215,8 @@ fn code_mode_tool_definitions_for_spec(
                 name,
                 description: codex_code_mode::TOOL_SEARCH_GUIDANCE.to_string(),
                 kind: CodeModeToolKind::Function,
-                input_schema: serde_json::to_value(parameters).ok(),
+                signature: None,
+                input_schema: Some(parameters.to_code_mode_value()),
                 input_schema_max_bytes: Some(effective_input_schema_max_bytes(
                     parameters.mcp_input_schema_max_bytes,
                     code_mode_input_schema_max_bytes,

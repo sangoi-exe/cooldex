@@ -97,6 +97,8 @@ async fn decode_frame(frame: EncodedFrame) -> HostToClient {
 fn execute_request(source: &str) -> WireExecuteRequest {
     WireExecuteRequest {
         tool_call_id: "call-1".to_string(),
+        catalog_revision: None,
+        namespace_instructions: Default::default(),
         enabled_tools: Vec::new(),
         source: source.to_string(),
         yield_time_ms: Some(60_000),
@@ -284,6 +286,7 @@ async fn supported_capabilities_are_negotiated_when_optional_or_required() {
     for capability in [
         SESSION_RESOURCE_LIMITS_CAPABILITY,
         BOUNDED_OUTPUT_CAPABILITY,
+        codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY,
     ] {
         let capability = Capability::new(capability).expect("supported capability");
         let host_capabilities =

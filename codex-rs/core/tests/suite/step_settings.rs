@@ -2840,7 +2840,7 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                 "model": model,
                 "async_description": format!("Async message description for {model}."),
                 "async_parameters": async_parameters(model),
-                "exec_description": format!("Exec description for {model}.\n\nSome deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls."),
+                "exec_description": format!("Exec description for {model}.\n\n- `ALL_TOOLS`: metadata for the enabled nested tools as `{{ name, description, signature }}` entries. Read `signature` for the TypeScript method declaration.\n\nSome deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls."),
                 "wait_description": format!("Wait description for {model}."),
                 "wait_parameters": wait_parameters(model),
             }))

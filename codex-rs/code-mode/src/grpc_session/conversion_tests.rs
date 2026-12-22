@@ -22,10 +22,12 @@ use super::wait_outcome;
 fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
     let request = ExecuteRequest {
         tool_call_id: "outer".to_string(),
+        namespace_instructions: [("work".to_string(), "Read only".to_string())].into(),
         enabled_tools: vec![ToolDefinition {
             name: "search".to_string(),
             tool_name: ToolName::namespaced("work", "search"),
             description: "search the workspace".to_string(),
+            signature: Some("search(args: object): unknown".to_string()),
             kind: CodeModeToolKind::Freeform,
             input_schema: Some(json!({"type": "object"})),
             input_schema_max_bytes: None,
@@ -43,6 +45,8 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
             execution_id: "execution".to_string(),
             tool_call_id: "outer".to_string(),
             source: "text('hello')".to_string(),
+            catalog_revision: None,
+            namespace_instructions: [("work".to_string(), "Read only".to_string())].into(),
             enabled_tools: vec![grpc::ToolDefinition {
                 name: "search".to_string(),
                 tool_name: Some(grpc::ToolName {
@@ -50,6 +54,7 @@ fn execute_request_preserves_tool_schemas_namespaces_and_limits() {
                     namespace: Some("work".to_string()),
                 }),
                 description: "search the workspace".to_string(),
+                signature: Some("search(args: object): unknown".to_string()),
                 kind: grpc::ToolKind::Freeform as i32,
                 input_schema_json: Some(br#"{"type":"object"}"#.to_vec()),
                 output_schema_json: Some(br#"{"type":"string"}"#.to_vec()),

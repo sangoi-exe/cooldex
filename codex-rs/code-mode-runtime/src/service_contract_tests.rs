@@ -111,7 +111,7 @@ impl BlockingDelegate {
 impl CodeModeSessionDelegate for BlockingDelegate {
     fn invoke_tool<'a>(
         &'a self,
-        _invocation: CodeModeNestedToolCall,
+        invocation: CodeModeNestedToolCall,
         cancellation_token: CancellationToken,
     ) -> ToolInvocationFuture<'a> {
         Box::pin(async move {
@@ -119,7 +119,7 @@ impl CodeModeSessionDelegate for BlockingDelegate {
             tokio::select! {
                 _ = self.tool_release.notified() => {
                     self.tool_finished.store(true, Ordering::Release);
-                    Ok(serde_json::Value::Null)
+                    Ok(serde_json::Value::String(invocation.tool_name.name))
                 }
                 _ = cancellation_token.cancelled() => {
                     self.tool_finished.store(true, Ordering::Release);
@@ -161,6 +161,7 @@ fn execute_request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call-1".to_string(),
         enabled_tools: Vec::new(),
+        namespace_instructions: Default::default(),
         source: source.to_string(),
         yield_time_ms: Some(1),
         max_output_tokens: None,
@@ -172,6 +173,7 @@ fn blocking_tool() -> ToolDefinition {
         name: "block".to_string(),
         tool_name: ToolName::plain("block"),
         description: String::new(),
+        signature: Some("block(args: {}): Promise<unknown>".to_string()),
         kind: CodeModeToolKind::Function,
         input_schema: None,
         input_schema_max_bytes: None,
@@ -192,12 +194,28 @@ async fn yielded_cells_retain_their_own_delegate_until_closed() {
     let (delegate_a, mut events_a) = BlockingDelegate::new();
     let (delegate_b, mut events_b) = BlockingDelegate::new();
     let weak_a = Arc::downgrade(&delegate_a);
-    let request = ExecuteRequest {
-        enabled_tools: vec![blocking_tool()],
-        ..execute_request("await tools.block({}); await tools.block({});")
+    let mut request = ExecuteRequest {
+        enabled_tools: vec![ToolDefinition {
+            tool_name: ToolName::namespaced("group", "original"),
+            ..blocking_tool()
+        }],
+        namespace_instructions: HashMap::from([("group".into(), "original guidance".into())]),
+        ..execute_request(
+            r#"
+await tools.block({});
+if (await tools.block({}) !== "original") throw Error("callback changed");
+if (ALL_TOOLS[0].description !== "\n\noriginal guidance" ||
+    ALL_TOOLS[0].signature !== "block(args: {}): Promise<unknown>") throw Error("catalog changed");
+"#,
+        )
     };
     let a = service
-        .execute(request.clone(), delegate_a.clone(), /*preempt*/ None)
+        .execute_with_catalog(
+            request.clone(),
+            Some(1),
+            delegate_a.clone(),
+            /*preempt*/ None,
+        )
         .await
         .unwrap();
     assert_eq!(next_event(&mut events_a).await, DelegateEvent::ToolStarted);
@@ -206,8 +224,14 @@ async fn yielded_cells_retain_their_own_delegate_until_closed() {
         RuntimeResponse::Yielded { .. }
     ));
 
+    request.enabled_tools[0].tool_name = ToolName::namespaced("group", "replacement");
+    request.enabled_tools[0].signature = Some("block(args: {}): Promise<string>".into());
+    request
+        .namespace_instructions
+        .insert("group".into(), "updated guidance".into());
+    request.source = "await tools.block({});".into();
     let b = service
-        .execute(request, delegate_b.clone(), /*preempt*/ None)
+        .execute_with_catalog(request, Some(2), delegate_b.clone(), /*preempt*/ None)
         .await
         .unwrap();
     assert_eq!(next_event(&mut events_b).await, DelegateEvent::ToolStarted);
@@ -215,6 +239,41 @@ async fn yielded_cells_retain_their_own_delegate_until_closed() {
         b.initial_response().await.unwrap(),
         RuntimeResponse::Yielded { .. }
     ));
+
+    let (delegate_c, _events_c) = BlockingDelegate::new();
+    delegate_c.release_tool();
+    let source = r#"
+const expected = {name: "block", description: "\n\nupdated guidance", signature: "block(args: {}): Promise<string>"};
+if (JSON.stringify(ALL_TOOLS) !== JSON.stringify([expected])) throw Error("wrong catalog");
+ALL_TOOLS[0].signature = "edited";
+if (ALL_TOOLS[0].signature !== "edited") throw Error("not writable");
+if (await tools.block({}) !== "replacement") throw Error("wrong callback");
+"#;
+    let reused = service
+        .execute_with_catalog(
+            ExecuteRequest {
+                yield_time_ms: Some(60_000),
+                ..execute_request(source)
+            },
+            Some(2),
+            delegate_c,
+            /*preempt*/ None,
+        )
+        .await
+        .unwrap()
+        .initial_response()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            reused,
+            RuntimeResponse::Result {
+                error_text: None,
+                ..
+            }
+        ),
+        "{reused:?}"
+    );
 
     // A's next callback must still reach A after B has started in the same session.
     delegate_a.release_tool();

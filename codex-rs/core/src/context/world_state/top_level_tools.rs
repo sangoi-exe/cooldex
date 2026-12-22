@@ -1,4 +1,4 @@
-//! Diffs the one-level Responses Lite catalog: namespaces of callable tools and built-ins.
+//! Diffs Responses Lite declarations and the catalog documented inside Code Mode Only exec.
 //! Missing state starts a fresh catalog; this section does not migrate legacy history.
 //! One developer notice precedes each incremental namespace batch; catalog hashes are unchanged.
 //! Whole namespace removals subsume their members in the removal notice.
@@ -11,12 +11,14 @@ use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
 use crate::context::DeveloperInstructions;
+use codex_code_mode::ExecDefinitions;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
 use codex_otel::TOOL_INCREMENTAL_UPDATES_METRIC;
 use codex_otel::TOOL_SPEC_DESCRIPTION_BYTES_METRIC;
 use codex_otel::TOOL_SPEC_DESCRIPTION_BYTES_METRIC_BUCKETS;
 use codex_prompts::ResolvedIncrementalToolMessages;
+use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result;
 use codex_protocol::models::ContentItem;
@@ -44,7 +46,20 @@ struct ToolDeclarations {
 pub(crate) struct TopLevelToolsState {
     messages: ResolvedIncrementalToolMessages,
     declarations: Arc<ToolDeclarations>,
+    // Merge-safety anchor: the ordered declaration cache is turn-local; nested entries belong to the captured step.
+    exec_definitions: Option<Arc<ExecDefinitions>>,
     metrics: Option<Arc<dyn ExtensionMetrics>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TopLevelToolsSnapshot {
+    WithExec {
+        tools: BTreeMap<String, WorldStateHash>,
+        exec: BTreeMap<String, WorldStateHash>,
+        exec_helpers: Option<WorldStateHash>,
+    },
+    ToolsOnly(BTreeMap<String, WorldStateHash>),
 }
 
 impl ToolDeclarations {
@@ -108,12 +123,14 @@ impl TopLevelToolsState {
     pub(crate) fn for_specs(
         messages: ResolvedIncrementalToolMessages,
         specs: Arc<[ToolSpec]>,
+        exec_definitions: Option<Arc<ExecDefinitions>>,
         turn_data: &ExtensionData,
         metrics: Arc<dyn ExtensionMetrics>,
     ) -> Result<Self> {
         Ok(Self {
             messages,
             declarations: ToolDeclarations::for_specs(specs, turn_data)?,
+            exec_definitions,
             metrics: Some(metrics),
         })
     }
@@ -167,16 +184,24 @@ fn record_changed_tool_metrics(
 
 impl WorldStateSection for TopLevelToolsState {
     const ID: &'static str = "top_level_tools";
-    type Snapshot = BTreeMap<String, WorldStateHash>;
+    type Snapshot = TopLevelToolsSnapshot;
 
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
     ) -> SectionTransition<Self::Snapshot> {
-        let previous = match previous {
-            PreviousSectionState::Known(previous) => Some(previous),
-            PreviousSectionState::Absent | PreviousSectionState::Unknown => None,
+        let (previous, previous_exec, previous_helpers) = match previous {
+            PreviousSectionState::Known(TopLevelToolsSnapshot::WithExec {
+                tools,
+                exec,
+                exec_helpers,
+            }) => (Some(tools), Some(exec), exec_helpers.as_ref()),
+            PreviousSectionState::Known(TopLevelToolsSnapshot::ToolsOnly(tools)) => {
+                (Some(tools), None, None)
+            }
+            PreviousSectionState::Absent | PreviousSectionState::Unknown => (None, None, None),
         };
+        let mut exec_helpers = None;
         let changed = |name: &str| {
             previous.and_then(|previous| previous.get(name)) != self.declarations.hashes.get(name)
         };
@@ -199,7 +224,23 @@ impl WorldStateSection for TopLevelToolsState {
             let mut changed_members = Vec::new();
             for tool in members {
                 let tool_name = format!("{name}.{}", definition_name(tool));
-                if changed(&tool_name) {
+                let replace = if let Some(definitions) = &self.exec_definitions
+                    && name == DEFAULT_FUNCTION_NAMESPACE
+                    && tool["type"] == "custom"
+                    && tool["name"] == codex_code_mode::PUBLIC_TOOL_NAME
+                {
+                    exec_helpers = Some(WorldStateHash::from_text(&definitions.helper_signatures));
+                    // A matching flat declaration seeds granular tracking without a resend.
+                    // Restoring a hidden declaration always requires the complete catalog.
+                    if previous_exec.is_some() {
+                        previous_helpers != exec_helpers.as_ref()
+                    } else {
+                        changed(&tool_name)
+                    }
+                } else {
+                    changed(&tool_name)
+                };
+                if replace {
                     record_changed_tool_metrics(
                         &tool_name,
                         tool,
@@ -300,8 +341,74 @@ impl WorldStateSection for TopLevelToolsState {
             }
         }
         // Persist the empty map too: it is a known empty catalog, not missing state.
-        (Some(self.declarations.hashes.clone()), updates)
+        let tools = self.declarations.hashes.clone();
+        let snapshot = if let Some(definitions) = &self.exec_definitions {
+            let exec = if exec_helpers.is_some() {
+                exec_entry_updates(
+                    definitions,
+                    previous_exec,
+                    previous_helpers == exec_helpers.as_ref(),
+                    &mut updates,
+                )
+            } else {
+                // Retain the last visible entries so restoration can withdraw stale documentation.
+                previous_exec.cloned().unwrap_or_default()
+            };
+            TopLevelToolsSnapshot::WithExec {
+                tools,
+                exec,
+                exec_helpers,
+            }
+        } else {
+            TopLevelToolsSnapshot::ToolsOnly(tools)
+        };
+        (Some(snapshot), updates)
     }
+}
+
+fn exec_entry_updates(
+    definitions: &ExecDefinitions,
+    previous: Option<&BTreeMap<String, WorldStateHash>>,
+    helpers_unchanged: bool,
+    updates: &mut Vec<WorldStateUpdate>,
+) -> BTreeMap<String, WorldStateHash> {
+    let current: BTreeMap<_, _> = definitions
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.clone(),
+                WorldStateHash::from_text(&entry.description),
+            )
+        })
+        .collect();
+    let Some(previous) = previous else {
+        return current;
+    };
+    if helpers_unchanged {
+        let changed = definitions
+            .entries
+            .iter()
+            .filter(|entry| previous.get(&entry.key) != current.get(&entry.key))
+            .map(|entry| entry.description.as_str())
+            .collect::<Vec<_>>();
+        if !changed.is_empty() {
+            let text = format!(
+                "Use these definitions and namespace instructions with `functions.exec`. Each replaces its earlier version in full. Unlisted tools keep their latest definitions and `tools` methods.\n\n## Namespace: functions\n{}",
+                changed.join("\n\n")
+            );
+            updates.push(WorldStateUpdate::fragment(IncrementalToolsHint(text)).standalone());
+        }
+    }
+    let removed = previous
+        .keys()
+        .filter(|key| !current.contains_key(*key))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !removed.is_empty() {
+        updates.push(WorldStateUpdate::fragment(RemovedTools::exec(removed)).standalone());
+    }
+    current
 }
 
 /// Guidance for an appended catalog batch, retained or discarded with its declarations.
@@ -334,10 +441,25 @@ impl ContextualUserFragment for IncrementalToolsHint {
 }
 
 #[derive(Default)]
-struct RemovedTools {
+pub(crate) struct RemovedTools {
     messages: ResolvedIncrementalToolMessages,
     namespaces: Vec<String>,
     tools: Vec<String>,
+}
+
+impl RemovedTools {
+    pub(crate) const KIND: &str = "tools.removed_definition";
+
+    pub(crate) fn exec(keys: Vec<String>) -> Self {
+        Self {
+            messages: ResolvedIncrementalToolMessages {
+                removed_tools_header: "The following `functions.exec` definitions are withdrawn. Discard their earlier documentation. Tools may still be available through discovery; removing namespace instructions only withdraws guidance:".to_string(),
+                ..Default::default()
+            },
+            namespaces: Vec::new(),
+            tools: keys,
+        }
+    }
 }
 
 impl ContextualUserFragment for RemovedTools {
@@ -346,7 +468,7 @@ impl ContextualUserFragment for RemovedTools {
     }
 
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("tools.removed_definition".to_string())
+        ContentItemKind(Self::KIND.to_string())
     }
 
     fn markers(&self) -> (&'static str, &'static str) {

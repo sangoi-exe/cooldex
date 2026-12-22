@@ -14,6 +14,7 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::context::MultiAgentUsageHint;
 use crate::context::world_state::IncrementalToolsHint;
 use crate::context::world_state::PersistentModeState;
+use crate::context::world_state::RemovedTools;
 use crate::session::multi_agents::resolve_usage_hints_unchecked;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::thread_manager::ForkSnapshot;
@@ -123,6 +124,14 @@ fn drop_unowned_recovery_applications(items: &mut Vec<RolloutItem>) {
     });
 }
 
+// Merge-safety anchor: declarations, incremental definitions and withdrawals follow the same fork baseline.
+fn follows_context_baseline(kind: &str) -> bool {
+    matches!(
+        kind,
+        BaseInstructionsFragment::KIND | IncrementalToolsHint::KIND | RemovedTools::KIND
+    )
+}
+
 // Merge-safety anchor: preserved V2 prefixes filter only usage hints against the captured birth binding; native non-identity context survives as inherited context, not child-local authorization.
 fn retain_forked_developer_message(
     item: &mut ResponseItem,
@@ -138,8 +147,8 @@ fn retain_forked_developer_message(
         return false;
     };
     content.retain(|content_item| {
-        // Leave base instructions for the later context-baseline retention check.
-        if content_item.kind().as_str() == BaseInstructionsFragment::KIND {
+        // Leave typed baseline content for the later retention check, regardless of its text.
+        if follows_context_baseline(content_item.kind().as_str()) {
             return true;
         }
         if !preserve_fork_prefix && content_item.kind().as_str() == GuardianApprovedAction::KIND {
@@ -359,10 +368,7 @@ pub(super) async fn prepare_forked_history(
                 return false;
             };
             content.retain_mut(|content_item| {
-                if matches!(
-                    content_item.kind().as_str(),
-                    BaseInstructionsFragment::KIND | IncrementalToolsHint::KIND
-                ) {
+                if follows_context_baseline(content_item.kind().as_str()) {
                     return preserve_context_baselines;
                 }
                 let ContentItem::InputText { text } = content_item.content_mut() else {

@@ -41,6 +41,10 @@ pub struct JsonSchema {
     /// Explicit ordinary MCP server input schema limit; never sent as JSON Schema.
     #[serde(skip)]
     pub mcp_input_schema_max_bytes: Option<usize>,
+    /// Pointers from the schema root to types inferred for Responses compatibility.
+    /// Code Mode can render the schema without those inferred constraints.
+    #[serde(skip)]
+    pub inferred_type_paths: Box<[jsonptr::PointerBuf]>,
     #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
     pub schema_ref: Option<Box<str>>,
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
@@ -78,6 +82,20 @@ pub struct JsonSchema {
 }
 
 impl JsonSchema {
+    // Merge-safety anchor: Code Mode drops inferred constraints without changing the Responses schema.
+    pub(crate) fn to_code_mode_value(&self) -> JsonValue {
+        let mut schema = serde_json::to_value(self).expect("tool schema contains only JSON values");
+        for path in &self.inferred_type_paths {
+            if let Some(node) = schema
+                .pointer_mut(path.as_str())
+                .and_then(JsonValue::as_object_mut)
+            {
+                node.remove("type");
+            }
+        }
+        schema
+    }
+
     /// Construct a scalar/object/array schema with a single JSON Schema type.
     fn typed(schema_type: JsonSchemaPrimitiveType, description: Option<String>) -> Self {
         Self {

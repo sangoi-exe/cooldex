@@ -158,7 +158,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 
 - [Upstream assessment](#upstream-assessment-and-selective-adoption) — `tools/upstream-triage.py`.
 - [Model requests, retry and remembered choice](docs/cooldex-runtime.md#model-requests-retry-and-remembered-choice) — model metadata, per-turn HTTP reuse, capacity retries and client-owned safety choices.
-- [Tool catalogs and terminal sessions](docs/cooldex-runtime.md#tool-catalogs-and-terminal-sessions) — incremental declarations, MCP binding and startup, terminal ID ownership and input cancellation.
+- [Tool catalogs and terminal sessions](docs/cooldex-runtime.md#tool-catalogs-and-terminal-sessions) — Code Mode catalog revisions, signatures and incremental declarations, MCP binding and startup, terminal ID ownership and input cancellation.
 - [Interactive replies](docs/cooldex-runtime.md#interactive-replies) — MCP HTTP reply direction, TUI prompt identity, replay, and queued input.
 - `codex-rs/async-utils/src/lib.rs` and `codex-rs/arg0/src/lib.rs` — shared thread stack budget and its main-runtime and Tokio worker consumers.
 - [WhatsApp channel](docs/config.md#whatsapp-channel) — `codex-rs/config/src/whatsapp.rs` owns base settings; `codex-rs/wpp-server/` owns local device state, controller status notices, live admission and explicit recovery of the lane's abandoned service socket. The backend bridge in `codex-rs/app-server/src/whatsapp.rs` supplies typed message origins, `codex-rs/tui/src/app/wpp_menu.rs` owns the local `/wpp` controls and live display, and `codex-rs/cli/src/main.rs` composes the private service with its base-file editor. No public WhatsApp app-server RPC is required.

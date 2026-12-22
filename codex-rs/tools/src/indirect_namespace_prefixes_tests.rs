@@ -18,6 +18,7 @@ fn plain_tools_join_an_existing_functions_group_only_with_a_prefix() {
         tool_name,
         description: "Tool guidance.".to_string(),
         kind: CodeModeToolKind::Function,
+        signature: None,
         input_schema: None,
         input_schema_max_bytes: None,
         output_schema: None,
@@ -33,14 +34,15 @@ fn plain_tools_join_an_existing_functions_group_only_with_a_prefix() {
                   namespaces: &BTreeMap<String, ToolNamespaceDescription>| {
         codex_code_mode::build_exec_tool_description(
             tools,
-            &[],
             namespaces,
             codex_code_mode::DEFAULT_EXEC_YIELD_TIME_MS,
             /*code_mode_only*/ true,
             codex_code_mode::ImageDetailVisibility::Visible,
             codex_code_mode::DeferredToolDiscovery::Catalog,
+            /*incremental_exec_enabled*/ false,
             /*messages*/ None,
         )
+        .0
     };
     let original = render(&original_tools, &original_namespaces);
     for messages in [
@@ -94,6 +96,7 @@ fn flat_tool_descriptions_use_trimmed_namespace_prefixes() {
         tool_name: ToolName::plain("inspect"),
         description: "Inspect.".to_string(),
         kind: CodeModeToolKind::Function,
+        signature: None,
         input_schema: None,
         input_schema_max_bytes: None,
         output_schema: None,
@@ -101,7 +104,7 @@ fn flat_tool_descriptions_use_trimmed_namespace_prefixes() {
     let mut tools = [original.clone()];
     IndirectNamespacePrefixes::new(Some(&configured), [])
         .unwrap()
-        .apply_code_mode(&mut tools);
+        .apply_code_mode(&mut tools, &HashMap::new());
     assert_eq!(
         tools,
         [ToolDefinition {
@@ -130,6 +133,7 @@ fn matching_prefixes_cover_each_namespace_once() {
         tool_name: ToolName::namespaced(format!("mcp__codex_apps__{app}"), "search"),
         description: "Search.".to_string(),
         kind: CodeModeToolKind::Function,
+        signature: None,
         input_schema: None,
         input_schema_max_bytes: None,
         output_schema: None,
@@ -144,7 +148,7 @@ fn matching_prefixes_cover_each_namespace_once() {
         ]);
     IndirectNamespacePrefixes::new(Some(&configured), namespaces)
         .unwrap()
-        .apply_code_mode(&mut tools);
+        .apply_code_mode(&mut tools, &HashMap::new());
     let expected = original
         .into_iter()
         .map(|tool| ToolDefinition {

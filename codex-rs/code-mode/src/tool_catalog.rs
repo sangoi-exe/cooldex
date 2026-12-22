@@ -1,0 +1,122 @@
+//! Only the admission holding the binding's lock can publish a revision.
+//! Concurrent executions send a self-contained, unnumbered catalog.
+
+use std::collections::HashMap;
+
+use codex_code_mode_protocol::ExecuteRequest;
+use codex_code_mode_protocol::ToolDefinition;
+use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    revision: u64,
+    snapshot: Option<Snapshot>,
+}
+
+// Merge-safety anchor: snapshots belong to a single binding, with no process-wide interner.
+struct Snapshot {
+    tools: Vec<ToolDefinition>,
+    namespace_instructions: HashMap<String, String>,
+}
+
+pub(crate) struct CatalogAdmission<'a> {
+    cache: MutexGuard<'a, Catalog>,
+    replacement: Option<Snapshot>,
+}
+
+impl<'a> CatalogAdmission<'a> {
+    pub(crate) fn prepare(cache: &'a Mutex<Catalog>, request: &ExecuteRequest) -> Option<Self> {
+        if request.enabled_tools.is_empty() {
+            return None;
+        }
+        let mut cache = cache.try_lock().ok()?;
+        let replacement = if cache.snapshot.as_ref().is_some_and(|cached| {
+            cached.tools == request.enabled_tools
+                && cached.namespace_instructions == request.namespace_instructions
+        }) {
+            None
+        } else {
+            cache.revision = cache.revision.checked_add(1)?;
+            // A cancelled replacement may already have reached the host.
+            cache.snapshot = None;
+            Some(Snapshot {
+                tools: request.enabled_tools.clone(),
+                namespace_instructions: request.namespace_instructions.clone(),
+            })
+        };
+        Some(Self { cache, replacement })
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.cache.revision
+    }
+
+    pub(crate) fn reuses_catalog(&self) -> bool {
+        self.replacement.is_none()
+    }
+
+    pub(crate) fn accepted(mut self) {
+        if let Some(snapshot) = self.replacement {
+            self.cache.snapshot = Some(snapshot);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_code_mode_protocol::CodeModeToolKind;
+    use codex_protocol::ToolName;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn references_require_an_acknowledged_matching_admission() {
+        let cache = Mutex::new(Catalog::default());
+        let mut request = ExecuteRequest {
+            tool_call_id: "call".to_string(),
+            source: String::new(),
+            yield_time_ms: None,
+            max_output_tokens: None,
+            namespace_instructions: HashMap::new(),
+            enabled_tools: vec![ToolDefinition {
+                name: "echo".to_string(),
+                tool_name: ToolName::namespaced("work", "echo"),
+                description: String::new(),
+                signature: Some("echo(): string".to_string()),
+                kind: CodeModeToolKind::Function,
+                input_schema: None,
+                input_schema_max_bytes: None,
+                output_schema: None,
+            }],
+        };
+        let initial = CatalogAdmission::prepare(&cache, &request).unwrap();
+        assert!(!initial.reuses_catalog());
+        assert!(CatalogAdmission::prepare(&cache, &request).is_none());
+        let revision = initial.revision();
+        initial.accepted();
+        let hit = CatalogAdmission::prepare(&cache, &request).unwrap();
+        assert!(hit.reuses_catalog());
+        assert_eq!(hit.revision(), revision);
+        hit.accepted();
+
+        request
+            .namespace_instructions
+            .insert("work".into(), "Read only".into());
+        let cancelled = CatalogAdmission::prepare(&cache, &request).unwrap();
+        assert!(!cancelled.reuses_catalog());
+        let abandoned_revision = cancelled.revision();
+        drop(cancelled);
+        request.namespace_instructions.clear();
+        let retry = CatalogAdmission::prepare(&cache, &request).unwrap();
+        assert!(!retry.reuses_catalog());
+        assert!(retry.revision() > abandoned_revision);
+        retry.accepted();
+        request.enabled_tools[0].signature = Some("echo(): number".to_string());
+        assert!(
+            !CatalogAdmission::prepare(&cache, &request)
+                .unwrap()
+                .reuses_catalog()
+        );
+    }
+}

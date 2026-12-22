@@ -35,6 +35,7 @@ async fn start(session: &InProcessCodeModeSession, source: &str) -> RuntimeRespo
             ExecuteRequest {
                 tool_call_id: "bounded-output".to_owned(),
                 enabled_tools: Vec::new(),
+                namespace_instructions: Default::default(),
                 source: source.to_owned(),
                 yield_time_ms: Some(60_000),
                 // These tests isolate collector overflow from the per-observation

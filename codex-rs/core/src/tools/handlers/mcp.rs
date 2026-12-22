@@ -321,14 +321,10 @@ impl CoreToolRuntime for McpHandler {
         code_mode_input_schema_max_bytes: Option<usize>,
     ) -> Option<&[codex_code_mode::ToolDefinition]> {
         let (cached_budget, definitions) = self.code_mode_tool_definitions.get_or_init(|| {
-            let mut definitions = codex_tools::collect_code_mode_tool_definitions(
+            let definitions = codex_tools::collect_code_mode_tool_definitions(
                 std::iter::once(self.definition.spec.as_ref()),
                 code_mode_input_schema_max_bytes,
             );
-            for definition in &mut definitions {
-                definition.input_schema = None;
-                definition.output_schema = None;
-            }
             (code_mode_input_schema_max_bytes, definitions)
         });
         (*cached_budget == code_mode_input_schema_max_bytes).then_some(definitions.as_slice())
@@ -773,6 +769,7 @@ mod tests {
             .cached_code_mode_definitions(/*code_mode_input_schema_max_bytes*/ None)
             .expect("MCP definitions should be cached");
         assert_eq!(first.len(), 1);
+        assert!(first[0].signature.is_some());
         assert!(first[0].input_schema.is_none());
         assert!(first[0].output_schema.is_none());
 

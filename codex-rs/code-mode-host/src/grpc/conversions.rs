@@ -50,6 +50,7 @@ pub(super) fn execute_request(request: proto::ExecuteRequest) -> Result<ExecuteR
     Ok(ExecuteRequest {
         tool_call_id: request.tool_call_id,
         source: request.source,
+        namespace_instructions: request.namespace_instructions,
         enabled_tools: request
             .enabled_tools
             .into_iter()
@@ -74,6 +75,7 @@ fn tool_definition(definition: proto::ToolDefinition) -> Result<ToolDefinition, 
         name: definition.name,
         tool_name: ToolName::new(name.namespace, name.name),
         description: definition.description,
+        signature: definition.signature,
         kind: match proto::ToolKind::try_from(definition.kind) {
             Ok(proto::ToolKind::Function) => CodeModeToolKind::Function,
             Ok(proto::ToolKind::Freeform) => CodeModeToolKind::Freeform,

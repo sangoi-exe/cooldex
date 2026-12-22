@@ -77,7 +77,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
-    /// Returns lazily cached, augmented Code Mode definitions owned by this runtime.
+    /// Returns the runtime's cached Code Mode descriptions and method signatures.
     /// Input and output schemas must be cleared after rendering their declarations.
     /// Return None when the requested schema budget differs from the cached budget.
     fn cached_code_mode_definitions(

@@ -167,6 +167,7 @@ pub struct WireToolDefinition {
     pub name: String,
     pub tool_name: WireToolName,
     pub description: String,
+    pub signature: Option<String>,
     pub kind: WireToolKind,
     pub input_schema: Option<JsonValue>,
     pub output_schema: Option<JsonValue>,
@@ -178,6 +179,7 @@ impl From<ToolDefinition> for WireToolDefinition {
             name: value.name,
             tool_name: value.tool_name.into(),
             description: value.description,
+            signature: value.signature,
             kind: value.kind.into(),
             input_schema: value.input_schema,
             output_schema: value.output_schema,
@@ -191,6 +193,7 @@ impl From<WireToolDefinition> for ToolDefinition {
             name: value.name,
             tool_name: value.tool_name.into(),
             description: value.description,
+            signature: value.signature,
             kind: value.kind.into(),
             input_schema: value.input_schema,
             input_schema_max_bytes: None,
@@ -203,6 +206,11 @@ impl From<WireToolDefinition> for ToolDefinition {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireExecuteRequest {
+    /// A full catalog installs a revision; a revision alone references it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub namespace_instructions: std::collections::HashMap<String, String>,
     pub tool_call_id: String,
     pub enabled_tools: Vec<WireToolDefinition>,
     pub source: String,
@@ -215,7 +223,9 @@ impl TryFrom<ExecuteRequest> for WireExecuteRequest {
 
     fn try_from(value: ExecuteRequest) -> Result<Self, Self::Error> {
         Ok(Self {
+            catalog_revision: None,
             tool_call_id: value.tool_call_id,
+            namespace_instructions: value.namespace_instructions,
             enabled_tools: value.enabled_tools.into_iter().map(Into::into).collect(),
             source: value.source,
             yield_time_ms: value.yield_time_ms,
@@ -230,6 +240,7 @@ impl TryFrom<WireExecuteRequest> for ExecuteRequest {
     fn try_from(value: WireExecuteRequest) -> Result<Self, Self::Error> {
         Ok(Self {
             tool_call_id: value.tool_call_id,
+            namespace_instructions: value.namespace_instructions,
             enabled_tools: value.enabled_tools.into_iter().map(Into::into).collect(),
             source: value.source,
             yield_time_ms: value.yield_time_ms,

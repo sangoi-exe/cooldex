@@ -235,7 +235,15 @@ impl GrpcCodeModeSessionProvider {
             );
         }
 
+        // Merge-safety anchor: every binding must support the complete catalog; never downgrade metadata.
+        if !(opened.supports_catalog_revision
+            && opened.supports_tool_catalog_signature
+            && opened.supports_namespace_instructions)
+        {
+            return Err("gRPC code-mode host does not support structured tool catalogs (revisions, signatures and namespace instructions)".to_string());
+        }
         let inner = Arc::new(SessionInner {
+            catalog: Default::default(),
             id: opened.session_id,
             output_truncation,
             client,
@@ -378,6 +386,7 @@ impl Drop for GrpcCodeModeSession {
 }
 
 pub(super) struct SessionInner {
+    catalog: tokio::sync::Mutex<crate::tool_catalog::Catalog>,
     pub(super) id: String,
     output_truncation: CodeModeOutputTruncation,
     pub(super) client: GrpcClient,

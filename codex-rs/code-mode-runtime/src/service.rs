@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use codex_code_mode_protocol::CellId;
@@ -11,16 +14,19 @@ use codex_code_mode_protocol::CodeModeSessionOptions;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::DEFAULT_EXEC_YIELD_TIME_MS;
+use codex_code_mode_protocol::EnabledToolMetadata;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::ExecuteToPendingOutcome;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::TerminateRequest;
+use codex_code_mode_protocol::ToolDefinition;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::WaitToPendingOutcome;
 use codex_code_mode_protocol::WaitToPendingRequest;
+use codex_code_mode_protocol::normalize_code_mode_identifier;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +42,8 @@ const MIN_YIELD_TIME_FOR_GRACE: Duration = Duration::from_secs(10);
 
 pub struct InProcessCodeModeSession {
     runtime: SessionRuntime,
+    // Merge-safety anchor: catalogs belong to this session, never a process-wide interner.
+    catalog: Mutex<(u64, runtime::ToolCatalog)>,
     options: CodeModeSessionOptions,
 }
 
@@ -62,6 +70,7 @@ impl InProcessCodeModeSession {
     ) -> Self {
         Self {
             runtime: SessionRuntime::new_with_task_failure_handler(task_failure_handler),
+            catalog: Mutex::default(),
             options: CodeModeSessionOptions {
                 cell_execution_limits: CodeModeSessionCellExecutionLimits {
                     max_heap_size_bytes: None,
@@ -72,9 +81,93 @@ impl InProcessCodeModeSession {
         }
     }
 
+    fn runtime_request(
+        &self,
+        request: ExecuteRequest,
+        revision: Option<u64>,
+    ) -> Result<runtime::CreateCellRequest, String> {
+        Ok(runtime::CreateCellRequest {
+            output_truncation: self.options.output_truncation,
+            tool_call_id: request.tool_call_id,
+            enabled_tools: self.resolve_catalog(
+                request.enabled_tools,
+                request.namespace_instructions,
+                revision,
+            )?,
+            source: request.source,
+        })
+    }
+
+    fn resolve_catalog(
+        &self,
+        definitions: Vec<ToolDefinition>,
+        instructions: HashMap<String, String>,
+        revision: Option<u64>,
+    ) -> Result<runtime::ToolCatalog, String> {
+        if revision == Some(0) {
+            return Err("invalid code-mode catalog revision".into());
+        }
+        if let Some(revision) = revision
+            && definitions.is_empty()
+        {
+            let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision != catalog.0 {
+                return Err("unknown code-mode catalog revision".into());
+            }
+            return Ok(Arc::clone(&catalog.1));
+        }
+        let instructions: HashMap<_, Arc<str>> = instructions
+            .into_iter()
+            .map(|(namespace, guidance)| (namespace, Arc::from(guidance)))
+            .collect();
+        let mut tools = Vec::with_capacity(definitions.len());
+        for tool in definitions {
+            let signature = tool
+                .signature
+                .ok_or_else(|| format!("missing code-mode signature for {}", tool.name))?;
+            let namespace_instructions = tool
+                .tool_name
+                .namespace
+                .as_ref()
+                .and_then(|namespace| instructions.get(namespace))
+                .cloned();
+            tools.push(EnabledToolMetadata {
+                global_name: normalize_code_mode_identifier(&tool.name),
+                tool_name: tool.tool_name,
+                description: tool.description,
+                namespace_instructions,
+                signature,
+                kind: tool.kind,
+            });
+        }
+        let tools: runtime::ToolCatalog = tools.into();
+        if let Some(revision) = revision {
+            let mut catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+            if revision > catalog.0 {
+                *catalog = (revision, Arc::clone(&tools));
+            } else if revision == catalog.0 && tools != catalog.1 {
+                return Err("conflicting code-mode catalog revision".into());
+            }
+            // Late full requests run with their own snapshot without rolling back the session.
+        }
+        Ok(tools)
+    }
+
     pub async fn execute(
         &self,
         request: ExecuteRequest,
+        delegate: Arc<dyn CodeModeSessionDelegate>,
+        preempt: Option<CancellationToken>,
+    ) -> Result<StartedCell, String> {
+        self.execute_with_catalog(request, /*catalog_revision*/ None, delegate, preempt)
+            .await
+    }
+
+    /// A full catalog installs a session-local revision; references capture its immutable snapshot.
+    pub async fn execute_with_catalog(
+        &self,
+        request: ExecuteRequest,
+        catalog_revision: Option<u64>,
         delegate: Arc<dyn CodeModeSessionDelegate>,
         preempt: Option<CancellationToken>,
     ) -> Result<StartedCell, String> {
@@ -84,7 +177,7 @@ impl InProcessCodeModeSession {
         let started = self
             .runtime
             .execute(
-                runtime_request(request, self.options.output_truncation),
+                self.runtime_request(request, catalog_revision)?,
                 runtime::ObserveMode::YieldAfter(self.resolve_yield_timeout(yield_time_ms))
                     .with_yield_signal(preempt.unwrap_or_default()),
                 Arc::new(ProtocolDelegate { delegate }),
@@ -121,7 +214,7 @@ impl InProcessCodeModeSession {
         let started = self
             .runtime
             .execute(
-                runtime_request(request, self.options.output_truncation),
+                self.runtime_request(request, /*revision*/ None)?,
                 runtime::ObserveMode::PendingFrontier,
                 Arc::new(ProtocolDelegate { delegate }),
             )
@@ -372,33 +465,6 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
 
     fn cell_closed(&self, cell_id: &runtime::CellId) {
         self.delegate.cell_closed(&protocol_cell_id(cell_id));
-    }
-}
-
-fn runtime_request(
-    request: ExecuteRequest,
-    output_truncation: CodeModeOutputTruncation,
-) -> runtime::CreateCellRequest {
-    runtime::CreateCellRequest {
-        output_truncation,
-        tool_call_id: request.tool_call_id,
-        enabled_tools: request
-            .enabled_tools
-            .into_iter()
-            .map(|definition| runtime::ToolDefinition {
-                name: definition.name,
-                tool_name: runtime::ToolName {
-                    name: definition.tool_name.name,
-                    namespace: definition.tool_name.namespace,
-                },
-                description: definition.description,
-                kind: match definition.kind {
-                    CodeModeToolKind::Function => runtime::ToolKind::Function,
-                    CodeModeToolKind::Freeform => runtime::ToolKind::Freeform,
-                },
-            })
-            .collect(),
-        source: request.source,
     }
 }
 

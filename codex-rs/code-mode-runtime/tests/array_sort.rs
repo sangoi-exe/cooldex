@@ -19,6 +19,7 @@ async fn array_sort_preserves_element_kinds_after_comparator_mutation() {
             ExecuteRequest {
                 tool_call_id: "call_1".to_string(),
                 enabled_tools: Vec::new(),
+                namespace_instructions: Default::default(),
                 source: r#"
 function sortTopTier(values) {
     return values.sort(() => {

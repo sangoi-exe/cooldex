@@ -1,6 +1,6 @@
 use super::augment_tool_spec_for_code_mode as augment_tool_spec_with_budget;
 use super::code_mode_name_for_tool_name;
-use super::tool_spec_to_code_mode_tool_definition;
+use super::collect_code_mode_tool_definitions;
 use crate::AdditionalProperties;
 use crate::FreeformTool;
 use crate::FreeformToolFormat;
@@ -168,7 +168,7 @@ fn augment_tool_spec_for_code_mode_preserves_exec_tool_description() {
 }
 
 #[test]
-fn tool_spec_to_code_mode_tool_definition_returns_augmented_nested_tools() {
+fn catalog_separates_freeform_signatures_from_prose() {
     let spec = ToolSpec::Freeform(FreeformTool {
         name: "apply_patch".to_string(),
         description: "Apply a patch".to_string(),
@@ -181,27 +181,22 @@ fn tool_spec_to_code_mode_tool_definition_returns_augmented_nested_tools() {
     });
 
     assert_eq!(
-        tool_spec_to_code_mode_tool_definition(&spec),
-        Some(codex_code_mode::ToolDefinition {
+        collect_code_mode_tool_definitions([&spec], None),
+        vec![codex_code_mode::ToolDefinition {
             name: "apply_patch".to_string(),
             tool_name: ToolName::plain("apply_patch"),
-            description: r#"Apply a patch
-
-exec tool declaration:
-```ts
-declare const tools: { apply_patch(input: string): Promise<unknown>; };
-```"#
-                .to_string(),
+            description: "Apply a patch".to_string(),
+            signature: Some("apply_patch(input: string): Promise<unknown>;".to_string()),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
             input_schema_max_bytes: None,
             output_schema: None,
-        })
+        }]
     );
 }
 
 #[test]
-fn tool_spec_to_code_mode_tool_definition_supports_namespaced_custom_tools() {
+fn catalog_uses_the_namespaced_custom_tool_signature() {
     let spec = ToolSpec::Namespace(ResponsesApiNamespace {
         name: "editor".to_string(),
         description: "Editing tools".to_string(),
@@ -218,28 +213,23 @@ fn tool_spec_to_code_mode_tool_definition_supports_namespaced_custom_tools() {
     });
 
     assert_eq!(
-        tool_spec_to_code_mode_tool_definition(&spec),
-        Some(codex_code_mode::ToolDefinition {
+        collect_code_mode_tool_definitions([&spec], None),
+        vec![codex_code_mode::ToolDefinition {
             name: "editor__apply_patch".to_string(),
             tool_name: ToolName::namespaced("editor", "apply_patch"),
-            description: r#"Apply a patch
-
-exec tool declaration:
-```ts
-declare const tools: { editor__apply_patch(input: string): Promise<unknown>; };
-```"#
-                .to_string(),
+            description: "Apply a patch".to_string(),
+            signature: Some("editor__apply_patch(input: string): Promise<unknown>;".to_string()),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
             input_schema_max_bytes: None,
             output_schema: None,
-        })
+        }]
     );
 }
 
 #[test]
 fn tool_search_spec_converts_to_a_callable_code_mode_definition() {
-    let definition = tool_spec_to_code_mode_tool_definition(&ToolSpec::ToolSearch {
+    let spec = ToolSpec::ToolSearch {
         execution: "client".to_string(),
         description: "Native tool discovery".to_string(),
         parameters: JsonSchema::object(
@@ -250,32 +240,18 @@ fn tool_search_spec_converts_to_a_callable_code_mode_definition() {
             Some(vec!["query".to_string()]),
             Some(AdditionalProperties::Boolean(false)),
         ),
-    })
-    .expect("tool search should be callable from Code Mode");
-    assert_eq!(
-        (
-            &definition.name,
-            &definition.tool_name,
-            &definition.input_schema,
-            definition.input_schema_max_bytes,
-        ),
-        (
-            &"tool_search".to_string(),
-            &ToolName::plain("tool_search"),
-            &Some(json!({
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" },
-                },
-                "required": ["query"],
-                "additionalProperties": false,
-            })),
-            Some(codex_code_mode::DEFAULT_INPUT_SCHEMA_MAX_BYTES),
-        ),
-    );
+    };
+    let definitions = collect_code_mode_tool_definitions([&spec], None);
+    let [definition] = definitions.as_slice() else {
+        panic!("tool search should be callable from Code Mode");
+    };
+    assert_eq!(definition.name, "tool_search");
+    assert_eq!(definition.tool_name, ToolName::plain("tool_search"));
     assert!(
         definition
-            .description
+            .signature
+            .as_deref()
+            .expect("tool search signature")
             .contains("tool_search(args: { query: string; })")
     );
     assert!(

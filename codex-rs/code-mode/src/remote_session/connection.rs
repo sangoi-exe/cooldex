@@ -14,7 +14,6 @@ use codex_code_mode_protocol::CodeModeOutputTruncation;
 use codex_code_mode_protocol::CodeModeSessionCellExecutionLimits;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::CodeModeSessionOptions;
-use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::TerminateRequest;
 use codex_code_mode_protocol::WaitOutcome;
@@ -32,6 +31,7 @@ use codex_code_mode_protocol::host::ProtocolVersion;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::SESSION_RESOURCE_LIMITS_CAPABILITY;
 use codex_code_mode_protocol::host::SupportedProtocolVersions;
+use codex_code_mode_protocol::host::WireExecuteRequest;
 use codex_code_mode_protocol::host::YIELD_OBSERVATION_CAPABILITY;
 use codex_protocol::shell_environment::scrub_non_inheritable_env_vars;
 use tokio::io::AsyncBufReadExt;
@@ -221,10 +221,12 @@ impl Connection {
                 output_capability,
             ])
             .map_err(|error| error.to_string())?;
+            let catalog = Capability::new(codex_code_mode_protocol::host::TOOL_CATALOG_CAPABILITY)
+                .map_err(|error| error.to_string())?;
             let hello = ClientHello::new(
                 SupportedProtocolVersions::try_new([ProtocolVersion::V1])
                     .map_err(|err| err.to_string())?,
-                CapabilitySet::empty(),
+                CapabilitySet::try_new([catalog.clone()]).map_err(|error| error.to_string())?,
                 optional_capabilities,
             )
             .map_err(|err| err.to_string())?;
@@ -240,6 +242,11 @@ impl Connection {
                 Some(HostToClient::HostHello(hello))
                     if hello.selected_version() == ProtocolVersion::V1 =>
                 {
+                    if !hello.capabilities().contains(&catalog) {
+                        return Err(
+                            "code-mode host did not negotiate structured-tool-catalog".to_string()
+                        );
+                    }
                     Ok(hello.capabilities().clone())
                 }
                 Some(HostToClient::HandshakeRejected { reason }) => {
@@ -386,7 +393,7 @@ impl Connection {
     pub(super) async fn execute(
         &self,
         session: RemoteSession,
-        request: ExecuteRequest,
+        request: WireExecuteRequest,
         delegate: Arc<dyn CodeModeSessionDelegate>,
         yield_signal: Option<CancellationToken>,
     ) -> Result<StartedCell, String> {

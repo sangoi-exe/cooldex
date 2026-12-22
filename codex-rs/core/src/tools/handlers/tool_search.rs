@@ -27,7 +27,6 @@ use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSpec;
 use codex_tools::coalesce_loadable_tool_specs;
 use serde::Serialize;
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -322,9 +321,10 @@ impl ToolSearchHandler {
                 let Some(tool) = router.registered_tool(tool_name) else {
                     continue;
                 };
+                let spec = tool.spec();
                 let definitions = prepare_code_mode_tool_definitions(
                     tool.cached_runtime().map(Arc::as_ref),
-                    || Cow::Owned(Arc::unwrap_or_clone(tool.spec())),
+                    &spec,
                     code_mode_input_schema_max_bytes,
                 );
                 let Some(definition) = definitions.iter().find(|definition| {
@@ -332,7 +332,19 @@ impl ToolSearchHandler {
                 }) else {
                     continue;
                 };
+                // Ranked results stand alone, unlike catalog entries in a live V8 cell.
+                let signature = definition.signature.as_deref().ok_or_else(|| {
+                    FunctionCallError::Fatal(format!("missing Code Mode signature for {name}"))
+                })?;
                 let mut description = definition.description.clone();
+                if let ToolSpec::Namespace(namespace) = spec.as_ref()
+                    && !namespace.description.trim().is_empty()
+                {
+                    description.push_str("\n\n");
+                    description.push_str(namespace.description.trim());
+                }
+                let mut description =
+                    codex_code_mode::render_description_with_signature(&description, signature);
                 indirect_prefixes
                     .apply_code_mode_description(&definition.tool_name, &mut description);
                 tools.push(CodeModeSearchResult { name, description });

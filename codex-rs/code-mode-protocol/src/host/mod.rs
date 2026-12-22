@@ -15,6 +15,8 @@ pub const MAX_PENDING_DELEGATE_CALLS: usize = 1_024;
 /// Stdio connection support for the optional `session/open.outputTruncation` field.
 /// Each session selects its own setting after the connection hello.
 pub const BOUNDED_OUTPUT_CAPABILITY: &str = "bounded-output-v1";
+/// Session catalog revisions with structured signatures and namespace guidance.
+pub const TOOL_CATALOG_CAPABILITY: &str = "structured-tool-catalog";
 /// Maximum aggregate text bytes retained per server-truncated observation.
 pub const BOUNDED_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 

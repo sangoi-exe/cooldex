@@ -48,6 +48,7 @@ async fn missing_invocation_completion_racing_cancellation_preserves_session() {
 
 fn session(client: GrpcClient) -> Arc<SessionInner> {
     Arc::new(SessionInner {
+        catalog: Default::default(),
         id: "session".to_string(),
         output_truncation: CodeModeOutputTruncation::Client,
         client: client.clone(),

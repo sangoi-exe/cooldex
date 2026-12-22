@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::callbacks::audio_callback;
 use super::callbacks::clear_timeout_callback;
 use super::callbacks::exit_callback;
@@ -83,6 +85,10 @@ fn build_all_tools_value<'s>(
     let description_key = v8::String::new(scope, "description")
         .ok_or_else(|| "failed to allocate ALL_TOOLS description key".to_string())?;
 
+    // Merge-safety anchor: signatures are required metadata, never parsed out of descriptions.
+    let signature_key = v8::String::new(scope, "signature")
+        .ok_or_else(|| "failed to allocate ALL_TOOLS signature key".to_string())?;
+    let mut instructions = HashMap::new();
     for (index, tool) in enabled_tools.iter().enumerate() {
         let item = v8::Object::new(scope);
         let name = v8::String::new(scope, &tool.global_name)
@@ -90,11 +96,31 @@ fn build_all_tools_value<'s>(
         let description = v8::String::new(scope, &tool.description)
             .ok_or_else(|| "failed to allocate ALL_TOOLS description".to_string())?;
 
+        let description = if let (Some(namespace), Some(guidance)) = (
+            tool.tool_name.namespace.as_deref(),
+            tool.namespace_instructions.as_deref(),
+        ) {
+            let suffix = *instructions
+                .entry(namespace)
+                .or_insert_with(|| v8::String::new(scope, &format!("\n\n{guidance}")));
+            let suffix =
+                suffix.ok_or_else(|| "failed to allocate namespace instructions".to_string())?;
+            v8::String::concat(scope, description, suffix)
+                .ok_or_else(|| "failed to append namespace instructions".to_string())?
+        } else {
+            description
+        };
+        let signature = v8::String::new(scope, &tool.signature)
+            .ok_or_else(|| "failed to allocate ALL_TOOLS signature".to_string())?;
+
         if item.set(scope, name_key.into(), name.into()) != Some(true) {
             return Err("failed to set ALL_TOOLS name".to_string());
         }
         if item.set(scope, description_key.into(), description.into()) != Some(true) {
             return Err("failed to set ALL_TOOLS description".to_string());
+        }
+        if item.set(scope, signature_key.into(), signature.into()) != Some(true) {
+            return Err("failed to set ALL_TOOLS signature".to_string());
         }
         if array.set_index(scope, index as u32, item.into()) != Some(true) {
             return Err("failed to append ALL_TOOLS metadata".to_string());

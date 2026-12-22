@@ -15,6 +15,59 @@ fn mcp_tool(name: &str, description: &str, input_schema: serde_json::Value) -> r
 }
 
 #[test]
+fn code_mode_omits_only_inferred_types_after_mcp_compaction() {
+    let input_schema = serde_json::json!({
+        "type": "object",
+        "description": "guidance".repeat(200),
+        "properties": {
+            "a/b~": {
+                "anyOf": [{"type": "object"}, {"type": "null"}],
+                "allOf": [{"properties": {"id": {"type": "string"}}}]
+            }
+        }
+    });
+    let tool = mcp_tool("lookup", "Lookup", input_schema);
+    let parsed = super::parse_mcp_tool_with_schema_max_bytes(&tool, 512).expect("compact input");
+    let code_mode = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "a/b~": {
+                "anyOf": [{"type": "object", "properties": {}}, {"type": "null"}],
+                "allOf": [{"properties": {"id": {"type": "string"}}}]
+            }
+        }
+    });
+    let mut direct = code_mode.clone();
+    direct["properties"]["a/b~"]["allOf"][0]["type"] = serde_json::json!("object");
+    assert_eq!(parsed.input_schema.to_code_mode_value(), code_mode);
+    assert_eq!(serde_json::to_value(&parsed.input_schema).unwrap(), direct);
+}
+
+#[test]
+fn code_mode_does_not_intersect_numeric_items_with_the_responses_string_default() {
+    let mut wire = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "values": {
+                "oneOf": [{"type": "null"}, {"type": "array"}],
+                "items": {"type": "number"}
+            },
+            "labels": {"type": "array", "items": {"type": "string"}}
+        }
+    });
+    let tool = mcp_tool("plot", "Plot", wire.clone());
+    let parsed = parse_mcp_tool(&tool).expect("parse MCP input");
+    wire["properties"]["values"]["oneOf"][1]["items"] = serde_json::json!({"type": "string"});
+    assert_eq!(serde_json::to_value(&parsed.input_schema).unwrap(), wire);
+    assert_eq!(
+        codex_code_mode::render_json_schema_to_typescript(
+            &parsed.input_schema.to_code_mode_value()
+        ),
+        "{ labels?: Array<string>; values?: null | Array<number> & Array<unknown>; }"
+    );
+}
+
+#[test]
 fn mcp_schema_max_bytes_uses_the_utf8_compaction_threshold() {
     let input_schema = serde_json::json!({
         "type": "object",

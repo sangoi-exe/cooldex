@@ -25,6 +25,7 @@ impl TopLevelToolsState {
         Ok(Self {
             messages,
             declarations: Arc::new(ToolDeclarations::new(Arc::from([]), definitions)?),
+            exec_definitions: None,
             metrics,
         })
     }
@@ -102,6 +103,170 @@ fn item(tools: Vec<Value>) -> ResponseItem {
 
 fn namespace(name: &str, tools: Vec<Value>) -> Value {
     json!({"type": "namespace", "name": name, "description": "Tools.", "tools": tools})
+}
+
+fn exec_state(description: &str, helpers: &str, entries: &[(&str, &str)]) -> TopLevelToolsState {
+    let mut state = TopLevelToolsState::new(
+        Default::default(),
+        vec![namespace(
+            "functions",
+            vec![
+                json!({"type": "custom", "name": "exec", "description": description}),
+                declaration("wait"),
+            ],
+        )],
+        None,
+    )
+    .unwrap();
+    state.exec_definitions = Some(Arc::new(ExecDefinitions {
+        helper_signatures: helpers.to_string(),
+        entries: entries
+            .iter()
+            .map(|&(key, description)| codex_code_mode::ExecDefinition {
+                key: key.to_string(),
+                description: description.to_string(),
+            })
+            .collect(),
+    }));
+    state
+}
+
+#[test]
+fn exec_updates_append_complete_changed_entries_and_withdraw_old_documentation() {
+    use PreviousSectionState::Absent;
+    use PreviousSectionState::Known;
+
+    let stable = ("Tool: tools.stable", "Unchanged documentation");
+    let original = exec_state(
+        "Original catalog",
+        "helpers",
+        &[
+            stable,
+            ("Tool: tools.read", "Old definition"),
+            ("Tool: tools.retired", "Obsolete"),
+            ("Namespace instructions: files", "Old guidance"),
+        ],
+    );
+    let (snapshot, updates) = original.render_diff(Absent);
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![item(original.declarations.definitions.clone())]
+    );
+    let updated = exec_state(
+        "New catalog",
+        "helpers",
+        &[
+            stable,
+            ("Tool: tools.read", "New definition\nFull signature"),
+            ("Tool: tools.create", "Added definition"),
+        ],
+    );
+    let (snapshot, updates) = updated.render_diff(Known(&snapshot.unwrap()));
+    let items = merge_world_state_updates(updates);
+    let [update, withdrawal] = items.as_slice() else {
+        panic!("expected only a changed batch and a withdrawal: {items:?}");
+    };
+    let ResponseItem::Message { role, content, .. } = update else {
+        panic!("expected a developer update");
+    };
+    assert_eq!(role, "developer");
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        panic!("expected a single batch");
+    };
+    assert_eq!(
+        text.split_once("## Namespace: functions\n").unwrap().1,
+        "New definition\nFull signature\n\nAdded definition"
+    );
+    assert_eq!(
+        update,
+        &ContextualUserFragment::into(IncrementalToolsHint(text.clone()))
+    );
+    assert_eq!(
+        withdrawal,
+        &ContextualUserFragment::into(RemovedTools::exec(vec![
+            "Namespace instructions: files".to_string(),
+            "Tool: tools.retired".to_string(),
+        ]))
+    );
+    let persisted = serde_json::to_value(snapshot.unwrap()).unwrap();
+    let restored = serde_json::from_value(persisted).unwrap();
+    assert!(updated.render_diff(Known(&restored)).1.is_empty());
+}
+
+#[test]
+fn only_the_custom_default_namespace_exec_tracks_entries() {
+    let mut state = exec_state("Unadvertised", "helpers", &[("Tool: tools.read", "Read")]);
+    let functions = namespace("functions", vec![declaration("exec")]);
+    let other = namespace("other", vec![json!({"type":"custom", "name":"exec"})]);
+    let declarations = vec![functions, other];
+    state.declarations =
+        Arc::new(ToolDeclarations::new(Arc::from([]), declarations.clone()).unwrap());
+    let (snapshot, updates) = state.render_diff(PreviousSectionState::Absent);
+    assert_eq!(merge_world_state_updates(updates), vec![item(declarations)]);
+    assert!(matches!(snapshot, Some(TopLevelToolsSnapshot::WithExec {
+        exec,
+        exec_helpers: None,
+        ..
+    }) if exec.is_empty()));
+}
+
+#[test]
+fn exec_seeds_matching_flat_state_and_resends_after_helper_or_visibility_changes() {
+    use PreviousSectionState::Absent;
+    use PreviousSectionState::Known;
+
+    let mut current = exec_state("Complete", "original", &[("Tool: tools.read", "Read")]);
+    let definitions = current.exec_definitions.take();
+    let flat = current.render_diff(Absent).0.unwrap();
+    current.exec_definitions = definitions;
+    let (snapshot, updates) = current.render_diff(Known(&flat));
+    assert!(updates.is_empty());
+    let changed = exec_state(
+        "Changed helpers",
+        "changed",
+        &[("Tool: tools.read", "Read")],
+    );
+    let (snapshot, updates) = changed.render_diff(Known(&snapshot.unwrap()));
+    let full_exec = |description: &str| {
+        item(vec![namespace(
+            "functions",
+            vec![json!({"type":"custom", "name":"exec", "description":description})],
+        )])
+    };
+    let hint = ContextualUserFragment::into(IncrementalToolsHint(
+        ResolvedIncrementalToolMessages::default().tool_update_hint,
+    ));
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![hint.clone(), full_exec("Changed helpers")]
+    );
+
+    let mut hidden = exec_state("Hidden", "changed", &[]);
+    hidden.declarations = Arc::new(
+        ToolDeclarations::new(
+            Arc::from([]),
+            vec![namespace("functions", vec![declaration("wait")])],
+        )
+        .unwrap(),
+    );
+    let (snapshot, updates) = hidden.render_diff(Known(&snapshot.unwrap()));
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![ContextualUserFragment::into(RemovedTools {
+            tools: vec!["functions.exec".to_string()],
+            ..Default::default()
+        })]
+    );
+    let restored = exec_state("Restored", "changed", &[]);
+    let (_, updates) = restored.render_diff(Known(&snapshot.unwrap()));
+    assert_eq!(
+        merge_world_state_updates(updates),
+        vec![
+            hint,
+            full_exec("Restored"),
+            ContextualUserFragment::into(RemovedTools::exec(vec!["Tool: tools.read".to_string()])),
+        ]
+    );
 }
 
 #[test]
@@ -349,8 +514,11 @@ fn initial_catalog_preserves_order_and_unchanged_catalog_emits_nothing() {
         vec![item(definitions.clone())]
     );
     let snapshot = snapshot.unwrap();
+    let TopLevelToolsSnapshot::ToolsOnly(tools) = &snapshot else {
+        panic!("expected a flat tool catalog");
+    };
     assert_eq!(
-        snapshot.keys().map(String::as_str).collect::<Vec<_>>(),
+        tools.keys().map(String::as_str).collect::<Vec<_>>(),
         vec!["alpha", "alpha.lookup", "zebra", "zebra.lookup"]
     );
     let (unchanged_snapshot, updates) = state.render_diff(PreviousSectionState::Known(&snapshot));
@@ -392,7 +560,10 @@ fn empty_catalog_is_persisted_and_can_add_tools_again() {
     )
     .unwrap();
     let (snapshot, updates) = empty.render_diff(PreviousSectionState::Known(&previous));
-    assert_eq!(snapshot, Some(BTreeMap::new()));
+    assert_eq!(
+        snapshot,
+        Some(TopLevelToolsSnapshot::ToolsOnly(BTreeMap::new()))
+    );
     assert_eq!(
         merge_world_state_updates(updates),
         vec![ContextualUserFragment::into(RemovedTools {

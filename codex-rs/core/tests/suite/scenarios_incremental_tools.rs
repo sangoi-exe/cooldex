@@ -396,6 +396,152 @@ async fn incremental_tools_append_changed_catalog_without_rewriting_history(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_exec_updates_keep_the_prefix_until_compaction() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_wine_exec!(Ok(()), "requires a Windows test_stdio_server fixture");
+    let server = responses::start_mock_server().await;
+    let command = remote_aware_stdio_server_bin()?;
+    let environment_id = remote_aware_environment_id();
+    let server_config = |tools: &[&str], instructions: &str| {
+        serde_json::from_value(json!({
+            "command": command,
+            "environment_id": environment_id,
+            "env": {"MCP_TEST_SERVER_INSTRUCTIONS": instructions},
+            "enabled_tools": tools,
+            "default_tools_approval_mode": "approve",
+            "required": true,
+        }))
+    };
+    let original = "Original echo instructions.";
+    let updated = "Echo durations are milliseconds.";
+    let initial = server_config(&["echo"], original)?;
+    let test = test_codex()
+        .with_model_info_override("gpt-5.4", |model| {
+            model.use_responses_lite = true;
+            model.supports_search_tool = false;
+            model.tool_mode = Some(ToolMode::CodeModeOnly);
+        })
+        .with_config(move |config| {
+            config
+                .features
+                .enable(Feature::IncrementalTools)
+                .expect("enable incremental tools");
+            config
+                .mcp_servers
+                .set(std::collections::HashMap::from([(
+                    "echo_service".into(),
+                    initial,
+                )]))
+                .expect("set MCP fixture");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    wait_for_mcp_server(&test.codex, "echo_service").await?;
+    let mut replies = (1..=5)
+        .map(|index| responses::sse(vec![responses::ev_completed(&format!("resp-{index}"))]))
+        .collect::<Vec<_>>();
+    replies.push(responses::sse(vec![
+        json!({"type": "response.output_item.done", "item": {"type": "compaction", "encrypted_content": "EXEC_CHECKPOINT"}}),
+        responses::ev_completed("compact"),
+    ]));
+    replies.push(responses::sse(vec![responses::ev_completed("restored")]));
+    let mock = responses::mount_sse_sequence(&server, replies).await;
+    test.submit_text_turn("Begin with echo.").await?;
+    for (tools, instructions, prompt) in [
+        (vec!["echo", "cwd"], original, "Add a tool."),
+        (vec!["echo", "cwd"], updated, "Change the guidance."),
+        (vec!["echo"], updated, "Remove a tool."),
+    ] {
+        let current = test.codex.config().await;
+        let mut next = current.as_ref().clone();
+        next.mcp_servers.set(std::collections::HashMap::from([(
+            "echo_service".into(),
+            server_config(&tools, instructions)?,
+        )]))?;
+        let _ = test.codex.refresh_mcp_config(current, next).await;
+        test.codex
+            .call_mcp_tool(
+                "echo_service",
+                "echo",
+                Some(json!({"message": "ready"})),
+                /*meta*/ None,
+            )
+            .await?;
+        test.submit_text_turn(prompt).await?;
+    }
+    test.submit_text_turn("Keep the same catalog.").await?;
+    test.codex.submit(Op::Compact).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    test.submit_text_turn("Continue after compaction.").await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 7);
+    let mut previous = Vec::new();
+    for (index, request) in requests.iter().enumerate() {
+        let input = request.input();
+        if index == 6 {
+            previous.clear();
+        }
+        assert!(
+            input.starts_with(&previous),
+            "request {index} rewrote history"
+        );
+        let suffix = &input[previous.len()..];
+        let declarations = suffix
+            .iter()
+            .filter(|item| item["type"] == "additional_tools")
+            .filter_map(|item| responses::namespace_child_tool(item, "functions", "exec"))
+            .collect::<Vec<_>>();
+        if matches!(index, 0 | 6) {
+            let [exec] = declarations.as_slice() else {
+                panic!("expected one full exec declaration at request {index}");
+            };
+            let description = exec["description"].as_str().expect("exec description");
+            assert!(description.contains("mcp__echo_service__echo(args:"));
+            assert!(description.contains(if index == 0 { original } else { updated }));
+            assert!(!description.contains("mcp__echo_service__cwd"));
+        } else {
+            assert!(
+                declarations.is_empty(),
+                "unexpected full exec update at request {index}"
+            );
+            let changes = suffix
+                .iter()
+                .filter(|item| item["type"] == "message" && item["role"] == "developer")
+                .filter_map(|item| item["content"][0]["text"].as_str())
+                .filter(|text| text.contains("mcp__echo_service") || text.contains(updated))
+                .collect::<Vec<_>>();
+            match index {
+                1 => {
+                    assert_eq!(changes.len(), 1);
+                    assert!(changes[0].contains("mcp__echo_service__cwd("));
+                    assert!(!changes[0].contains("mcp__echo_service__echo("));
+                }
+                2 => {
+                    assert_eq!(changes.len(), 1);
+                    assert!(changes[0].contains(updated));
+                    assert!(!changes[0].contains("mcp__echo_service__echo("));
+                    assert!(!changes[0].contains("mcp__echo_service__cwd("));
+                }
+                3 => {
+                    assert_eq!(changes.len(), 1);
+                    assert!(changes[0].contains("- Tool: tools.mcp__echo_service__cwd"));
+                }
+                _ => assert!(
+                    changes.is_empty(),
+                    "repeated catalog changes at request {index}"
+                ),
+            }
+        }
+        previous = input;
+    }
+    Ok(())
+}
+
 #[test_case(false; "bundled")]
 #[test_case(true; "catalog_messages")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

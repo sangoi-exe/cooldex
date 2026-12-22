@@ -78,6 +78,8 @@ where
 fn execute_request() -> WireExecuteRequest {
     WireExecuteRequest {
         tool_call_id: "call-1".to_string(),
+        catalog_revision: None,
+        namespace_instructions: [("mcp__sample__".to_string(), "Sample tools".to_string())].into(),
         enabled_tools: vec![
             WireToolDefinition {
                 name: "function_tool".to_string(),
@@ -86,6 +88,7 @@ fn execute_request() -> WireExecuteRequest {
                     namespace: None,
                 },
                 description: "function tool".to_string(),
+                signature: Some("function_tool(args: object): unknown".to_string()),
                 kind: WireToolKind::Function,
                 input_schema: Some(json!({ "type": "object" })),
                 output_schema: None,
@@ -97,6 +100,7 @@ fn execute_request() -> WireExecuteRequest {
                     namespace: Some("mcp__sample__".to_string()),
                 },
                 description: "freeform tool".to_string(),
+                signature: Some("freeform_tool(args: object): unknown".to_string()),
                 kind: WireToolKind::Freeform,
                 input_schema: None,
                 output_schema: Some(json!({ "type": "string" })),
@@ -299,7 +303,8 @@ fn session_cell_execution_limits_reject_heap_sizes_that_exceed_usize() {
 
 #[test]
 fn client_to_host_v1_variants_are_pinned() {
-    let execute_request = execute_request();
+    let mut execute_request = execute_request();
+    execute_request.catalog_revision = Some(7);
     for (id, request, encoded_request) in [
         (
             request_id(/*value*/ 1),
@@ -334,11 +339,14 @@ fn client_to_host_v1_variants_are_pinned() {
                 "sessionId": "session-1",
                 "request": {
                     "tool_call_id": "call-1",
+                    "catalog_revision": 7,
+                    "namespace_instructions": {"mcp__sample__": "Sample tools"},
                     "enabled_tools": [
                         {
                             "name": "function_tool",
                             "tool_name": { "name": "function_tool", "namespace": null },
                             "description": "function tool",
+                            "signature": "function_tool(args: object): unknown",
                             "kind": "function",
                             "input_schema": { "type": "object" },
                             "output_schema": null,
@@ -350,6 +358,7 @@ fn client_to_host_v1_variants_are_pinned() {
                                 "namespace": "mcp__sample__",
                             },
                             "description": "freeform tool",
+                            "signature": "freeform_tool(args: object): unknown",
                             "kind": "freeform",
                             "input_schema": null,
                             "output_schema": { "type": "string" },

@@ -211,12 +211,14 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
         panic!("imagegen should produce one code-mode declaration");
     };
     let (_, return_type) = definition
-        .description
+        .signature
+        .as_deref()
+        .expect("imagegen signature")
         .rsplit_once("): Promise<")
         .expect("imagegen declaration should return a promise");
     assert_eq!(
         return_type,
-        "{ image_url: string; output_hint?: string; }>; };\n```"
+        "{ image_url: string; output_hint?: string; }>;"
     );
 }
 

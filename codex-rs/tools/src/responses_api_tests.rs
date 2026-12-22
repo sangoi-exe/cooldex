@@ -208,11 +208,21 @@ fn legacy_mcp_tool_accepts_oversized_schema() {
             server_limit,
         )
         .expect("legacy MCP conversion must preserve existing acceptance");
-        let definition =
-            crate::tool_spec_to_code_mode_tool_definition(&crate::ToolSpec::Function(tool))
-                .expect("Code Mode tool");
+        let definitions = crate::collect_code_mode_tool_definitions(
+            [&crate::ToolSpec::Function(tool)],
+            /*code_mode_input_schema_max_bytes*/ None,
+        );
+        let [definition] = definitions.as_slice() else {
+            panic!("expected the single Code Mode tool");
+        };
         assert_eq!(definition.input_schema_max_bytes, Some(expected_limit));
-        assert!(definition.description.contains(expected_type));
+        assert!(
+            definition
+                .signature
+                .as_deref()
+                .unwrap()
+                .contains(expected_type)
+        );
     }
 }
 

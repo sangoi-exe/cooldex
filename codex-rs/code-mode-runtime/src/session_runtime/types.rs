@@ -1,7 +1,9 @@
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
+use codex_code_mode_protocol::EnabledToolMetadata;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
@@ -79,22 +81,17 @@ pub(crate) enum CellEvent {
     },
 }
 
+// Merge-safety anchor: one shared slice per admitted catalog, not one allocation per tool.
+pub(crate) type ToolCatalog = Arc<[EnabledToolMetadata]>;
+
 /// Transport-neutral input for creating a cell.
 ///
 /// The owning session assigns the cell ID when it admits the request.
 pub(crate) struct CreateCellRequest {
     pub(crate) output_truncation: codex_code_mode_protocol::CodeModeOutputTruncation,
     pub(crate) tool_call_id: String,
-    pub(crate) enabled_tools: Vec<ToolDefinition>,
+    pub(crate) enabled_tools: ToolCatalog,
     pub(crate) source: String,
-}
-
-/// Tool metadata exposed to code running inside a cell.
-pub(crate) struct ToolDefinition {
-    pub(crate) name: String,
-    pub(crate) tool_name: ToolName,
-    pub(crate) description: String,
-    pub(crate) kind: ToolKind,
 }
 
 /// A tool name with an optional namespace.

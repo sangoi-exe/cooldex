@@ -95,6 +95,7 @@ impl CodeModeSessionDelegate for BlockingNotificationDelegate {
 fn request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call-1".to_string(),
+        namespace_instructions: Default::default(),
         enabled_tools: Vec::new(),
         source: source.to_string(),
         yield_time_ms: Some(/*value*/ 5_000),

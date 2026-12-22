@@ -36,6 +36,7 @@ async fn execute(
                 ExecuteRequest {
                     tool_call_id: "call-1".to_string(),
                     enabled_tools: Vec::new(),
+                    namespace_instructions: Default::default(),
                     source: source.to_string(),
                     yield_time_ms: Some(/*value*/ 5_000),
                     max_output_tokens: Some(/*value*/ 1_000),

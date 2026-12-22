@@ -195,6 +195,7 @@ impl Session {
             world_state.add_section(TopLevelToolsState::for_specs(
                 model_messages.incremental_tools(),
                 step_context.tool_router.model_visible_specs(),
+                step_context.tool_router.exec_definitions(),
                 &turn_context.extension_data,
                 Arc::clone(&extension_metrics),
             )?);

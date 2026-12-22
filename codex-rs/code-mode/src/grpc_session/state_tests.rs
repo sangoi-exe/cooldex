@@ -15,6 +15,8 @@ fn request(execution_id: &str) -> grpc::ExecuteRequest {
         execution_id: execution_id.to_string(),
         tool_call_id: "call".to_string(),
         source: String::new(),
+        catalog_revision: None,
+        namespace_instructions: Default::default(),
         enabled_tools: vec![grpc::ToolDefinition {
             name: "tool".to_string(),
             tool_name: Some(grpc::ToolName {
@@ -22,6 +24,7 @@ fn request(execution_id: &str) -> grpc::ExecuteRequest {
                 namespace: None,
             }),
             description: String::new(),
+            signature: Some("tool(args: object): unknown".to_string()),
             kind: grpc::ToolKind::Function as i32,
             input_schema_json: None,
             output_schema_json: None,

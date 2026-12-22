@@ -63,6 +63,8 @@ async fn execution_timing_includes_javascript_but_excludes_delayed_reads() -> Re
                     "const until = Date.now() + 150; while (Date.now() < until) {{}} \
                      await new Promise(resolve => setTimeout(resolve, 150)); {suffix}"
                 ),
+                catalog_revision: None,
+                namespace_instructions: Default::default(),
                 enabled_tools: Vec::new(),
                 yield_time_ms: Some(/*value*/ 5_000),
                 max_output_tokens: Some(/*value*/ 1_000),
@@ -136,6 +138,7 @@ async fn stdio_execution_timing_includes_javascript_but_excludes_delayed_reads()
                      await new Promise(resolve => setTimeout(resolve, 150)); \
                      notify('finished'); {suffix}"
                     ),
+                    namespace_instructions: Default::default(),
                     enabled_tools: Vec::new(),
                     yield_time_ms: Some(/*value*/ 5_000),
                     max_output_tokens: Some(/*value*/ 1_000),
@@ -196,6 +199,7 @@ async fn observation_timing_excludes_previous_requests_and_background_time() -> 
                 ExecuteRequest {
                     tool_call_id: "call-1".to_string(),
                     source: "await new Promise(() => {});".to_string(),
+                    namespace_instructions: Default::default(),
                     enabled_tools: Vec::new(),
                     yield_time_ms: Some(/*value*/ 200),
                     max_output_tokens: Some(/*value*/ 1_000),

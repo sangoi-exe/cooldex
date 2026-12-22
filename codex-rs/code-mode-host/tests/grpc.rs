@@ -16,6 +16,7 @@ use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_code_mode::NoopCodeModeSessionDelegate;
 use codex_code_mode::NotificationFuture;
+use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
@@ -118,6 +119,7 @@ impl CodeModeSessionDelegate for SelfCancellingToolDelegate {
 fn request(source: &str) -> ExecuteRequest {
     ExecuteRequest {
         tool_call_id: "call-1".to_string(),
+        namespace_instructions: Default::default(),
         enabled_tools: Vec::new(),
         source: source.to_string(),
         yield_time_ms: Some(/*value*/ 5_000),
@@ -130,6 +132,7 @@ fn tool(name: &str) -> ToolDefinition {
         name: name.to_string(),
         tool_name: ToolName::plain(name),
         description: String::new(),
+        signature: Some(format!("{name}(args: object): unknown")),
         kind: CodeModeToolKind::Function,
         input_schema: None,
         input_schema_max_bytes: None,
@@ -212,6 +215,67 @@ async fn grpc_endpoints_reject_credentials_without_disclosing_them() {
         assert!(!error.contains("alice"));
         assert!(!error.contains("secret"));
     }
+}
+
+#[tokio::test]
+async fn structured_catalog_reuse_and_refresh_preserve_callbacks_on_both_transports() -> Result<()>
+{
+    let host = HostHarness::start("grpc://127.0.0.1:0").await?;
+    let grpc = GrpcCodeModeSessionProvider::new(host.endpoint);
+    let stdio = ProcessOwnedCodeModeSessionProvider::with_host_program(
+        codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?,
+    );
+    for provider in [&grpc as &dyn CodeModeSessionProvider, &stdio] {
+        let session = provider
+            .create_session()
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let mut echo = tool("echo");
+        echo.tool_name = ToolName::namespaced("work", "echo");
+        echo.description = "Echo".to_string();
+        for guidance in ["First", "First", "Updated"] {
+            let mut call = request(
+                r#"
+                const entry = ALL_TOOLS[0];
+                const result = await tools.echo({});
+                text([entry.signature, entry.description, result.value].join("|"));
+            "#,
+            );
+            call.enabled_tools = vec![echo.clone()];
+            call.namespace_instructions
+                .insert("work".to_string(), guidance.to_string());
+            let delegate = Arc::new(RecordingDelegate::default());
+            let response = session
+                .execute(call, delegate.clone(), None)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .initial_response()
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let RuntimeResponse::Result {
+                content_items,
+                error_text: None,
+                ..
+            } = response
+            else {
+                anyhow::bail!("expected completed catalog observation, got {response:?}");
+            };
+            assert_eq!(
+                content_items,
+                vec![FunctionCallOutputContentItem::InputText {
+                    text: format!("echo(args: object): unknown|Echo\n\n{guidance}|output"),
+                }]
+            );
+            let invocations = delegate
+                .invocations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(invocations.len(), 1);
+            assert_eq!(invocations[0].tool_name, echo.tool_name);
+        }
+        session.shutdown().await.map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
