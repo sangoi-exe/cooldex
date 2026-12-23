@@ -4,6 +4,19 @@ use crate::bottom_pane::slash_commands::ServiceTierCommand;
 use pretty_assertions::assert_eq;
 use serial_test::serial;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn viewers_during_work_dispatches_only_the_local_picker() {
+    let (mut chat, mut rx, mut ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    chat.turn_lifecycle.agent_turn_running = true;
+    chat.dispatch_command(SlashCommand::Viewers);
+    assert!(
+        matches!(rx.try_recv(), Ok(AppEvent::OpenViewers(anchor)) if anchor == chat.thread_id())
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(ops.try_recv().is_err());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn wpp_slash_dispatches_only_the_local_menu_event() {

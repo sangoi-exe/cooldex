@@ -1,4 +1,6 @@
 use super::McpServerConnection;
+use super::McpServerSource;
+use super::McpServerTransportConfig;
 use crate::CODEX_APPS_MCP_SERVER_NAME;
 use crate::McpRuntime;
 use codex_rmcp_client::RmcpClient;
@@ -182,6 +184,25 @@ impl McpConnectionSet {
             .read_resource(params, timeout)
             .await
             .with_context(|| format!("resources/read failed for `{server}` ({uri})"))
+    }
+
+    // Merge-safety anchor: passive discovery must never trigger deferred startup or reconnect.
+    pub(crate) fn ready_extension_client(
+        &self,
+        extension_id: &str,
+        server: &str,
+    ) -> Option<(ManagedClient, Option<Duration>)> {
+        let registration = self.config.as_ref()?.mcp_server_catalog.server(server)?;
+        let config = registration.config();
+        if !matches!(registration.source(), McpServerSource::Extension { id, .. } if id == extension_id)
+            || !config.enabled
+            || !config.is_local_environment()
+            || !matches!(config.transport, McpServerTransportConfig::Stdio { .. })
+        {
+            return None;
+        }
+        let view = self.servers.get(server)?;
+        Some((view.connection.client.ready_client()?, view.tool_timeout))
     }
 
     pub(crate) fn server_environment_id(&self, server: &str) -> Option<&str> {

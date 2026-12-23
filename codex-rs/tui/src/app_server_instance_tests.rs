@@ -53,6 +53,10 @@ const SIGNAL_HELPER_IGNORE_TERM_ENV: &str = "CODEX_TEST_INSTANCE_SIGNAL_HELPER_I
 const TEST_INSTANCE_ENDPOINT_ENV: &str = "CODEX_TEST_INSTANCE_ENDPOINT";
 const TEST_INSTANCE_ISOLATED_ENV: &str = "CODEX_TEST_INSTANCE_ISOLATED";
 
+#[cfg(target_arch = "x86_64")]
+#[path = "app_server_instance_viewers_tests.rs"]
+mod viewers;
+
 fn absolute(path: &Path) -> Result<AbsolutePathBuf> {
     AbsolutePathBuf::from_absolute_path(path).map_err(color_eyre::Report::new)
 }

@@ -2,6 +2,9 @@
 
 use codex_app_server_protocol::TurnStartResponse;
 use codex_features::Feature;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
+use codex_protocol::computer_use::SESSION_VIEWERS_URI;
+use codex_protocol::computer_use::VIEWER_URI;
 use codex_protocol::protocol::AgentStatus;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
@@ -42,6 +45,97 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
+
+#[tokio::test]
+async fn viewer_resource_requires_a_local_subscriber() -> Result<()> {
+    let server = create_mock_responses_server_sequence_unchecked(Vec::new()).await;
+    let home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    let config = Arc::new(
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await?,
+    );
+    let auth =
+        AuthManager::shared_from_config(config.as_ref(), /*enable_codex_api_key_env*/ false)
+            .await?;
+    let (processor, mut outgoing) = build_test_processor(config, auth).await;
+    let remote = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
+    let local = Arc::new(ConnectionSessionState::new(ConnectionOrigin::InProcess));
+    for (id, session) in [(ConnectionId(1), &remote), (ConnectionId(2), &local)] {
+        send_request(
+            &processor,
+            id,
+            session,
+            json!({"id": 1, "method": "initialize", "params": {
+                "clientInfo": {"name": "viewer-test", "version": "1"}
+            }}),
+        )
+        .await;
+        let _: InitializeResponse = read_response_from(&mut outgoing, id, 1).await;
+        processor
+            .connection_initialized(id, session.request_attestation())
+            .await;
+    }
+    send_request(
+        &processor,
+        ConnectionId(1),
+        &remote,
+        json!({"id": 2, "method": "thread/start", "params": {"ephemeral": true}}),
+    )
+    .await;
+    let started: ThreadStartResponse = read_response_from(&mut outgoing, ConnectionId(1), 2).await;
+    for (id, session, uri, reason) in [
+        (
+            ConnectionId(1),
+            &remote,
+            SESSION_VIEWERS_URI,
+            "viewer links require a local connection",
+        ),
+        (
+            ConnectionId(2),
+            &local,
+            SESSION_VIEWERS_URI,
+            "connection is not subscribed to this thread",
+        ),
+        (
+            ConnectionId(2),
+            &local,
+            VIEWER_URI,
+            "viewer status is internal to the sidecar",
+        ),
+    ] {
+        send_request(
+            &processor,
+            id,
+            session,
+            json!({"id": 3, "method": "mcpServer/resource/read", "params": {
+                "server": COMPUTER_USE_SERVER_NAME, "uri": uri, "threadId": started.thread.id
+            }}),
+        )
+        .await;
+        let error = timeout(Duration::from_secs(5), async {
+            loop {
+                if let OutgoingEnvelope::ToConnection {
+                    connection_id,
+                    message: OutgoingMessage::Error(error),
+                    ..
+                } = outgoing.recv().await.expect("processor is running")
+                    && connection_id == id
+                    && error.id == RequestId::Integer(3)
+                {
+                    break error.error;
+                }
+            }
+        })
+        .await?;
+        assert_eq!(error, crate::error_code::invalid_request(reason));
+    }
+    processor.clear_runtime_references();
+    processor.shutdown_threads().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn thread_start_unloads_after_requesting_connection_closes_during_mcp_startup() -> Result<()>

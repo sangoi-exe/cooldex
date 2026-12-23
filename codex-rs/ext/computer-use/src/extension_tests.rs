@@ -14,6 +14,8 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
+use codex_protocol::computer_use::VIEWER_URI;
+use codex_protocol::mcp::ResourceContent;
 use pretty_assertions::assert_eq;
 
 use crate::COMPUTER_USE_SERVER_NAME;
@@ -26,6 +28,28 @@ use crate::vendored_artifact_path;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const VENDORED_SKY_LINUX_X64: &str = "sky/0.6.2/bin/linux/sky_linux_x64";
+
+#[tokio::test]
+async fn viewer_lookup_without_thread_client_is_empty() {
+    let store = ExtensionData::new("no-client");
+    assert_eq!(
+        crate::read_thread_viewer(&store).await.expect("no client"),
+        None
+    );
+}
+
+#[test]
+fn malformed_viewer_resource_is_not_an_empty_desktop_or_a_diagnostic_payload() {
+    let content = ResourceContent::Text {
+        uri: VIEWER_URI.to_string(),
+        mime_type: Some("application/json".to_string()),
+        text: r#""private-viewer-link""#.to_string(),
+        meta: None,
+    };
+    let error = crate::extension::decode_viewer(&[content]).expect_err("malformed status");
+    assert!(!format!("{error:#}").contains("private-viewer-link"));
+    assert!(crate::extension::decode_viewer(&[]).is_err());
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]

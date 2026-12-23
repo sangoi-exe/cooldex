@@ -183,6 +183,7 @@ pub(crate) struct MessageProcessor {
 pub(crate) struct ConnectionSessionState {
     pub(crate) rpc_gate: Arc<ConnectionRpcGate>,
     pub(crate) origin: crate::transport::ConnectionOrigin,
+    pub(crate) unix_socket: bool,
     pub(crate) mcp_event_streams: McpEventStreams,
     initialized: OnceLock<InitializedConnectionSessionState>,
 }
@@ -201,6 +202,7 @@ impl ConnectionSessionState {
     pub(crate) fn new(origin: crate::transport::ConnectionOrigin) -> Self {
         Self {
             origin,
+            unix_socket: false,
             rpc_gate: Arc::new(ConnectionRpcGate::new()),
             mcp_event_streams: McpEventStreams::default(),
             initialized: OnceLock::new(),
@@ -1803,8 +1805,11 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::McpResourceRead { params, .. } => {
+                // Merge-safety anchor: viewer links refer to this host, never the remote client's loopback.
+                let local = session.origin == crate::transport::ConnectionOrigin::InProcess
+                    || session.unix_socket;
                 self.mcp_processor
-                    .mcp_resource_read(&request_id, params)
+                    .mcp_resource_read(&request_id, params, local)
                     .await
             }
             ClientRequest::McpServerEventStreamStart { params, .. } => {

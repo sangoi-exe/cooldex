@@ -259,6 +259,8 @@ impl CodexFeedback {
                     .with_target("codex_otel.log_only", LevelFilter::OFF)
                     .with_target("codex_http_client::transport", LevelFilter::DEBUG)
                     .with_target("codex_api::sse", LevelFilter::DEBUG)
+                    // Merge-safety anchor: RMCP traces whole peer replies, including private Computer Use viewer links.
+                    .with_target("rmcp::service", LevelFilter::DEBUG)
                     // `tracing-log` checks legacy log records against their original
                     // target before re-emitting them as `log`; tungstenite TRACE
                     // includes full websocket frames and authenticated handshakes.

@@ -351,6 +351,40 @@ impl McpResourceClient {
             .latest_connections()
             .read_resource(server, params)
             .await?;
+        Self::convert_read_result(result)
+    }
+
+    /// Reads only an already connected local stdio extension, without starting or refreshing it.
+    pub async fn read_ready_extension_resource(
+        &self,
+        extension_id: &str,
+        server: &str,
+        uri: &str,
+    ) -> Result<Option<McpResourceReadResult>> {
+        let ready = || {
+            self.runtime
+                .latest_connections()
+                .ready_extension_client(extension_id, server)
+        };
+        let Some((client, timeout)) = ready() else {
+            return Ok(None);
+        };
+        if client.client.is_closed().await {
+            return Ok(None);
+        }
+        let result = client
+            .read_resource(ReadResourceRequestParams::new(uri.to_string()), timeout)
+            .await?;
+        // Merge-safety anchor: a publication can retain the sidecar. Only its live transport identifies the owner.
+        if !ready().is_some_and(|(current, _)| Arc::ptr_eq(&client.client, &current.client)) {
+            return Ok(None);
+        }
+        Self::convert_read_result(result).map(Some)
+    }
+
+    fn convert_read_result(
+        result: rmcp::model::ReadResourceResult,
+    ) -> Result<McpResourceReadResult> {
         let contents = result
             .contents
             .into_iter()

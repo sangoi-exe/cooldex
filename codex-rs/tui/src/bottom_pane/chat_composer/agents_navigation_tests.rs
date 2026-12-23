@@ -9,6 +9,8 @@ use pretty_assertions::assert_eq;
 fn parent_owned_thread_allows_local_commands() {
     for (command, expected) in [
         ("/agents", SlashCommand::Agents),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        ("/viewers", SlashCommand::Viewers),
         ("/subagents", SlashCommand::MultiAgents),
         ("/side", SlashCommand::Side),
         ("/btw", SlashCommand::Btw),

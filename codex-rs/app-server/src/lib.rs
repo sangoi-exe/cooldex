@@ -1263,8 +1263,10 @@ pub async fn run_main_with_transport_options(
                                 }
                                 connections.insert(
                                     connection_id,
+                                    // Merge-safety anchor: a local Unix viewer client and a TCP client both use WebSocket framing.
                                     ConnectionState::new(
                                         origin,
+                                        &transport,
                                         auth,
                                         outbound_initialized,
                                         outbound_experimental_api_enabled,

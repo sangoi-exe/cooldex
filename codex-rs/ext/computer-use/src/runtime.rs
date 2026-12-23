@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_protocol::computer_use::DesktopViewer;
 use rand::RngCore as _;
 use rmcp::service::RequestContext;
 use rmcp::service::RoleServer;
@@ -96,6 +97,31 @@ impl LocalComputerUseRuntime {
 }
 
 impl ComputerUseRuntime for LocalComputerUseRuntime {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Check health and viewer status on the same desktop generation"
+    )]
+    async fn current_viewer(&self) -> Result<Option<DesktopViewer>, ComputerUseError> {
+        let mut state = self.state.lock().await;
+        let Some(session) = state.session.as_mut() else {
+            return Ok(None);
+        };
+        if let Err(error) = session.ensure_healthy().await {
+            if error.code == ComputerUseErrorCode::SessionUnhealthy {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let viewer = session.viewer.status().await;
+        Ok(Some(DesktopViewer {
+            desktop_id: session.session_id().to_string(),
+            display: session.environment().display.clone(),
+            url: viewer.url,
+            connected: viewer.connected,
+            human_control: viewer.human_control,
+        }))
+    }
+
     async fn execute(
         &self,
         request: ComputerUseRequest,

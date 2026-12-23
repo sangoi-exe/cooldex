@@ -4,6 +4,9 @@ use crate::connection_pool::ConnectionSharing;
 use crate::connection_pool::ConnectionSlot;
 use crate::connection_pool::McpConnectionPool;
 use crate::connection_pool::tests as fixture;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
+use codex_protocol::computer_use::VIEWER_URI;
+use codex_protocol::mcp::ResourceContent;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use std::sync::atomic::AtomicUsize;
@@ -63,22 +66,7 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
     connections.insert_test_client("test_server", owner);
     let connections = Arc::new(connections);
     let config = Arc::new(crate::mcp::tests::test_mcp_config(std::env::temp_dir()));
-    let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
-    runtime.current.store(Arc::new(PublishedMcpRuntime {
-        startup_input: None,
-        connections: Arc::clone(&connections),
-        config: Some(Arc::clone(&config)),
-        auth: None,
-        auth_manager: None,
-        auth_token: None,
-        auth_owner: None,
-        auth_generation: Arc::new(()),
-        plugins_available: false,
-        ready_selected_capability_roots: Vec::new(),
-        environment_selections: Arc::default(),
-        ready_environments: HashMap::new(),
-        cached_binding: Mutex::new(None),
-    }));
+    let runtime = runtime_with_connections(Arc::clone(&connections), Arc::clone(&config));
     let input = McpRuntimeInput {
         network_policy_metadata: None,
         startup_policy: McpStartupPolicy::Eager,
@@ -170,4 +158,96 @@ async fn forced_refresh_replaces_pending_connection_without_interrupting_other_c
     other_owner.shutdown().await;
     assert!(transport.is_closed().await);
     drop(binding);
+}
+
+fn runtime_with_connections(
+    connections: Arc<McpConnectionSet>,
+    config: Arc<McpConfig>,
+) -> McpRuntime {
+    let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
+    runtime.current.store(Arc::new(PublishedMcpRuntime {
+        startup_input: None,
+        connections,
+        config: Some(config),
+        auth: None,
+        auth_manager: None,
+        auth_token: None,
+        auth_owner: None,
+        auth_generation: Arc::new(()),
+        plugins_available: false,
+        ready_selected_capability_roots: Vec::new(),
+        environment_selections: Arc::default(),
+        ready_environments: HashMap::new(),
+        cached_binding: Mutex::new(None),
+    }));
+    runtime
+}
+
+#[tokio::test]
+async fn passive_extension_reads_require_a_matching_ready_client() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut config = crate::mcp::tests::test_mcp_config(home.path().into());
+    let mut catalog = crate::ResolvedMcpCatalog::builder();
+    let id = COMPUTER_USE_SERVER_NAME;
+    for name in [id, "dormant"] {
+        catalog.register(crate::McpServerRegistration::from_extension(
+            name.to_string(),
+            id,
+            0,
+            fixture::config(),
+        ));
+    }
+    config.mcp_server_catalog = catalog.build();
+    let config = Arc::new(config);
+    let connections =
+        crate::connection_manager::tests::viewer_test_connections(Arc::clone(&config)).await?;
+    let runtime = Arc::new(runtime_with_connections(Arc::clone(&connections), config));
+    let client = crate::McpResourceClient::new(Arc::clone(&runtime));
+    assert_eq!(
+        client
+            .read_ready_extension_resource("other", id, VIEWER_URI)
+            .await?,
+        None
+    );
+    let dormant = client.read_ready_extension_resource(id, "dormant", VIEWER_URI);
+    tokio::pin!(dormant);
+    assert!(matches!(
+        futures::poll!(&mut dormant),
+        std::task::Poll::Ready(Ok(None))
+    ));
+    assert_eq!(
+        connections.deferred_server_names(),
+        vec!["dormant".to_string()]
+    );
+    // The in-process server cannot reply until this task yields to its handler.
+    let retained = client.read_ready_extension_resource(id, id, VIEWER_URI);
+    tokio::pin!(retained);
+    assert!(futures::poll!(&mut retained).is_pending());
+    runtime.invalidate_resource_caches();
+    let result = retained.await?.expect("the live transport is unchanged");
+    assert_eq!(
+        result.contents,
+        vec![ResourceContent::Text {
+            uri: VIEWER_URI.to_string(),
+            mime_type: None,
+            text: "ready".to_string(),
+            meta: None,
+        }]
+    );
+    let stale = client.read_ready_extension_resource(id, id, VIEWER_URI);
+    tokio::pin!(stale);
+    assert!(futures::poll!(&mut stale).is_pending());
+    let published = runtime
+        .current
+        .swap(McpRuntime::empty(true).current.load_full());
+    assert_eq!(stale.await?, None);
+    runtime.current.store(published);
+    runtime.shutdown().await;
+    assert_eq!(
+        client
+            .read_ready_extension_resource(id, id, VIEWER_URI)
+            .await?,
+        None
+    );
+    Ok(())
 }

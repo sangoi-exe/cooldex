@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-pub const COMPUTER_USE_SERVER_NAME: &str = "computer_use";
+pub use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
 
 pub const SCREENSHOT_VIEWPORT_WIDTH: u32 = 1_440;
 pub const SCREENSHOT_VIEWPORT_HEIGHT: u32 = 900;

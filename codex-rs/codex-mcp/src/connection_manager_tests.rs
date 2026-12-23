@@ -303,6 +303,22 @@ struct RefreshTestTransportFactory {
 }
 
 impl ServerHandler for RefreshTestTransportFactory {
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, McpError> {
+        Ok(rmcp::model::ReadResourceResult::new(vec![
+            rmcp::model::ResourceContents::TextResourceContents {
+                uri: request.uri,
+                mime_type: None,
+                text: "ready".to_string(),
+                meta: None,
+            },
+        ])
+        .into())
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
@@ -930,6 +946,36 @@ pub(crate) async fn create_test_manager_with_ready_apps_client(
         },
     );
     Ok(Arc::new(manager))
+}
+
+pub(crate) async fn viewer_test_connections(
+    config: Arc<crate::McpConfig>,
+) -> anyhow::Result<Arc<McpConnectionSet>> {
+    let cache = create_codex_apps_tools_cache_context(config.codex_home.clone(), None, None);
+    let mut connections =
+        create_test_manager_with_ready_apps_client(cache, "test", None, None).await?;
+    let manager = Arc::get_mut(&mut connections).unwrap();
+    manager.config = Some(config);
+    let ready = manager.servers.remove(CODEX_APPS_MCP_SERVER_NAME).unwrap();
+    // The in-process fixture's shared startup future is ready but has not been polled.
+    ready.connection.client().await.unwrap();
+    manager
+        .servers
+        .insert(COMPUTER_USE_SERVER_NAME.to_string(), ready);
+    let mut pending = create_ready_async_managed_client(Vec::new()).await;
+    pending.startup_complete.store(false, Ordering::Release);
+    let cancellation = pending.cancel_token.clone();
+    pending.client = async move {
+        cancellation.cancelled().await;
+        Err(StartupOutcomeError::Cancelled)
+    }
+    .boxed()
+    .shared();
+    manager.insert_test_client("dormant", pending);
+    Arc::get_mut(&mut manager.servers.get_mut("dormant").unwrap().connection)
+        .unwrap()
+        .startup_trigger = Some(watch::channel(false).0);
+    Ok(connections)
 }
 
 fn create_test_manager_with_failed_apps_startup(
@@ -5753,6 +5799,48 @@ async fn reconcile_reusable_server_with_mcp_config(
         ElicitationRequestRouter::default(),
     )
     .await
+}
+
+#[tokio::test]
+async fn only_computer_use_extension_is_kept_out_of_the_stdio_pool() {
+    let previous = McpConnectionSet::empty(true);
+    let runtime_context =
+        reusable_server_runtime_context().with_connection_pool(crate::McpConnectionPool::default());
+    let home = tempdir().unwrap();
+    for (name, id, pooled) in [
+        (COMPUTER_USE_SERVER_NAME, COMPUTER_USE_SERVER_NAME, false),
+        (COMPUTER_USE_SERVER_NAME, "unrelated", true),
+        ("other", COMPUTER_USE_SERVER_NAME, true),
+    ] {
+        let server = crate::connection_pool::tests::config();
+        let mut config = crate::mcp::tests::test_mcp_config(home.path().into());
+        config.discover_local_stdio = true;
+        let mut catalog = crate::ResolvedMcpCatalog::builder();
+        catalog.register(crate::McpServerRegistration::from_extension(
+            name.to_string(),
+            id,
+            0,
+            server.clone(),
+        ));
+        config.mcp_server_catalog = catalog.build();
+        let connections = reconcile_reusable_server_with_mcp_config(
+            &previous,
+            name,
+            server,
+            runtime_context.clone(),
+            config,
+        )
+        .await;
+        assert_eq!(
+            connections.test_client(name).connection_slot.is_some(),
+            pooled
+        );
+        assert_eq!(
+            connections.servers[name].protocol_mode,
+            crate::McpProtocolMode::DiscoverLocalStdio
+        );
+        connections.shutdown().await;
+    }
 }
 
 #[tokio::test]

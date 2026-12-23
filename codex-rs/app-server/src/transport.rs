@@ -49,12 +49,16 @@ pub(crate) struct ConnectionState {
 impl ConnectionState {
     pub(crate) fn new(
         origin: ConnectionOrigin,
+        transport: &AppServerTransport,
         auth: Option<codex_app_server_transport::ConnectionAuth>,
         outbound_initialized: Arc<AtomicBool>,
         outbound_experimental_api_enabled: Arc<AtomicBool>,
         outbound_opted_out_notification_methods: Arc<RwLock<HashSet<String>>>,
     ) -> Self {
         let mut session = ConnectionSessionState::new(origin);
+        // Merge-safety anchor: remote control can coexist with a local listener. Only the listener's own clients are local.
+        session.unix_socket = origin == ConnectionOrigin::WebSocket
+            && matches!(transport, AppServerTransport::UnixSocket { .. });
         let mut rpc_gate = crate::connection_rpc_gate::ConnectionRpcGate::new();
         rpc_gate.auth = auth;
         session.rpc_gate = Arc::new(rpc_gate);

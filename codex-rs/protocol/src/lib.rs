@@ -21,6 +21,8 @@ pub use tool_name::ToolName;
 pub mod approvals;
 pub mod capabilities;
 mod codex_error_info;
+// Merge-safety anchor: the local viewer uses private MCP resources, not a public app-server method.
+pub mod computer_use;
 pub mod config_types;
 mod guardian_transcript;
 pub use guardian_transcript::TranscriptFormat;

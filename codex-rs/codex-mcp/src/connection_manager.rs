@@ -76,6 +76,7 @@ use codex_config::McpStartupReadiness;
 use codex_diagnostics::Gauge;
 use codex_diagnostics::GaugeGuard;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::ENTERPRISE_MANAGED_AUTHORIZATION_EXTENSION_ID;
@@ -716,8 +717,12 @@ impl McpConnectionSet {
                     .is_some();
             let protocol_mode = expected_protocol_mode.unwrap_or(protocol_mode);
             let connection_pool = runtime_context.connection_pool.as_ref().filter(|_| {
+                // Merge-safety anchor: a Computer Use helper owns one desktop, even when it negotiates modern stdio.
+                let owns_desktop = server_name == COMPUTER_USE_SERVER_NAME
+                    && matches!(registration.map(|server| server.source()), Some(McpServerSource::Extension { id, .. }) if id == COMPUTER_USE_SERVER_NAME);
                 // Sharing a signed-in helper requires tracking account changes.
                 discover_local_stdio
+                    && !owns_desktop
                     && protocol_mode != McpProtocolMode::Legacy
                     && (auth.is_none() || auth_manager.is_some())
             });

@@ -518,6 +518,8 @@ fn parent_owned_command_is_allowed(command: SlashCommand, args: &str) -> bool {
                 | SlashCommand::Btw
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
+                // Merge-safety anchor: inspecting the session's viewers is not input to the child.
+                | SlashCommand::Viewers
                 | SlashCommand::Vim
                 | SlashCommand::Keymap
                 | SlashCommand::Config

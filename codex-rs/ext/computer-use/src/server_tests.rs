@@ -65,6 +65,12 @@ impl FakeRuntime {
 }
 
 impl crate::ComputerUseRuntime for FakeRuntime {
+    async fn current_viewer(
+        &self,
+    ) -> Result<Option<codex_protocol::computer_use::DesktopViewer>, ComputerUseError> {
+        Ok(None)
+    }
+
     async fn execute(
         &self,
         request: ComputerUseRequest,

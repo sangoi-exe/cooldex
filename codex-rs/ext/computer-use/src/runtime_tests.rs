@@ -6,11 +6,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_protocol::computer_use::DesktopViewer;
+use codex_protocol::computer_use::VIEWER_URI;
 use image::DynamicImage;
 use image::ImageBuffer;
 use image::Rgb;
 use image::codecs::jpeg::JpegEncoder;
 use pretty_assertions::assert_eq;
+use rmcp::ServiceExt as _;
+use rmcp::model::ReadResourceRequestParams;
 use tempfile::TempDir;
 
 use crate::ComputerUseOutput;
@@ -30,6 +34,119 @@ use crate::protocol::StartArgs;
 use crate::protocol::StopArgs;
 use crate::protocol::TypeTextArgs;
 use crate::server::RequestCancellation;
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_resource_is_private_live_and_passive() -> anyhow::Result<()> {
+    let harness = RuntimeHarness::with_click_sky();
+    let runtime = harness.runtime();
+    let server = crate::ComputerUseServer::new(runtime.clone());
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    let task = tokio::spawn(async move {
+        server.serve(server_io).await?.waiting().await?;
+        anyhow::Ok(())
+    });
+    let client = ().serve(client_io).await?;
+    assert!(
+        client
+            .peer_info()
+            .expect("server info")
+            .capabilities
+            .resources
+            .is_some()
+    );
+    let read = async || {
+        let result = client
+            .read_resource(ReadResourceRequestParams::new(VIEWER_URI))
+            .await?;
+        let [rmcp::model::ResourceContents::TextResourceContents { text, .. }] =
+            result.contents.as_slice()
+        else {
+            anyhow::bail!("expected one text resource");
+        };
+        if let Some(fields) =
+            serde_json::from_str::<Option<serde_json::Map<String, serde_json::Value>>>(text)?
+        {
+            // The host decoder ignores unknown fields; do not silently expose Xauthority.
+            assert_eq!(fields.len(), 5);
+        }
+        let contents = serde_json::from_value::<Vec<_>>(serde_json::to_value(result.contents)?)?;
+        crate::extension::decode_viewer(&contents)
+    };
+    assert_eq!(read().await?, None);
+    assert!(!harness.temp_root.exists());
+
+    let start = runtime
+        .execute(ComputerUseRequest::Start(StartArgs {}))
+        .await
+        .expect("start desktop");
+    assert!(client.list_resources(None).await?.resources.is_empty());
+    assert!(
+        client
+            .list_resource_templates(None)
+            .await?
+            .resource_templates
+            .is_empty()
+    );
+    assert!(
+        client
+            .read_resource(ReadResourceRequestParams::new(
+                "codex://computer-use/unknown"
+            ))
+            .await
+            .is_err()
+    );
+    let expected = DesktopViewer {
+        desktop_id: running_session_id(&start).to_string(),
+        display: running_environment(&start).display.clone(),
+        url: running_viewer(&start).url.clone(),
+        connected: false,
+        human_control: false,
+    };
+    assert_eq!(read().await?, Some(expected));
+    assert!(!harness.sky_env_log.exists());
+    runtime
+        .execute(ComputerUseRequest::Stop(StopArgs {}))
+        .await
+        .expect("stop desktop");
+    assert_eq!(read().await?, None);
+    client.cancel().await?;
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn viewer_lookup_hides_unhealthy_desktop_without_replacing_it() {
+    let harness = RuntimeHarness::with_click_sky();
+    write_executable(
+        &harness.openbox_script,
+        "#!/bin/sh\nwhile [ ! -e exit ]; do sleep 0.01; done\n",
+    );
+    let runtime = harness.runtime();
+    let start = runtime
+        .execute(ComputerUseRequest::Start(StartArgs {}))
+        .await
+        .expect("start desktop");
+    let session_dir = harness.temp_root.join(running_session_id(&start));
+    fs::write(session_dir.join("exit"), "").expect("let fake Openbox exit");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime
+            .current_viewer()
+            .await
+            .expect("check viewer")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unhealthy desktop disappears");
+    assert!(session_dir.is_dir());
+    let stopped = runtime
+        .execute(ComputerUseRequest::Stop(StopArgs {}))
+        .await
+        .expect("stop stale desktop");
+    assert_eq!(stopped_session_id(&stopped), running_session_id(&start));
+}
 
 #[tokio::test(flavor = "current_thread")]
 async fn runtime_requires_start_before_get_environment() {

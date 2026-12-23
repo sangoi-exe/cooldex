@@ -1116,6 +1116,8 @@ See the Codex keymap documentation for supported actions and examples."
             daemon_cli_executable,
             #[cfg(target_os = "linux")]
             wpp_menu: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            viewer_request: None,
             pending_update_action: None,
             daemon_restart: None,
             pending_shutdown_exit_thread_id: None,

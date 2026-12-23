@@ -25,6 +25,8 @@ codex-core = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-features = { workspace = true }
 codex-install-context = { workspace = true }
+codex-mcp = { workspace = true }
+codex-protocol = { workspace = true }
 codex-utils-pty = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }
 libc = { workspace = true }
@@ -44,8 +46,8 @@ x11rb = { version = "0.13.2", features = ["xfixes", "xtest"] }
 
 [dev-dependencies]
 codex-utils-cargo-bin = { workspace = true }
-codex-protocol = { workspace = true }
 pretty_assertions = { workspace = true }
+rmcp = { workspace = true, default-features = false, features = ["client", "transport-async-rw"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

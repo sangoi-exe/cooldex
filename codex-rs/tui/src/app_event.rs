@@ -312,6 +312,11 @@ pub(crate) enum AppEvent {
         notice: crate::security_setup::Notice,
     },
     OpenDaemonMenu,
+    // Merge-safety anchor: private viewer links must not appear in the app-event debug stream.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    OpenViewers(Option<ThreadId>),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Viewers(crate::app::viewers::ViewerEvent),
     // Merge-safety anchor: local WhatsApp menus receive revisioned state, never the private pairing URL.
     #[cfg(target_os = "linux")]
     OpenWppMenu,

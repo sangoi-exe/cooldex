@@ -2,14 +2,21 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use codex_protocol::computer_use::DesktopViewer;
+use codex_protocol::computer_use::VIEWER_URI;
 use rmcp::ErrorData;
 use rmcp::handler::server::ServerHandler;
+use rmcp::model::CacheScope;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResult;
 use rmcp::model::ContentBlock;
 use rmcp::model::JsonObject;
 use rmcp::model::ListToolsResult;
 use rmcp::model::PaginatedRequestParams;
+use rmcp::model::ReadResourceRequestParams;
+use rmcp::model::ReadResourceResponse;
+use rmcp::model::ReadResourceResult;
+use rmcp::model::ResourceContents;
 use rmcp::model::ServerCapabilities;
 use rmcp::model::ServerConfig;
 use rmcp::model::Tool;
@@ -163,6 +170,10 @@ impl TestRequestCancellation {
 /// outputs or stable domain failures. The cancellable entrypoint receives the
 /// original RMCP request context only to preserve cancellation.
 pub trait ComputerUseRuntime: Send + Sync + 'static {
+    fn current_viewer(
+        &self,
+    ) -> impl Future<Output = Result<Option<DesktopViewer>, ComputerUseError>> + Send;
+
     fn execute(
         &self,
         request: ComputerUseRequest,
@@ -209,8 +220,42 @@ where
     Runtime: ComputerUseRuntime,
 {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(COMPUTER_USE_SERVER_INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_instructions(COMPUTER_USE_SERVER_INSTRUCTIONS)
+    }
+
+    // Keep the private status read out of the resource and template inventories.
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != VIEWER_URI {
+            return Err(ErrorData::resource_not_found("resource not found", None));
+        }
+        let viewer = self
+            .runtime
+            .current_viewer()
+            .await
+            .map_err(|_| ErrorData::internal_error("viewer status unavailable", None))?;
+        let text = serde_json::to_string(&viewer)
+            .map_err(|_| ErrorData::internal_error("cannot encode viewer status", None))?;
+        Ok(
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: request.uri,
+                mime_type: Some("application/json".to_string()),
+                text,
+                meta: None,
+            }])
+            .with_ttl_ms(0)
+            .with_cache_scope(CacheScope::Private)
+            .into(),
+        )
     }
 
     fn list_tools(

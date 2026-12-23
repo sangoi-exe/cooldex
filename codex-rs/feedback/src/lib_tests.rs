@@ -58,6 +58,8 @@ fn logger_layer_filters_noisy_trace_payloads() {
     tracing::trace!(target: "codex_http_client::transport", "transport-trace");
     tracing::trace!(target: "codex_api::sse", "sse-trace");
     tracing::trace!(target: "codex_api::sse::responses", "nested-sse-trace");
+    tracing::trace!(target: "rmcp::service", evt = "private-viewer-payload", "new event");
+    tracing::debug!(target: "rmcp::service", "mcp-service-debug");
     tracing::debug!(target: "codex_http_client::transport", "transport-debug");
     tracing::debug!(target: "codex_api::sse::responses", "sse-debug");
     tracing::trace!(target: "codex_feedback_test", "unrelated-trace");
@@ -77,14 +79,16 @@ fn logger_layer_filters_noisy_trace_payloads() {
         "transport-trace",
         "sse-trace",
         "nested-sse-trace",
+        "private-viewer-payload",
         "websocket-handshake-payload",
         "websocket-frame-payload",
     ] {
-        assert!(!logs.contains(excluded));
+        assert!(!logs.contains(excluded), "unexpected marker: {excluded}");
     }
     for retained in [
         "transport-debug",
         "sse-debug",
+        "mcp-service-debug",
         "unrelated-trace",
         "unrelated-log-trace",
         "websocket-debug",

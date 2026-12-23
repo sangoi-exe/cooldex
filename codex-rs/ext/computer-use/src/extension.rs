@@ -15,6 +15,7 @@ use codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
 use codex_config::McpServerConfig;
 use codex_config::McpServerTransportConfig;
 use codex_core::config::Config;
+use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -22,9 +23,15 @@ use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
+use codex_extension_api::ThreadLifecycleContributor;
+use codex_extension_api::ThreadStartInput;
 use codex_features::ComputerUseConfigToml;
 use codex_features::Feature;
 use codex_install_context::InstallContext;
+use codex_mcp::McpResourceClient;
+use codex_protocol::computer_use::DesktopViewer;
+use codex_protocol::computer_use::VIEWER_URI;
+use codex_protocol::mcp::ResourceContent;
 
 use crate::COMPUTER_USE_SERVER_NAME;
 
@@ -288,9 +295,62 @@ impl ComputerUseExtension {
     }
 }
 
+struct ViewerClient(Arc<McpResourceClient>);
+
+impl ThreadLifecycleContributor<Config> for ComputerUseExtension {
+    fn on_thread_start<'a>(
+        &'a self,
+        input: ThreadStartInput<'a, Config>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(client) = input.mcp_resource_client {
+                input.thread_store.insert(ViewerClient(client));
+            }
+        })
+    }
+}
+
+/// Read the current desktop without starting the thread's MCP server or desktop.
+pub async fn read_thread_viewer(store: &ExtensionData) -> anyhow::Result<Option<DesktopViewer>> {
+    let Some(client) = store.get::<ViewerClient>() else {
+        return Ok(None);
+    };
+    let Some(result) = client
+        .0
+        .read_ready_extension_resource(
+            COMPUTER_USE_SERVER_NAME,
+            COMPUTER_USE_SERVER_NAME,
+            VIEWER_URI,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    decode_viewer(&result.contents)
+}
+
+pub(crate) fn decode_viewer(contents: &[ResourceContent]) -> anyhow::Result<Option<DesktopViewer>> {
+    let [
+        ResourceContent::Text {
+            uri,
+            mime_type,
+            text,
+            ..
+        },
+    ] = contents
+    else {
+        anyhow::bail!("expected one viewer status text resource");
+    };
+    anyhow::ensure!(
+        uri == VIEWER_URI && mime_type.as_deref() == Some("application/json"),
+        "unexpected viewer status resource"
+    );
+    serde_json::from_str(text).map_err(|_| anyhow::anyhow!("invalid viewer status payload"))
+}
+
 impl McpServerContributor<Config> for ComputerUseExtension {
     fn id(&self) -> &'static str {
-        "computer_use"
+        COMPUTER_USE_SERVER_NAME
     }
 
     fn contribute<'a>(
@@ -332,10 +392,12 @@ pub(crate) fn install_with_locator(
     builder: &mut ExtensionRegistryBuilder<Config>,
     runtime_locator: RuntimeLocator,
 ) {
-    builder.mcp_server_contributor(Arc::new(ComputerUseExtension::new(
+    let extension = Arc::new(ComputerUseExtension::new(
         builder.event_sink(),
         runtime_locator,
-    )));
+    ));
+    builder.thread_lifecycle_contributor(extension.clone());
+    builder.mcp_server_contributor(extension);
 }
 
 fn stdio_server_config(paths: &ResolvedRuntimeConfig) -> McpServerConfig {

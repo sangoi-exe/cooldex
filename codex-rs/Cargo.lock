@@ -2730,6 +2730,7 @@ dependencies = [
  "codex-extension-api",
  "codex-features",
  "codex-install-context",
+ "codex-mcp",
  "codex-protocol",
  "codex-utils-cargo-bin",
  "codex-utils-pty",

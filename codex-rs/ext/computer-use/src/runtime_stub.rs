@@ -29,6 +29,12 @@ impl LocalComputerUseRuntime {
 }
 
 impl ComputerUseRuntime for LocalComputerUseRuntime {
+    async fn current_viewer(
+        &self,
+    ) -> Result<Option<codex_protocol::computer_use::DesktopViewer>, ComputerUseError> {
+        Ok(None)
+    }
+
     fn execute(
         &self,
         _request: ComputerUseRequest,

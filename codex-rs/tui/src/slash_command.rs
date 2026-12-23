@@ -53,6 +53,8 @@ pub enum SlashCommand {
     Status,
     Daemon,
     Wpp,
+    // Merge-safety anchor: /viewers inspects live local desktops without a model turn.
+    Viewers,
     Warnings,
     Cd,
     #[strum(to_string = "pwd", serialize = "cwd")]
@@ -114,6 +116,7 @@ impl SlashCommand {
             SlashCommand::Hooks => "view and manage lifecycle hooks",
             SlashCommand::Daemon => "Manage the local background server",
             SlashCommand::Wpp => "gerenciar o canal pessoal do WhatsApp",
+            SlashCommand::Viewers => "ver os desktops desta sessão e dos subagentes",
             SlashCommand::Warnings => "view retained warnings and diagnostic details",
             SlashCommand::Status => "show current session configuration and token usage",
             SlashCommand::Cd => "change the current working directory",
@@ -276,6 +279,7 @@ impl SlashCommand {
             | SlashCommand::Status
             | SlashCommand::Daemon
             | SlashCommand::Wpp
+            | SlashCommand::Viewers
             | SlashCommand::Warnings
             | SlashCommand::Pwd
             | SlashCommand::Usage
@@ -309,6 +313,7 @@ impl SlashCommand {
             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
             SlashCommand::Voice => true,
             SlashCommand::Wpp => cfg!(target_os = "linux"),
+            SlashCommand::Viewers => cfg!(all(target_os = "linux", target_arch = "x86_64")),
             SlashCommand::Rollout | SlashCommand::TestApproval => cfg!(debug_assertions),
             _ => true,
         }

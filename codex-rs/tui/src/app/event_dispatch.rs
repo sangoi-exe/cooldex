@@ -206,6 +206,11 @@ impl App {
         };
         match event {
             AppEvent::OpenDaemonMenu => self.open_daemon_menu(),
+            // Merge-safety anchor: the picker verifies a fresh viewer generation before calling the browser.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            AppEvent::OpenViewers(anchor) => self.open_viewers(app_server, anchor),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            AppEvent::Viewers(event) => self.handle_viewer_event(app_server, event, |url| webbrowser::open(url).is_ok()),
             // Merge-safety anchor: refresh only the local presentation that subscribed to this controller.
             #[cfg(target_os = "linux")]
             AppEvent::WppStatusChanged { presentation, status } => self.wpp_status_changed(app_server, presentation, status),

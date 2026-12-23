@@ -533,6 +533,15 @@ impl ChatWidget {
                 self.add_hooks_output();
             }
             SlashCommand::Daemon => self.app_event_tx.send(AppEvent::OpenDaemonMenu),
+            // Merge-safety anchor: bind the local picker to the displayed thread before app dispatch.
+            SlashCommand::Viewers => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    self.set_queue_autosend_suppressed(true);
+                    self.app_event_tx
+                        .send(AppEvent::OpenViewers(self.thread_id));
+                }
+            }
             SlashCommand::Wpp => {
                 #[cfg(target_os = "linux")]
                 {
@@ -1308,6 +1317,7 @@ impl ChatWidget {
             | SlashCommand::Keymap
             | SlashCommand::Agents
             | SlashCommand::MultiAgents
+            | SlashCommand::Viewers
             | SlashCommand::Permissions
             | SlashCommand::ElevateSandbox
             | SlashCommand::Experimental

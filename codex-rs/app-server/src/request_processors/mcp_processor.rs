@@ -8,10 +8,15 @@ use codex_mcp::ReadResourceRequestParams;
 use codex_mcp::ema_auth_scope;
 use codex_mcp::resolve_oauth_callback;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
+use codex_protocol::computer_use::SESSION_VIEWERS_URI;
+use codex_protocol::computer_use::VIEWER_URI;
 use codex_rmcp_client::EnterpriseOAuthLoginRequest;
 use std::future::Future;
 
 use crate::thread_state::ThreadStateManager;
+
+mod viewers;
 
 const MCP_TOOL_THREAD_ID_META_KEY: &str = "threadId";
 
@@ -80,7 +85,22 @@ impl McpRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: McpResourceReadParams,
+        local: bool,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        // Merge-safety anchor: only the session read reaches local viewers. Ordinary resource reads can wake a dormant client.
+        if params.server == COMPUTER_USE_SERVER_NAME {
+            if params.uri == VIEWER_URI {
+                return Err(invalid_request("viewer status is internal to the sidecar"));
+            }
+            if params.uri == SESSION_VIEWERS_URI {
+                if !local {
+                    return Err(invalid_request("viewer links require a local connection"));
+                }
+                return Box::pin(self.read_session_viewers(request_id, params))
+                    .await
+                    .map(|()| None);
+            }
+        }
         self.read_mcp_resource(request_id, params)
             .await
             .map(|()| None)

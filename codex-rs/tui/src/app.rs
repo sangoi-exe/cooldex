@@ -237,6 +237,8 @@ mod misalignment_policy;
 mod model_defaults;
 mod new_session;
 mod quick_dials;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod viewers;
 #[cfg(target_os = "linux")]
 pub(crate) mod wpp_menu;
 pub(crate) use new_session::has_launch_setting;
@@ -581,6 +583,9 @@ pub(crate) struct App {
     daemon_cli_executable: Option<AbsolutePathBuf>,
     #[cfg(target_os = "linux")]
     wpp_menu: wpp_menu::WppMenuState,
+    // Merge-safety anchor: a viewer reply belongs to one presentation, backend and active thread.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    viewer_request: Option<viewers::ViewerRequest>,
     pub(crate) pending_update_action: Option<UpdateAction>,
     /// Retained through all loop exits so shutdown cannot interrupt stop followed by start.
     daemon_restart: Option<JoinHandle<anyhow::Result<codex_app_server_daemon::LifecycleOutput>>>,
