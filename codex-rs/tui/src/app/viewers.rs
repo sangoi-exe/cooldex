@@ -3,7 +3,6 @@
 use super::*;
 use crate::app_server_session::AppServerConnectionKind;
 use crate::backend_id::BackendId;
-use crate::bottom_pane::SelectionDescriptionLayout;
 use codex_app_server_protocol::McpResourceContent;
 use codex_app_server_protocol::McpResourceReadParams;
 use codex_app_server_protocol::McpResourceReadResponse;
@@ -86,14 +85,24 @@ fn decode(response: McpResourceReadResponse) -> Option<SessionViewers> {
     Some(data)
 }
 
-fn picker(message: &str) -> SelectionViewParams {
+fn picker(message: &str, refresh: Option<ViewerRequest>) -> SelectionViewParams {
+    // A held Enter can reach a replacement list. Its first action must never open a desktop.
+    let (subtitle, first_item) = match refresh {
+        Some(request) => (Some(message.into()), refresh_item(request)),
+        None => (
+            None,
+            SelectionItem {
+                name: message.into(),
+                is_disabled: true,
+                ..Default::default()
+            },
+        ),
+    };
     SelectionViewParams {
         view_id: Some(VIEW_ID),
         title: Some("Desktops da sessão".into()),
-        subtitle: Some(message.into()),
-        description_layout: SelectionDescriptionLayout::SelectedBelowWhenNarrow {
-            min_description_width: 56,
-        },
+        subtitle,
+        items: vec![first_item],
         ..SelectionViewParams::picker()
     }
 }
@@ -121,8 +130,8 @@ fn results(
         Some(data) if data.viewers.is_empty() => "Nenhum desktop ativo.",
         Some(_) => "Links privados. Não compartilhe.",
     };
-    let mut params =
-        picker(&notice.map_or_else(|| status.to_string(), |text| format!("{text} {status}")));
+    let message = notice.map_or_else(|| status.to_string(), |text| format!("{text} {status}"));
+    let mut params = picker(&message, Some(request));
     if let Some(data) = data {
         for row in data.viewers {
             let desktop = row.desktop;
@@ -138,8 +147,10 @@ fn results(
                 desktop_id: desktop.desktop_id,
             });
             params.items.push(SelectionItem {
-                name: format!("{} · {} · {state}", desktop.display, row.agent),
-                description: Some(desktop.url),
+                name: format!(
+                    "{} · {state} · {}  {}",
+                    desktop.display, row.agent, desktop.url
+                ),
                 require_explicit_confirmation: true,
                 actions: vec![Box::new(move |tx| {
                     tx.send(AppEvent::Viewers(ViewerEvent::Read(
@@ -151,7 +162,6 @@ fn results(
             });
         }
     }
-    params.items.push(refresh_item(request));
     params
 }
 
@@ -199,6 +209,7 @@ impl App {
         let Some(anchor) = anchor.filter(|id| self.viewer_anchor(server) == Some(*id)) else {
             self.chat_widget.show_selection_view(picker(
                 "Abra uma sessão local ativa para consultar os desktops.",
+                None,
             ));
             return;
         };
@@ -217,7 +228,7 @@ impl App {
             anchor,
         };
         self.viewer_request = Some(request);
-        let loading = || picker("Consultando desktops…");
+        let loading = || picker("Consultando desktops…", None);
         if !self
             .chat_widget
             .replace_selection_view_if_present(VIEW_ID, loading())
@@ -269,7 +280,7 @@ impl App {
             self.viewer_request = None;
             self.chat_widget.replace_selection_view_if_present(
                 VIEW_ID,
-                picker("Sessão alterada. Reabra /viewers."),
+                picker("Sessão alterada. Reabra /viewers.", None),
             );
             return;
         }
@@ -296,7 +307,7 @@ impl App {
                         );
                         tx.send(AppEvent::Viewers(ViewerEvent::Opened(request, opened)));
                     });
-                    picker("Abrindo no navegador…")
+                    picker("Abrindo no navegador…", None)
                 } else {
                     let notice = if selected.is_none() || data.is_none() {
                         None
@@ -309,13 +320,12 @@ impl App {
                 }
             }
             ViewerEvent::Opened(_, opened) => {
-                let mut params = picker(if opened {
+                let message = if opened {
                     "Link enviado ao navegador."
                 } else {
                     "Não foi possível abrir o navegador."
-                });
-                params.items.push(refresh_item(request));
-                params
+                };
+                picker(message, Some(request))
             }
         };
         self.chat_widget

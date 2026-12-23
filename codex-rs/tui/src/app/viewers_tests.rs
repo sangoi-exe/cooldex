@@ -6,6 +6,9 @@ use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
 use codex_protocol::computer_use::DesktopViewer;
 use codex_protocol::computer_use::SessionViewer;
 use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 
 const ROOT: &str = "http://127.0.0.1:41001/0123456789abcdef0123456789abcdef/";
 const CHILD: &str = "http://127.0.0.1:41002/fedcba9876543210fedcba9876543210/";
@@ -73,6 +76,7 @@ async fn viewer_picker_shows_live_states_and_filters_unsafe_links() {
         assert!(popup.contains(label), "missing {label}: {popup}");
     }
     assert!(!popup.contains("Inválido"));
+    chat.handle_key_event(KeyCode::Down.into());
     chat.handle_key_event(KeyCode::Enter.into());
     assert!(matches!(
         rx.try_recv(),
@@ -86,6 +90,64 @@ async fn viewer_picker_shows_live_states_and_filters_unsafe_links() {
     assert!(render_bottom_popup(&chat, 100).contains("Nenhum desktop ativo"));
     chat.replace_selection_view_if_present(VIEW_ID, results(request, None, None));
     assert!(render_bottom_popup(&chat, 100).contains(UNAVAILABLE));
+}
+
+#[tokio::test]
+async fn viewer_changed_list_does_not_open_the_replacement_on_held_enter() {
+    let (mut chat, _, mut rx, _) = make_chatwidget_manual_with_sender().await;
+    let request = ViewerRequest {
+        id: uuid::Uuid::new_v4(),
+        backend: BackendId::new(),
+        anchor: ThreadId::new(),
+    };
+    let replacement = row("/root/observer", ":91", CHILD);
+    let data = SessionViewers {
+        viewers: vec![replacement.clone()],
+        unavailable: 0,
+    };
+    chat.show_selection_view(results(request, Some(data), Some(CHANGED)));
+    chat.handle_key_event(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::Viewers(ViewerEvent::Read(_, None)))
+    ));
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::Viewers(ViewerEvent::Read(_, Some(selected))))
+            if selected.owner == replacement.thread_id
+                && selected.desktop_id == replacement.desktop.desktop_id
+    ));
+}
+
+#[tokio::test]
+async fn viewer_long_owner_keeps_both_control_states_visible() {
+    let (mut chat, _, _, _) = make_chatwidget_manual_with_sender().await;
+    let request = ViewerRequest {
+        id: uuid::Uuid::new_v4(),
+        backend: BackendId::new(),
+        anchor: ThreadId::new(),
+    };
+    let owner = format!("/root/{}", "a".repeat(110));
+    let mut observer = row(&owner, ":90", ROOT);
+    observer.desktop.connected = true;
+    let mut controlled = row(&format!("{owner}_2"), ":91", CHILD);
+    controlled.desktop.connected = true;
+    controlled.desktop.human_control = true;
+    let data = SessionViewers {
+        viewers: vec![observer, controlled],
+        unavailable: 0,
+    };
+    chat.show_selection_view(results(request, Some(data), None));
+    let popup = render_bottom_popup(&chat, 190);
+    for label in ["somente leitura", "controle humano", &owner, ROOT, CHILD] {
+        assert!(popup.contains(label), "missing {label}: {popup}");
+    }
 }
 
 #[tokio::test]
@@ -118,11 +180,15 @@ async fn viewer_selection_rereads_owner_and_generation_before_opening() -> color
     app.chat_widget
         .show_selection_view(results(request, Some(data.clone()), None));
     app.chat_widget.handle_key_event(KeyCode::Down.into());
+    app.chat_widget.handle_key_event(KeyCode::Down.into());
     app.chat_widget.handle_key_event(KeyCode::Enter.into());
     let AppEvent::Viewers(event @ ViewerEvent::Read(_, Some(_))) = rx.try_recv()? else {
         panic!("expected a fresh read for the selected desktop");
     };
     app.handle_viewer_event(&mut server, event, |_| panic!("opened before a reply"));
+    let loading = render_bottom_popup(&app.chat_widget, 100);
+    assert!(loading.contains("Consultando desktops"));
+    assert!(!loading.contains("no matches"), "{loading}");
     let pending = app.viewer_request.unwrap();
     assert_ne!(pending, request);
     // The fixture has no registered server thread. Keep the selected identity from the actual

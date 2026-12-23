@@ -9,6 +9,7 @@ use codex_config::McpServerDisabledReason;
 use codex_config::McpServerIdpOAuthConfig;
 use codex_config::McpServerTransportConfig;
 use codex_config::RequirementSource;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
 use codex_protocol::mcp_policy::EnvironmentMcpPolicy;
 use codex_utils_path_uri::PathUri;
 
@@ -93,6 +94,12 @@ impl McpServerSource {
             }
             Self::Config | Self::Compatibility { .. } | Self::Extension { .. } => false,
         }
+    }
+
+    // Merge-safety anchor: the desktop belongs to the winning extension, not a namesake server.
+    pub(crate) fn is_computer_use(&self, name: &str) -> bool {
+        name == COMPUTER_USE_SERVER_NAME
+            && matches!(self, Self::Extension { id, .. } if id == COMPUTER_USE_SERVER_NAME)
     }
 
     pub(crate) fn is_host_owned_apps(&self, name: &str, config: &McpServerConfig) -> bool {

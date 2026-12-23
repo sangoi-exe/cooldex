@@ -16,6 +16,7 @@ use anyhow::Context;
 use anyhow::Result;
 use codex_config::AppToolApproval;
 use codex_exec_server::FileSystemSandboxContext;
+use codex_protocol::computer_use::VIEWER_URI;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::PermissionProfile;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -200,6 +201,17 @@ impl McpBinding {
         server: &str,
         params: ReadResourceRequestParams,
     ) -> Result<ReadResourceResult> {
+        // Merge-safety anchor: model resource results enter history. Reject private viewer
+        // status before dispatching to a captured client or waking a deferred one.
+        if params.uri == VIEWER_URI
+            && self
+                .config
+                .mcp_server_catalog
+                .server(server)
+                .is_some_and(|registration| registration.source().is_computer_use(server))
+        {
+            anyhow::bail!("Computer Use viewer status is private to the local picker");
+        }
         if self.clients.client(server).is_some() {
             self.clients.read_resource(server, params).await
         } else {

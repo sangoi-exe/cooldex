@@ -3,6 +3,7 @@ use super::*;
 mod network_policy_tests;
 use crate::McpBinding;
 use crate::McpServerPermissions;
+use crate::binding_clients::McpBindingClients;
 use crate::client_tool_catalog::ClientToolCatalog;
 use crate::elicitation::ElicitationLifecycle;
 use crate::elicitation::ElicitationRequestManager;
@@ -51,6 +52,8 @@ use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_protocol::ToolName;
 use codex_protocol::approvals::ElicitationRequest;
+use codex_protocol::computer_use::COMPUTER_USE_SERVER_NAME;
+use codex_protocol::computer_use::VIEWER_URI;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::McpServerInfo;
 use codex_protocol::models::PermissionProfile;
@@ -976,6 +979,71 @@ pub(crate) async fn viewer_test_connections(
         .unwrap()
         .startup_trigger = Some(watch::channel(false).0);
     Ok(connections)
+}
+
+// Merge-safety anchor: the private viewer must stay out of both model resource paths.
+#[tokio::test]
+async fn model_binding_rejects_private_viewer_before_captured_or_deferred_dispatch()
+-> anyhow::Result<()> {
+    let home = tempdir()?;
+    let server = COMPUTER_USE_SERVER_NAME;
+    let mut config = crate::mcp::tests::test_mcp_config(home.path().into());
+    let mut catalog = crate::ResolvedMcpCatalog::builder();
+    catalog.register(crate::McpServerRegistration::from_extension(
+        server.to_string(),
+        server,
+        0,
+        crate::connection_pool::tests::config(),
+    ));
+    config.mcp_server_catalog = catalog.build();
+    let config = Arc::new(config);
+    let mut connections = viewer_test_connections(Arc::clone(&config)).await?;
+    let bind = |connections, clients| {
+        McpBinding::new(
+            connections,
+            Arc::new(clients),
+            Arc::clone(&config),
+            /*plugins_available*/ false,
+            Arc::default(),
+            HashMap::new(),
+        )
+    };
+    let (client, _) = connections.ready_extension_client(server, server).unwrap();
+    let captured = bind(
+        Arc::clone(&connections),
+        McpBindingClients::new(
+            HashMap::from([(server.to_string(), Arc::new(client))]),
+            Vec::new(),
+        ),
+    );
+    let private = || crate::ReadResourceRequestParams::new(VIEWER_URI);
+    let ordinary = captured
+        .read_resource(
+            server,
+            crate::ReadResourceRequestParams::new("test://public"),
+        )
+        .await?;
+    assert_eq!(ordinary.contents.len(), 1);
+    let captured_denied = captured.read_resource(server, private()).await.is_err();
+    drop(captured);
+
+    let manager = Arc::get_mut(&mut connections).unwrap();
+    let pending = manager.servers.remove("dormant").unwrap();
+    manager.servers.insert(server.to_string(), pending);
+    let deferred = bind(
+        Arc::clone(&connections),
+        McpBindingClients::new(HashMap::new(), vec![server.to_string()]),
+    );
+    let read = deferred.read_resource(server, private());
+    tokio::pin!(read);
+    let deferred_denied = matches!(futures::poll!(&mut read), std::task::Poll::Ready(Err(_)));
+    assert_eq!((captured_denied, deferred_denied), (true, true));
+    assert_eq!(
+        connections.deferred_server_names(),
+        vec![server.to_string()]
+    );
+    connections.shutdown().await;
+    Ok(())
 }
 
 fn create_test_manager_with_failed_apps_startup(
