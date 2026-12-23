@@ -70,6 +70,15 @@ Use the original reviewed report, not a newly generated stage. Readback checks t
 - To replay a verified WSL Nextest archive, use `CARGO_GUARD_RESOURCE_PROFILE=package_test ./scripts/cargo-guard.sh cargo nextest run --archive-file "$archive" --profile local-safe --test-threads 1 --no-tests fail -E "$filter"`. Use the same tested source and inputs, and supply any required cross-package executables. An archive does not compile tests. Nextest rejects build options such as `--build-jobs` with `--archive-file`. The guard omits the automatic build option but still enforces runtime limits and workflow admission.
 - `--json` prints the plan, not the final `verify` verdict. Check terminal status and the execution receipt; resolve relative command log paths against the receipt root. Summarize diagnostics with counts, deltas and pointers to the original evidence. Inspect the underlying evidence for the claim rather than treating a summary as proof.
 
+### Session viewer integration test
+
+To check `/viewers` on Linux x86-64, build the Computer Use sidecar before running the ignored private-instance test. Use the same debug target directory for both commands and a short, fresh `TMPDIR` so the instance socket fits. The test uses an isolated Codex home, a scripted loopback model and two sleeping processes per desktop instead of Xvfb and Openbox. It checks live URLs and ownership across two sessions and a V2 child, not browser rendering or input.
+
+```bash
+CARGO_GUARD_RESOURCE_PROFILE=build ./scripts/cargo-guard.sh cargo build --locked -p codex-computer-use-extension --bin codex-computer-use-mcp
+CARGO_GUARD_RESOURCE_PROFILE=package_test ./scripts/cargo-guard.sh cargo nextest run --locked --lib -p codex-tui --profile local-safe --test-threads 1 --no-tests fail --run-ignored only -E 'test(=app_server_instance::tests::viewers::private_instance_viewers_follow_the_live_family)'
+```
+
 ### Local snapshot commands
 
 - From the repository root, use `./scripts/cargo-guard.sh cargo insta pending-snapshots --manifest-path codex-rs/tui/Cargo.toml` to list pending TUI snapshots and `./scripts/cargo-guard.sh cargo insta show --manifest-path codex-rs/tui/Cargo.toml codex-rs/tui/path/to/file.snap.new` to preview a specific snapshot. Replace the placeholder with the real repository-relative snapshot path. Do not use `-p codex-tui` with these cargo-insta subcommands.
