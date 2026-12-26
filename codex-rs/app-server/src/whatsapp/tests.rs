@@ -385,8 +385,14 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
     let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
     let test = core_test_support::test_codex::test_codex()
         .with_extensions(Arc::new(registry.build()))
-        .build_with_auto_env(&server)
+        .build_with_environment(
+            &server,
+            core_test_support::test_codex::TestEnv::local().await?,
+        )
         .await?;
+    test.codex
+        .thread_extension_data()
+        .get_or_init(Documents::default);
     let manager = Arc::downgrade(&test.thread_manager);
     let config_manager =
         ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
@@ -403,11 +409,17 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
         attachment: None,
         whatsapp_id: whatsapp_id.into(),
     };
+    let mut first = question_answer(0, "First?", "", "wa-first");
+    first.attachment = Some(codex_wpp_server::Attachment {
+        kind: codex_wpp_server::AttachmentKind::Document,
+        filename: Some("notes.txt".into()),
+        data_base64: "bm90ZXM=".into(),
+    });
     admit_answer(
         manager.clone(),
         config_manager.clone(),
         admission.clone(),
-        question_answer(0, "First?", "first answer", "wa-first"),
+        first,
     )
     .await?;
     tokio::time::timeout(
@@ -457,6 +469,12 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
         messages[1].images,
         Some(vec![format!("data:image/png;base64,{png}")])
     );
+    let first = question_reply_payload(&messages[0].message);
+    let document = first[0]["answer"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("Attached document: "))
+        .expect("captionless answer must identify the staged document");
+    assert_eq!(std::fs::read_to_string(document)?, "notes");
     assert_eq!(
         messages
             .iter()
@@ -464,7 +482,7 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
             .collect::<Vec<_>>(),
         vec![
             serde_json::json!([{
-                "answer": "first answer", "question": "First?",
+                "answer": format!("Attached document: {document}"), "question": "First?",
                 "questionItemId": "[\"request_user_input_async\",\"item-a\",0]",
             }]),
             serde_json::json!([{
@@ -473,6 +491,14 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
             }]),
         ]
     );
+    core_test_support::wait_for_successful_turn(&test.codex).await;
+    let requests = core_test_support::responses::received_responses_requests(&server).await;
+    let request = requests.last().expect("model input");
+    assert_eq!(
+        request.message_input_image_urls("user"),
+        vec![format!("data:image/png;base64,{png}")]
+    );
+    assert!(request.body_contains_text(document));
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }
