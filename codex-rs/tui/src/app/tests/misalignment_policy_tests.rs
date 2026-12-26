@@ -55,6 +55,9 @@ async fn misalignment_continuation_requires_current_review_and_submits_once() ->
         (false, false, false, true, true, true),
     ] {
         let (mut app, mut rx, _) = make_test_app_with_channels().await;
+        // Merge-safety anchor: the manual widget bypasses startup's backend capability selection.
+        app.chat_widget
+            .set_command_center_enabled(app.app_server_target.supports_command_center());
         app.chat_widget
             .set_feature_enabled(Feature::CliDaybreak, rollout_enabled);
         app.chat_widget
