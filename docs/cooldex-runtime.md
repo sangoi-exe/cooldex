@@ -153,6 +153,12 @@ With the default bindings, focus a committed `Explored` group and press Enter to
 
 [`/side` and `/btw`](../codex-rs/tui/src/chatwidget/slash_dispatch.rs) use [ordinary thread navigation](../codex-rs/tui/src/app/side.rs) to enter a side conversation and return to its parent, without parking a companion pane. The terminal handles ordinary right-click paste. The TUI handles [keyboard and image paste](../codex-rs/tui/src/app/clipboard.rs).
 
+On WSL, use Alt+Z or F7 to [undo a draft edit](../codex-rs/tui/src/bottom_pane/chat_composer/edit_history.rs). Add Shift to redo it. The history includes text, cursor, image references, mentions, shell mode and pending paste contents. Ordinary typing and backspaces form separate groups. The composer keeps up to 64 committed edits within a shared 8 MiB budget. Submission ends the draft history. Vim uses its own bindings. Customize `composer.undo` and `composer.redo` in the keymap.
+
+Use Alt+Shift+Left or Alt+H for [Back](../codex-rs/tui/src/app/view_navigation.rs) and Alt+Shift+Right or Alt+L for Forward. The TUI remembers up to 100 visits in memory, including the backend, root conversation and focused thread. Opening another destination after going back replaces the forward path. A canceled switch does not advance the cursor. The keymap actions are `global.back` and `global.forward`. Existing explicit shortcuts and chord prefixes take priority over these defaults.
+
+If a message is accepted while the last displayed hint still offers to interrupt and send it, the TUI ignores one late interrupt and shows a notice. A new keypress can interrupt immediately. The protection ends when the TUI redraws without that hint.
+
 For terminals without bracketed paste, the [paste detector](../codex-rs/tui/src/bottom_pane/paste_burst.rs) keeps a short continuation interval after a timed flush. With detection enabled, line breaks and indentation in a recognized paste stay in the draft, including during startup. An explicit submission ends the interval. [Restricted editing](../codex-rs/tui/src/bottom_pane/chat_composer/reconnect.rs) while disconnected or on an unavailable thread preserves accepted text but disables burst detection and reserves Enter and Tab for its own controls.
 
 ### Fixed displayed history
@@ -163,7 +169,9 @@ On [startup](../codex-rs/tui/src/app/startup.rs) with a new private server, a fi
 
 For persistent threads with paginated history, the [listener](../codex-rs/app-server/src/request_processors/thread_lifecycle.rs) checks successful MCP calls against storage in batches of 100. The [active turn](../codex-rs/app-server-protocol/src/protocol/thread_history.rs) releases a result only when the saved turn, call and complete result including metadata match. Its slot, birth and timing remain. A full reconnect filters the active turn by birth first, then reads missing results by ID from storage, not from a potentially stale prepared page. A missing result fails the full view. Cold `NotLoaded` headers still use ordinary paging.
 
-[Durable `/export`](../codex-rs/tui/src/app/transcript_export.rs) follows advancing cursors even across empty pages. A repeated turn or item cursor or an item without a matching turn stops export before writing. [Ordinary resume](../codex-rs/tui/src/app_server_session/history.rs) keeps best-effort paging. Ephemeral export uses the visible transcript.
+During a pending or running turn, [`/export`](../codex-rs/tui/src/app/transcript_export.rs) saves only loaded messages, including the unfinished Markdown response. Older pages can be missing. The destination picker and filename prompt keep this choice even if the turn ends before you confirm. If a turn starts while a complete export is pending, the TUI refuses it rather than saving a partial transcript.
+
+An idle durable export follows advancing cursors even across empty pages. A repeated turn or item cursor or an item without a matching turn stops export before writing. [Ordinary resume](../codex-rs/tui/src/app_server_session/history.rs) keeps best-effort paging. Ephemeral export uses the visible transcript.
 
 The first native page is immediately eligible for display. When the [pager](../codex-rs/tui/src/app/history_pagination.rs) requests another older page to fill the scrollback, the TUI can batch subsequent redraws for up to five seconds. Finishing the refill, abandoning a request or resizing can flush the buffered display sooner. The deadline does not delay the first page or block edits to the draft.
 
@@ -230,6 +238,8 @@ Project trust falls back to `[projects].trust_level` when no applicable explicit
 Separate typed runtime lanes identify local packages by canonical direct source or managed-daemon release ancestry, not basename, version, or Git branch. Preserve local advertised-socket ownership validation and each lane's pinned subordinate managed package, daemon state, and transport namespace. Authentication, general configuration, SQLite, and history remain shared. See [install identity](../codex-rs/install-context/src/lib.rs), [daemon ownership](../codex-rs/app-server-daemon/src/lib.rs), [socket verification](../codex-rs/app-server-transport/src/transport/unix_socket.rs), and [transport paths](../codex-rs/app-server-transport/src/transport/mod.rs). Operations remain owned by [local complete-package promotion](cooldex-operations.md#branch-scoped-local-complete-package-promotion).
 
 ### Interactive replies
+
+An unsent [answer draft](../codex-rs/tui/src/bottom_pane/async_questions/state.rs) stays in its conversation's question editor after completion, interruption, ordinary failure or a new turn. Reopen it with Shift+Left or Alt+Up. Send it explicitly, queue it or press Ctrl+] to discard it. A matching answer from another client also resolves the question. A retained draft does not request attention or run a countdown. It never joins the main prompt or transfers to a fork. Drafts stay in TUI memory, not in the transcript. Closing the conversation or exiting the TUI discards them. The existing input lockout for a misalignment policy violation still clears drafts.
 
 MCP peers assign request IDs independently. When the [Streamable HTTP adapter](../codex-rs/rmcp-client/src/http_client_adapter.rs) posts a JSON-RPC result or error, it handles session expiry and authentication first. It accepts HTTP 202 or 204 as acknowledgement. It must not dispatch a JSON or SSE body from that POST to a pending local request with the same ID.
 
