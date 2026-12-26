@@ -5,6 +5,13 @@
 //! compaction exists. Items are returned in chronological order.
 
 use crate::RolloutItem;
+use codex_protocol::items::TurnItem;
+use codex_protocol::protocol::EventMsg;
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::Map;
+use serde_json::Value;
+use serde_json::json;
 
 /// Whether a reverse model-context scan needs more rollout items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,3 +64,97 @@ impl ModelContextScan {
         self.items_newest_first
     }
 }
+
+// Merge-safety anchor: retain the canonical timestamp and typed ordinal decoder even when skipping display data.
+pub(crate) fn parse_model_context_line(bytes: &[u8]) -> serde_json::Result<crate::RolloutLine> {
+    let mut line = match str::from_utf8(bytes).ok().and_then(project_mcp_completion) {
+        Some(value) => crate::decode_rollout_line(value)?,
+        None => crate::parse_rollout_line_bytes(bytes)?,
+    };
+    project_for_model_context(&mut line.item);
+    Ok(line)
+}
+
+fn project_for_model_context(item: &mut RolloutItem) {
+    let RolloutItem::EventMsg(EventMsg::ItemCompleted(completed)) = item else {
+        return;
+    };
+    match &mut completed.item {
+        TurnItem::CommandExecution(cmd) => cmd.aggregated_output = None,
+        TurnItem::McpToolCall(call) => {
+            call.result = None;
+            // Resource origins compare the requested account with the resolved link_id.
+            call.arguments = match (
+                &call.mcp_app_resource_uri,
+                call.arguments.get("link_id").and_then(Value::as_str),
+            ) {
+                (Some(_), Some(requested)) => json!({"link_id": requested}),
+                _ => Value::Null,
+            };
+        }
+        _ => {}
+    }
+}
+
+// Decode widget arguments to recover the requested account.
+fn project_mcp_completion(json: &str) -> Option<Value> {
+    if json.len() < 4096
+        || !json.contains("\"McpToolCall\"")
+        || json.contains("\"mcpAppResourceUri\"")
+    {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    struct Record {
+        payload: Event,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    }
+    #[derive(Deserialize)]
+    struct Event {
+        item: Call,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    }
+    #[derive(Deserialize)]
+    struct Call {
+        #[serde(rename = "arguments")]
+        _arguments: IgnoredAny,
+        #[serde(rename = "result", default)]
+        _result: Option<ResultShape>,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    }
+
+    // CallToolResult requires an array of arbitrary JSON values and a boolean or null error flag.
+    #[derive(Deserialize)]
+    struct ResultShape {
+        #[serde(rename = "content")]
+        _content: Vec<IgnoredAny>,
+        #[serde(rename = "isError")]
+        _is_error: Option<bool>,
+    }
+
+    let mut record = serde_json::from_str::<Record>(json).ok()?;
+    let mut event = record.payload;
+    let mut call = event.item.fields;
+    if record.fields.get("type")? != "event_msg"
+        || event.fields.get("type")? != "item_completed"
+        || call.get("type")? != "McpToolCall"
+        // Escaped JSON keys can bypass the literal check above.
+        || call.contains_key("mcpAppResourceUri")
+    {
+        return None;
+    }
+    call.insert("arguments".into(), Value::Null);
+    event.fields.insert("item".into(), Value::Object(call));
+    record
+        .fields
+        .insert("payload".into(), Value::Object(event.fields));
+    Some(Value::Object(record.fields))
+}
+
+#[cfg(test)]
+#[path = "model_context_tests.rs"]
+mod tests;

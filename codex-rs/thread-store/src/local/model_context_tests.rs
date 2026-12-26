@@ -24,6 +24,7 @@ use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -198,14 +199,47 @@ async fn fork_context_excludes_items_after_frozen_cutoff() {
     let home = TempDir::new().expect("temp dir");
     let uuid = Uuid::from_u128(/*v*/ 1007);
     let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread id");
+    let completion = |item| {
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id,
+            turn_id: "frozen-turn".into(),
+            item: serde_json::from_value(item).expect("completed tool"),
+            content_token_count: None,
+            started_at_ms: None,
+            completed_at_ms: 1,
+        }))
+    };
+    let command = json!({
+        "type": "CommandExecution", "id": "cmd", "command": ["ls"],
+        "cwd": "file:///tmp", "parsed_cmd": [], "source": "agent",
+        "status": "completed", "exit_code": 0
+    });
+    let widget = json!({
+        "type": "McpToolCall", "id": "call", "server": "codex_apps", "tool": "lookup",
+        "status": "completed", "connectorId": "app", "mcpAppResourceUri": "ui://widget",
+        "linkId": "resolved", "arguments": {"link_id": "requested"}
+    });
+    let mut displayed_command = command.clone();
+    displayed_command["aggregated_output"] = json!("stdout");
+    let mut displayed_widget = widget.clone();
+    displayed_widget["arguments"]["query"] = json!("lookup");
+    displayed_widget["result"] = json!({"content": [{"text": "x".repeat(8192)}]});
+    let checkpoint = compacted("checkpoint", Some(Vec::new()));
     let path = write_ordinaled_paginated_rollout(
         home.path(),
         "2025-01-03T13-00-06",
         uuid,
-        [turn_started("frozen-turn"), user_message("frozen message")],
+        [
+            user_message("superseded"),
+            checkpoint.clone(),
+            turn_started("frozen-turn"),
+            user_message("frozen message"),
+            completion(displayed_command.clone()),
+            completion(displayed_widget.clone()),
+        ],
     );
     let history_base =
-        history_position(path.as_path(), thread_id, /*end_ordinal_exclusive*/ 3);
+        history_position(path.as_path(), thread_id, /*end_ordinal_exclusive*/ 7);
     append_items(path.as_path(), [user_message("later message")]);
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let lineage = store
@@ -222,12 +256,27 @@ async fn fork_context_excludes_items_after_frozen_cutoff() {
 
     let expected = vec![
         RolloutItem::SessionMeta(Box::new(session_meta)),
+        checkpoint,
         turn_started("frozen-turn"),
         user_message("frozen message"),
+        completion(command),
+        completion(widget),
     ];
     assert_eq!(
         serde_json::to_value(context).expect("serialize fork context"),
         serde_json::to_value(expected).expect("serialize expected fork context")
+    );
+    let (full, _, _) = codex_rollout::RolloutRecorder::load_rollout_items(&path)
+        .await
+        .expect("load full history");
+    assert_eq!(
+        serde_json::to_value(&full[full.len() - 3..]).unwrap(),
+        serde_json::to_value([
+            completion(displayed_command),
+            completion(displayed_widget),
+            user_message("later message")
+        ])
+        .unwrap()
     );
 }
 
