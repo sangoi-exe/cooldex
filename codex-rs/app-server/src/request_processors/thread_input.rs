@@ -9,7 +9,7 @@ pub(super) const DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR: &str =
     "direct app-server input is not allowed for multi-agent v2 sub-agents";
 
 /// Mirrors the ownership policy in request validation and thread capability responses.
-pub(super) fn can_accept_direct_input(
+pub(crate) fn can_accept_direct_input(
     multi_agent_version: Option<MultiAgentVersion>,
     session_source: &SessionSource,
 ) -> bool {

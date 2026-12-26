@@ -139,16 +139,20 @@ with socket.socket(socket.AF_UNIX) as listener:
     app.finish_wpp_request(&server, request_id, result);
     let popup = render_bottom_popup(&app.chat_widget, 100);
     assert!(popup.contains("Socket órfão detectado"));
-    assert!(popup.contains("Liberar socket e reconectar"));
+    assert!(popup.contains("Doctor"));
+    assert!(!popup.contains("Liberar socket e reconectar"));
+    enter_orphan_doctor(&mut app, &server, &mut rx)?;
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let AppEvent::WppAction(action @ WppAction::Back(_)) = rx.try_recv()? else {
+        panic!("default selection must cancel recovery");
+    };
+    app.handle_wpp_action(&server, action);
+    assert!(app.wpp_menu.pending.is_none());
     assert!(socket.exists());
     assert!(!home.path().join("starts").exists());
     assert!(rx.try_recv().is_err());
 
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    let action = match rx.try_recv()? {
-        AppEvent::WppAction(action @ WppAction::ReleaseSocket(_)) => action,
-        other => panic!("unexpected menu event: {other:?}"),
-    };
+    let action = confirm_orphan(&mut app, &server, &mut rx)?;
     app.handle_wpp_action(&server, action);
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     let outcome = result.expect("explicit recovery reaches the isolated service");
@@ -233,6 +237,11 @@ mod recovery_lifecycle;
 
 #[path = "wpp_menu_live_tests.rs"]
 mod live_menu;
+
+#[path = "wpp_menu_doctor_tests.rs"]
+mod doctor_tests;
+use doctor_tests::confirm_orphan;
+use doctor_tests::enter_orphan_doctor;
 
 #[tokio::test]
 async fn menu_exposes_link_state_and_desired_global_settings_without_opening_a_browser() {
@@ -454,6 +463,8 @@ pub(crate) async fn assert_private_child_menu_reaches_broker(
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
+    Diagnose,
+    RestartBrowser(u64),
     Status,
     Set(SettingChange),
     Pair(u64),
@@ -461,6 +472,7 @@ enum Call {
 }
 
 struct FakeControl {
+    stall_diagnosis: bool,
     status: ChannelStatus,
     pair: std::result::Result<PairingPage, ()>,
     fail_logout: bool,
@@ -468,6 +480,21 @@ struct FakeControl {
 }
 
 impl WppControl for FakeControl {
+    async fn diagnose(&mut self) -> std::result::Result<ChannelStatus, ()> {
+        self.calls.push(Call::Diagnose);
+        if self.stall_diagnosis {
+            return std::future::pending().await;
+        }
+        Ok(self.status)
+    }
+
+    async fn restart_browser(&mut self, revision: u64) -> std::result::Result<ChannelStatus, ()> {
+        self.calls.push(Call::RestartBrowser(revision));
+        (revision == self.status.revision)
+            .then_some(self.status)
+            .ok_or(())
+    }
+
     fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>> {
         watch::channel(None).1
     }
@@ -505,6 +532,7 @@ impl WppControl for FakeControl {
 
 fn fake() -> FakeControl {
     FakeControl {
+        stall_diagnosis: false,
         status: status(LinkState::Unlinked),
         pair: Err(()),
         fail_logout: false,

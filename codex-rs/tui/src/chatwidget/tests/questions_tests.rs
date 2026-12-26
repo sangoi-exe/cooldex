@@ -1063,6 +1063,39 @@ prompt_stack_back = ["ctrl-x down", "shift-right"]
 }
 
 #[tokio::test]
+async fn image_answer_resolves_its_question_live_and_on_replay() {
+    for replay_kind in [None, Some(ReplayKind::ThreadSnapshot)] {
+        let (mut chat, _rx, _op_rx) = make_chatwidget_manual(None).await;
+        chat.add_async_questions("questions", &questions());
+        let item = AppServerThreadItemPayload::UserMessage {
+            id: "answer".into(),
+            client_id: Some("wa-photo".into()),
+            content: vec![
+                UserInput::Text {
+                    text: r#"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"questions\",0]","question":"Which way?","answer":"Attached image"}]</send_user_message_question_reply>"#.into(),
+                    text_elements: Vec::new(),
+                },
+                UserInput::Image {
+                    image: codex_app_server_protocol::ImageReference::Inline { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into() },
+                    detail: None,
+                },
+            ],
+        };
+        chat.handle_server_notification(
+            ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                "thread".into(),
+                "turn".into(),
+                item,
+                None,
+                0,
+            )),
+            replay_kind,
+        );
+        assert_eq!(question_count(&chat), 1);
+    }
+}
+
+#[tokio::test]
 async fn desktop_async_answer_dismisses_only_its_question_and_preserves_the_other_draft() {
     for replay_kind in [None, Some(ReplayKind::ThreadSnapshot)] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;

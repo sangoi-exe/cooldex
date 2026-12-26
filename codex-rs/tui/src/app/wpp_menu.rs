@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
+mod doctor;
 mod live;
 
 const WPP_VIEW_ID: &str = "wpp-personal-channel";
@@ -40,13 +41,14 @@ struct InitiatedPairing {
 pub(super) struct WppMenuState {
     controller: Arc<Mutex<Option<WppConnection>>>,
     status: Option<ChannelStatus>,
-    orphan: Option<(u64, crate::backend_id::BackendId, OrphanSocket)>,
+    orphan: Option<OrphanSocket>,
     next_request_id: u64,
     pending: Option<(u64, crate::backend_id::BackendId)>,
     presentation: Option<(u64, crate::backend_id::BackendId)>,
     forwarder: Option<AbortOnDropHandle<()>>,
     initiated: Option<InitiatedPairing>,
     selected: Option<usize>,
+    doctor: Option<u64>,
 }
 
 impl WppMenuState {
@@ -56,6 +58,7 @@ impl WppMenuState {
         self.forwarder = None;
         self.initiated = None;
         self.selected = None;
+        self.doctor = None;
         self.pending = None;
         self.status = None;
         self.orphan = None;
@@ -71,6 +74,9 @@ struct WppConnection {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WppAction {
     Dismiss(u64),
+    Doctor,
+    Back(u64),
+    RestartBrowser(u64, u64),
     ReleaseSocket(u64),
     Pair(u64),
     ConfirmLogout(u64),
@@ -82,6 +88,8 @@ pub(crate) enum WppAction {
 #[derive(Debug)]
 enum WppRequest {
     Status,
+    Diagnose,
+    RestartBrowser(u64),
     ReleaseSocket(OrphanSocket),
     Pair(u64),
     Logout(u64),
@@ -101,6 +109,7 @@ pub(crate) enum WppOutcome {
 
 #[derive(Debug)]
 pub(crate) enum WppFailure {
+    DiagnosisUnavailable,
     Unconfigured,
     InvalidConfig,
     Unavailable,
@@ -130,6 +139,9 @@ impl Renderable for WppHeader {
 
 fn failure_message(failure: WppFailure) -> &'static str {
     match failure {
+        WppFailure::DiagnosisUnavailable => {
+            "Diagnóstico inconclusivo. Nenhuma recuperação foi iniciada. Reabra /wpp para verificar."
+        }
         WppFailure::Unconfigured => "Canal não configurado no config.toml do usuário.",
         WppFailure::InvalidConfig => {
             "Configuração do canal incompleta ou inválida no config.toml do usuário."
@@ -145,7 +157,7 @@ fn failure_message(failure: WppFailure) -> &'static str {
     }
 }
 
-fn orphan_menu_params(request_id: u64) -> SelectionViewParams {
+fn orphan_menu_params() -> SelectionViewParams {
     SelectionViewParams {
         view_id: Some(WPP_VIEW_ID),
         allow_input_when_disconnected: true,
@@ -153,13 +165,7 @@ fn orphan_menu_params(request_id: u64) -> SelectionViewParams {
             Line::from("WhatsApp pessoal".bold()),
             Line::from("Socket órfão detectado"),
         ])),
-        items: vec![SelectionItem {
-            name: "Liberar socket e reconectar".to_string(),
-            actions: vec![Box::new(move |tx| {
-                tx.send(AppEvent::WppAction(WppAction::ReleaseSocket(request_id)))
-            })],
-            ..Default::default()
-        }],
+        items: vec![doctor::entry()],
         ..SelectionViewParams::picker()
     }
 }
@@ -173,7 +179,10 @@ fn wpp_menu_params(
         Some(LinkState::Checking) => "Vínculo: verificando",
         Some(LinkState::Linked) => "Vínculo: vinculado",
         Some(LinkState::Unlinked) => "Vínculo: não vinculado",
-        Some(LinkState::Unavailable) => "Vínculo: indisponível (perfil ainda não está pronto)",
+        Some(LinkState::Unavailable) => "Vínculo: indisponível (causa desconhecida)",
+        Some(LinkState::BrowserMissing) => "Vínculo: Chromium do canal ausente",
+        Some(LinkState::PageUnresponsive) => "Vínculo: página do WhatsApp sem resposta",
+        Some(LinkState::ProfileInUse) => "Vínculo: acesso exclusivo ao perfil não confirmado",
         None => "Vínculo: estado desconhecido",
     };
     header.push(Line::from(link_text));
@@ -208,7 +217,11 @@ fn wpp_menu_params(
                     ..Default::default()
                 });
             }
-            LinkState::Checking | LinkState::Unavailable => {
+            LinkState::Checking
+            | LinkState::Unavailable
+            | LinkState::BrowserMissing
+            | LinkState::PageUnresponsive
+            | LinkState::ProfileInUse => {
                 items.push(SelectionItem {
                     name: "Vincular / Desvincular".to_string(),
                     disabled_reason: Some("Aguarde o perfil estar disponível".to_string()),
@@ -248,6 +261,7 @@ fn wpp_menu_params(
             })],
             ..Default::default()
         });
+        items.push(doctor::entry());
     }
     SelectionViewParams {
         view_id: Some(WPP_VIEW_ID),
@@ -341,22 +355,17 @@ impl App {
         if self.wpp_menu.pending.is_some() {
             return;
         }
-        if let WppAction::ReleaseSocket(request_id) = action {
-            if let Some((id, backend, orphan)) = self.wpp_menu.orphan.take()
-                && id == request_id
-                && backend == app_server.backend_id()
-            {
-                self.begin_wpp_request(
-                    WppRequest::ReleaseSocket(orphan),
-                    server_home,
-                    app_server.backend_id(),
-                );
-            } else {
-                self.replace_wpp_menu(
-                    None,
-                    Some("O estado do socket mudou. Reabra /wpp para verificar."),
-                );
-            }
+        if matches!(
+            action,
+            WppAction::Doctor
+                | WppAction::Back(_)
+                | WppAction::ReleaseSocket(_)
+                | WppAction::RestartBrowser(..)
+        ) {
+            self.handle_doctor_action(action, app_server.backend_id(), server_home);
+            return;
+        }
+        if self.wpp_menu.doctor.is_some() {
             return;
         }
         let Some(status) = self.wpp_menu.status else {
@@ -428,6 +437,7 @@ impl App {
             self.wpp_menu.presentation = Some((request_id, backend_id));
         }
         self.wpp_menu.pending = Some((request_id, backend_id));
+        self.wpp_menu.doctor = matches!(request, WppRequest::Diagnose).then_some(request_id);
         self.wpp_menu.selected = self
             .chat_widget
             .selected_index_for_present_view(WPP_VIEW_ID);
@@ -465,12 +475,16 @@ impl App {
             Ok(outcome) => self.apply_wpp_outcome(outcome),
             Err(WppFailure::OrphanSocket(orphan)) => {
                 self.wpp_menu.status = None;
-                self.wpp_menu.orphan = Some((request_id, pending_backend, orphan));
-                self.replace_wpp_view(orphan_menu_params(request_id));
+                self.wpp_menu.orphan = Some(orphan);
+                self.replace_wpp_view(orphan_menu_params());
             }
             Err(failure) => {
+                self.wpp_menu.doctor = None;
                 self.wpp_menu.orphan = None;
-                if matches!(failure, WppFailure::ActionUncertain)
+                if matches!(
+                    failure,
+                    WppFailure::ActionUncertain | WppFailure::DiagnosisUnavailable
+                ) && self.wpp_menu.status.is_some()
                     && let Some((presentation, _)) = self.wpp_menu.presentation
                 {
                     self.refresh_wpp_status(presentation, Some(failure_message(failure)));
@@ -525,6 +539,9 @@ async fn perform_wpp_request(
     let is_recovery = matches!(&request, WppRequest::ReleaseSocket(_));
     let is_status = matches!(&request, WppRequest::Status);
     let request = if slot.is_none() {
+        if matches!(&request, WppRequest::Diagnose) {
+            return Err(WppFailure::DiagnosisUnavailable);
+        }
         if !matches!(&request, WppRequest::Status | WppRequest::ReleaseSocket(_)) {
             return Err(WppFailure::ActionUncertain);
         }
@@ -617,6 +634,11 @@ async fn same_home(local: &Path, server: &Path) -> bool {
 }
 
 trait WppControl {
+    fn diagnose(&mut self) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
+    fn restart_browser(
+        &mut self,
+        revision: u64,
+    ) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
     fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>>;
     fn status(&mut self) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
     fn set(
@@ -634,6 +656,16 @@ trait WppControl {
 }
 
 impl WppControl for Controller {
+    async fn diagnose(&mut self) -> std::result::Result<ChannelStatus, ()> {
+        Controller::diagnose(self).await.map_err(|_| ())
+    }
+
+    async fn restart_browser(&mut self, revision: u64) -> std::result::Result<ChannelStatus, ()> {
+        Controller::restart_browser(self, revision)
+            .await
+            .map_err(|_| ())
+    }
+
     fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>> {
         Controller::subscribe(self)
     }
@@ -664,6 +696,16 @@ where
 {
     match request {
         WppRequest::ReleaseSocket(_) => unreachable!("recovery connects before control dispatch"),
+        WppRequest::Diagnose => tokio::time::timeout(Duration::from_secs(30), control.diagnose())
+            .await
+            .map_err(|_| WppFailure::DiagnosisUnavailable)?
+            .map(WppOutcome::Status)
+            .map_err(|_| WppFailure::DiagnosisUnavailable),
+        WppRequest::RestartBrowser(revision) => control
+            .restart_browser(revision)
+            .await
+            .map(WppOutcome::Status)
+            .map_err(|_| WppFailure::ActionUncertain),
         WppRequest::Status => {
             let updates = control.subscribe();
             let status = control

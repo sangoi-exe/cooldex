@@ -77,7 +77,7 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
     const context = vm.createContext({ window: { require: name => {
         if (!(name in modules)) throw new Error(`unexpected module ${name}`);
         return modules[name];
-    } }, setTimeout, Date, Promise });
+    } }, setTimeout, Date, Promise, Blob, btoa });
     const adapter = vm.runInContext(source, context)(number);
     return { adapter, socket, bus, modules, control, phone, lid, other };
 }
@@ -202,10 +202,90 @@ async function main() {
     assert.equal(JSON.stringify(status).includes('private quote content'), false);
 
     await representationCases();
+    await mediaCases();
     await unavailableSentIdCases();
     await targetIdentityCases();
     await relinkCases();
     await qrRefreshCases();
+}
+
+async function mediaCases() {
+    const { adapter, socket, control, modules, lid, other } = fixture();
+    await ready({ adapter, socket });
+    const id = 'false_12345@lid_MEDIA';
+    const quote = { id: { _serialized: sentId, remote: lid, fromMe: true } };
+    let current;
+    let downloads = 0;
+    let cached;
+    modules.WAWebCollections.Msg.get = key => key === id ? current : undefined;
+    modules.WAWebMediaInMemoryBlobCache = { InMemoryMediaBlobCache: {
+        get: hash => hash === 'hash' ? cached : undefined,
+    } };
+    function receive(overrides = {}) {
+        current = {
+            id: { _serialized: id, remote: lid, fromMe: false },
+            isNewMsg: true, type: 'image', body: 'thumbnail', size: 3, quote,
+            serialize() { return { quotedMsg: this.quote }; },
+            mediaData: { mediaStage: 'RESOLVED' },
+            mediaObject: { filehash: 'hash', mediaBlob: { forceToBlob: () => new Blob(['abc']) } },
+            async downloadMedia() { downloads++; },
+            ...overrides,
+        };
+        control.add(current);
+        return adapter.poll().messages;
+    }
+    const request = { id, quoted_id: sentId, kind: 'image', text: '' };
+    for (const forbidden of [
+        { isViewOnce: true }, { broadcast: true }, { isStatusV3: true }, { type: 'video' },
+        { isNewMsg: false }, { id: { _serialized: id, remote: other, fromMe: false } },
+        { quote: { id: { ...quote.id, remote: other } } },
+    ]) {
+        assert.equal(receive(forbidden).length, 0);
+        assert.equal(await adapter.download(request, 3), null);
+    }
+    const [photo] = receive();
+    assert.deepEqual({ ...photo }, { id, quoted_id: sentId, attachment_kind: 'image', text: '' });
+    assert.equal(downloads, 0);
+    assert.equal((await adapter.download(request, 3)).data_base64, 'YWJj');
+    assert.equal(await adapter.download(request, 3), null);
+    assert.equal(downloads, 1);
+
+    cached = new Blob(['xyz']);
+    const [document] = receive({ type: 'document', filename: 'file.pdf', caption: '1' });
+    assert.equal(document.text, '1');
+    assert.equal(document.attachment_kind, 'document');
+    const result = await adapter.download({ ...request, kind: 'document', text: '1' }, 3);
+    assert.deepEqual({ ...result }, { kind: 'document', filename: 'file.pdf', data_base64: 'eHl6' });
+    assert.equal(downloads, 2);
+
+    for (const wrong of [{ quoted_id: 'wrong' }, { kind: 'document' }, { text: 'different' }]) {
+        receive();
+        assert.equal(await adapter.download({ ...request, ...wrong }, 3), null);
+    }
+    receive({ size: 4 });
+    assert.equal(await adapter.download(request, 3), null);
+    receive();
+    current = { ...current };
+    assert.equal(await adapter.download(request, 3), null);
+    assert.equal(downloads, 2);
+    cached = new Blob(['oversized']);
+    assert.equal(receive({ caption: 'not text alone' }).length, 1);
+    assert.equal(await adapter.download({ ...request, text: 'not text alone' }, 3), null);
+    assert.equal(adapter.poll().messages.length, 0);
+    cached = null;
+    for (const change of [
+        () => { current = { ...current }; },
+        () => { current.type = 'document'; },
+        () => { current.quote = null; },
+        () => { current.mediaData.mediaStage = 'ERROR_EXPIRED'; },
+        () => { throw new Error('private filename'); },
+        () => { socket.hasSynced = false; },
+        () => { adapter.logout(); socket.hasSynced = true; },
+    ]) {
+        socket.hasSynced = true;
+        receive({ async downloadMedia() { await Promise.resolve(); change(); } });
+        assert.equal(await adapter.download(request, 3), null);
+    }
 }
 
 async function qrRefreshCases() {

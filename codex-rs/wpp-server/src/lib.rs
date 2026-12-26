@@ -16,11 +16,17 @@ pub use client::OrphanSocket;
 #[cfg(target_os = "linux")]
 pub use protocol::Answer;
 #[cfg(target_os = "linux")]
+pub use protocol::Attachment;
+#[cfg(target_os = "linux")]
+pub use protocol::AttachmentKind;
+#[cfg(target_os = "linux")]
 pub use protocol::ChannelSettings;
 #[cfg(target_os = "linux")]
 pub use protocol::ChannelStatus;
 #[cfg(target_os = "linux")]
 pub use protocol::LinkState;
+#[cfg(target_os = "linux")]
+pub use protocol::MAX_ATTACHMENT_BYTES;
 #[cfg(target_os = "linux")]
 pub use protocol::Message;
 #[cfg(target_os = "linux")]

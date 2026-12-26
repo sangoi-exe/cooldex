@@ -1080,8 +1080,12 @@ while True:
 "#,
     )?;
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-    let (mut browser, _incoming) =
-        Browser::launch(&executable, directory.path(), "5511999999999").await?;
+    let (mut browser, _incoming) = Browser::launch(
+        &executable,
+        &directory.path().join("chromium"),
+        "5511999999999",
+    )
+    .await?;
     let pid = browser
         .process
         .child
@@ -1133,7 +1137,7 @@ async fn stuck_owned_process_group_is_killed_after_grace_period() -> anyhow::Res
         .process_group(0)
         .kill_on_drop(true);
     let child = command.spawn()?;
-    let mut process = BrowserProcess::new(child)?;
+    let mut process = BrowserProcess::new(child, tempfile::tempfile()?)?;
     let child_pid = timeout(Duration::from_secs(2), async {
         loop {
             if let Ok(value) = std::fs::read_to_string(&marker)
@@ -1188,7 +1192,7 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
         ),
     )?;
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
-    let mut transport = spawn_chromium(&launcher, directory.path())?;
+    let mut transport = spawn_chromium(&launcher, &directory.path().join("chromium"))?;
     let cdp = &transport.cdp;
     let version = timeout(
         Duration::from_secs(20),

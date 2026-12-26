@@ -108,6 +108,7 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
                 item_id: index.to_string(),
                 sender: "Lead".into(),
                 origin: crate::PublicationOrigin::Lead,
+                accepts_direct_input: true,
                 body: crate::MessageBody::Text {
                     kind: crate::TextKind::Update,
                     text: "progress".into(),
@@ -404,6 +405,7 @@ async fn failed_start_reports_only_the_publication_origin() {
             item_id: "item".into(),
             sender: "sender".into(),
             origin: crate::PublicationOrigin::Lead,
+            accepts_direct_input: true,
             body: crate::protocol::MessageBody::Text {
                 kind: crate::TextKind::Unphased,
                 text: "not part of the diagnostic".into(),

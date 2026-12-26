@@ -258,6 +258,7 @@ async fn run_page(
         .to_owned();
     let expression = poll_expression(origin, number)?;
     let mut failure_since = None;
+    let mut timeout_since = None;
     let mut logout_attempted = false;
     let mut logout_wait: Option<(oneshot::Sender<anyhow::Result<()>>, tokio::time::Instant)> = None;
     let mut probe_wait = None;
@@ -265,6 +266,8 @@ async fn run_page(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let result = tokio::select! {
+            // A slow poll can make the next tick ready before a queued probe is received.
+            biased;
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 match command {
@@ -346,22 +349,29 @@ async fn run_page(
                 match timeout(CLOSE_TIMEOUT, evaluate(cdp, &session, expression.clone(), false)).await {
                     Ok(Ok(result)) => {
                         failure_since = None;
+                        timeout_since = None;
                         result
                     }
                     failure => {
                         if cdp.is_closed() {
                             bail!("Chromium CDP connection closed");
                         }
-                        let since = failure_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_secs(5) {
-                            let reason = match failure {
-                                Ok(Err(error)) => error.to_string(),
-                                Err(_) => "timed out contacting the WhatsApp page".to_owned(),
+                        if failure.is_err() {
+                            timeout_since.get_or_insert_with(Instant::now);
+                        } else {
+                            timeout_since = None;
+                        }
+                        if failure_since.get_or_insert_with(Instant::now).elapsed() >= super::STATUS_TIMEOUT {
+                            let failure = match failure {
+                                Ok(Err(error)) => BrowserState::Unavailable(error.to_string()),
+                                Err(_) if timeout_since.is_some_and(|since| since.elapsed() >= super::STATUS_TIMEOUT) => BrowserState::PageUnresponsive,
+                                Err(_) => BrowserState::Unavailable("timed out contacting the WhatsApp page".into()),
                                 Ok(Ok(_)) => unreachable!(),
                             };
-                            publish_state(state, incoming, BrowserState::Unavailable(reason));
-                            complete_probe(&mut probe_wait, LinkState::Unavailable);
                             revoke_pairing(pairing, incoming, cdp, &session, origin).await;
+                            let link = failure.link_state();
+                            publish_state(state, incoming, failure);
+                            complete_probe(&mut probe_wait, link);
                         } else {
                             publish_state(state, incoming, BrowserState::Checking);
                         }
@@ -374,7 +384,13 @@ async fn run_page(
             Ok(reply) => reply,
             Err(_) => {
                 revoke_pairing(pairing, incoming, cdp, &session, origin).await;
-                bail!("invalid WhatsApp adapter status");
+                publish_state(
+                    state,
+                    incoming,
+                    BrowserState::Unavailable("invalid WhatsApp adapter status".into()),
+                );
+                complete_probe(&mut probe_wait, LinkState::Unavailable);
+                continue;
             }
         };
         let next = match reply.state.as_str() {

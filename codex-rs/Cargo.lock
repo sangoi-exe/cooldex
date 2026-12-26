@@ -2101,6 +2101,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-cargo-bin",
  "codex-utils-cli",
+ "codex-utils-image",
  "codex-utils-json-to-toml",
  "codex-utils-path-uri",
  "codex-utils-process",

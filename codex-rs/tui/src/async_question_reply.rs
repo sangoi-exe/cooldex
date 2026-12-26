@@ -56,10 +56,14 @@ pub(crate) fn parse_input(input: &[UserInput]) -> Option<Vec<AsyncQuestionReply>
     let UserInput::Text { text, .. } = content.next()? else {
         return None;
     };
-    if content.next().is_some() {
-        return None;
+    let replies = parse(text)?;
+    match content.next() {
+        None => Some(replies),
+        Some(UserInput::Image { .. }) if replies.len() == 1 && content.next().is_none() => {
+            Some(replies)
+        }
+        _ => None,
     }
-    parse(text)
 }
 
 #[cfg(test)]

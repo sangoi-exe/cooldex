@@ -6,7 +6,9 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use crate::browser::Browser;
+use crate::browser::IncomingQuote;
 use crate::browser::PageEvent;
+use crate::browser::ProfileInUse;
 use crate::browser::SendError;
 use crate::protocol::LinkState;
 use crate::protocol::PairingPage;
@@ -19,6 +21,12 @@ pub(super) struct BrowserJob {
 }
 
 pub(super) enum BrowserWork {
+    Download {
+        quote: IncomingQuote,
+    },
+    Restart {
+        expected: LinkState,
+    },
     Probe,
     Pair,
     Logout,
@@ -28,26 +36,9 @@ pub(super) enum BrowserWork {
     },
 }
 
-#[derive(Clone, Copy)]
-enum WorkKind {
-    Probe,
-    Pair,
-    Logout,
-    Send,
-}
-
-impl BrowserWork {
-    fn kind(&self) -> WorkKind {
-        match self {
-            Self::Probe => WorkKind::Probe,
-            Self::Pair => WorkKind::Pair,
-            Self::Logout => WorkKind::Logout,
-            Self::Send { .. } => WorkKind::Send,
-        }
-    }
-}
-
 pub(super) enum BrowserResult {
+    Download(anyhow::Result<crate::protocol::Attachment>),
+    Restart(anyhow::Result<LinkState>),
     Probe(LinkState),
     Pair(anyhow::Result<PairingPage>),
     Logout(anyhow::Result<()>),
@@ -60,51 +51,191 @@ pub(super) enum BrowserEvent {
     Exited,
 }
 
-fn unavailable(kind: WorkKind, error: anyhow::Error) -> BrowserResult {
-    match kind {
-        WorkKind::Probe => BrowserResult::Probe(LinkState::Unavailable),
-        WorkKind::Pair => BrowserResult::Pair(Err(error)),
-        WorkKind::Logout => BrowserResult::Logout(Err(error)),
-        WorkKind::Send => BrowserResult::Send(Err(SendError::Failed(error))),
+fn unavailable(work: &BrowserWork, state: LinkState, error: anyhow::Error) -> BrowserResult {
+    match work {
+        BrowserWork::Probe => BrowserResult::Probe(state),
+        BrowserWork::Pair => BrowserResult::Pair(Err(error)),
+        BrowserWork::Logout => BrowserResult::Logout(Err(error)),
+        BrowserWork::Send { .. } => BrowserResult::Send(Err(SendError::Failed(error))),
+        BrowserWork::Download { .. } => BrowserResult::Download(Err(error)),
+        BrowserWork::Restart { .. } => BrowserResult::Restart(Err(error)),
     }
 }
 
-async fn fail_unavailable_jobs(
-    first: Option<(u64, WorkKind, anyhow::Error)>,
-    jobs: &mut mpsc::UnboundedReceiver<BrowserJob>,
-    events: &mpsc::UnboundedSender<BrowserEvent>,
-    shutdown: &mut oneshot::Receiver<()>,
-) {
-    if let Some((id, kind, error)) = first {
-        let _ = events.send(BrowserEvent::Finished {
-            id,
-            result: unavailable(kind, error),
-        });
+struct Worker {
+    chromium_path: PathBuf,
+    profile: PathBuf,
+    target: String,
+    events: mpsc::UnboundedSender<BrowserEvent>,
+    active: Option<(Browser, mpsc::UnboundedReceiver<PageEvent>)>,
+    stopped: LinkState,
+}
+
+impl Worker {
+    fn publish(&self, link: LinkState) {
+        let _ = self
+            .events
+            .send(BrowserEvent::Page(PageEvent::LinkState(link)));
     }
-    loop {
-        tokio::select! {
-            _ = &mut *shutdown => return,
-            job = jobs.recv() => match job {
-                Some(job) => {
-                    let _ = events.send(BrowserEvent::Finished {
-                        id: job.id,
-                        result: unavailable(job.work.kind(), anyhow::anyhow!("WhatsApp browser is unavailable")),
-                    });
+
+    async fn launch(&mut self) {
+        match Browser::launch(&self.chromium_path, &self.profile, &self.target).await {
+            Ok(active) => self.active = Some(active),
+            Err(error) => {
+                warn!(reason = %browser_diagnostic(&error), "WhatsApp browser could not start");
+                self.stopped = if error.is::<ProfileInUse>() {
+                    LinkState::ProfileInUse
+                } else {
+                    LinkState::BrowserMissing
+                };
+                self.publish(self.stopped);
+            }
+        }
+    }
+
+    async fn close(&mut self) -> anyhow::Result<()> {
+        if let Some((browser, incoming)) = self.active.take() {
+            drop(incoming);
+            if let Err(error) = browser.close().await {
+                warn!(reason = %browser_diagnostic(&error), "WhatsApp browser did not close cleanly");
+                self.stopped = LinkState::Unavailable;
+                self.publish(self.stopped);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn lost(&mut self) {
+        if self.close().await.is_ok() {
+            self.stopped = Browser::missing_status(&self.profile);
+            self.publish(self.stopped);
+        }
+    }
+
+    async fn restart(&mut self, expected: LinkState) -> anyhow::Result<LinkState> {
+        let confirmed = match (&mut self.active, expected) {
+            (Some((browser, _)), LinkState::PageUnresponsive) => {
+                browser.confirm_unresponsive().await
+            }
+            (None, LinkState::BrowserMissing) if self.stopped == expected => {
+                self.stopped = Browser::missing_status(&self.profile);
+                if self.stopped != expected {
+                    self.publish(self.stopped);
                 }
-                None => return,
-            },
+                self.stopped == expected
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            confirmed,
+            "WhatsApp browser recovery is no longer applicable"
+        );
+        self.close().await?;
+        self.publish(LinkState::Checking);
+        self.launch().await;
+        let Some((browser, incoming)) = &mut self.active else {
+            return Ok(self.stopped);
+        };
+        let observed = browser.link_status().await;
+        if incoming.is_closed() {
+            self.lost().await;
+            return Ok(self.stopped);
+        }
+        Ok(observed)
+    }
+
+    async fn next_page(&mut self) -> Option<PageEvent> {
+        match &mut self.active {
+            Some((_, incoming)) => incoming.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn run(&mut self, jobs: &mut mpsc::UnboundedReceiver<BrowserJob>) {
+        loop {
+            let job = tokio::select! {
+                event = self.next_page() => {
+                    if let Some(event) = event {
+                        let _ = self.events.send(BrowserEvent::Page(event));
+                    } else {
+                        self.lost().await;
+                    }
+                    continue;
+                }
+                job = jobs.recv() => match job {
+                    Some(job) => job,
+                    None => return,
+                },
+            };
+            let id = job.id;
+            if let BrowserWork::Restart { expected } = job.work {
+                let result = BrowserResult::Restart(self.restart(expected).await);
+                let _ = self.events.send(BrowserEvent::Finished { id, result });
+                continue;
+            }
+            if self.active.is_none() {
+                if self.stopped == LinkState::Checking {
+                    self.launch().await;
+                } else if matches!(job.work, BrowserWork::Probe)
+                    && self.stopped != LinkState::Unavailable
+                {
+                    self.stopped = Browser::missing_status(&self.profile);
+                }
+            }
+            let Some((browser, incoming)) = &mut self.active else {
+                let result = unavailable(
+                    &job.work,
+                    self.stopped,
+                    anyhow::anyhow!("WhatsApp browser is unavailable"),
+                );
+                let _ = self.events.send(BrowserEvent::Finished { id, result });
+                continue;
+            };
+            let lost = {
+                let operation = perform(browser, &job);
+                tokio::pin!(operation);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut operation => {
+                            let lost = matches!(&result, BrowserResult::Send(Err(SendError::Interrupted(_))));
+                            let _ = self.events.send(BrowserEvent::Finished { id, result });
+                            break lost;
+                        }
+                        event = incoming.recv() => match event {
+                            Some(event) => { let _ = self.events.send(BrowserEvent::Page(event)); }
+                            None => {
+                                let error = anyhow::anyhow!("Chromium controller stopped during operation");
+                                let result = if matches!(job.work, BrowserWork::Send { .. }) {
+                                    BrowserResult::Send(Err(SendError::Interrupted(error)))
+                                } else {
+                                    unavailable(&job.work, LinkState::Unavailable, error)
+                                };
+                                let _ = self.events.send(BrowserEvent::Finished { id, result });
+                                break true;
+                            }
+                        },
+                    }
+                }
+            };
+            if lost {
+                self.lost().await;
+            }
         }
     }
 }
 
-async fn perform(browser: &mut Browser, job: BrowserJob) -> BrowserResult {
-    match job.work {
+async fn perform(browser: &mut Browser, job: &BrowserJob) -> BrowserResult {
+    match &job.work {
         BrowserWork::Probe => BrowserResult::Probe(browser.link_status().await),
         BrowserWork::Pair => BrowserResult::Pair(browser.pair(job.id).await),
         BrowserWork::Logout => BrowserResult::Logout(browser.logout().await),
         BrowserWork::Send { text, permit } => {
-            BrowserResult::Send(browser.send_text(&text, permit).await)
+            BrowserResult::Send(browser.send_text(text, permit.clone()).await)
         }
+        BrowserWork::Download { quote } => BrowserResult::Download(browser.download(quote).await),
+        BrowserWork::Restart { .. } => unreachable!("restart is handled by the worker"),
     }
 }
 
@@ -114,90 +245,24 @@ pub(super) async fn browser_worker(
     target: String,
     mut jobs: mpsc::UnboundedReceiver<BrowserJob>,
     events: mpsc::UnboundedSender<BrowserEvent>,
-    mut shutdown: oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<()>,
 ) {
-    let first = tokio::select! {
-        _ = &mut shutdown => return,
-        job = jobs.recv() => match job {
-            Some(job) => job,
-            None => return,
-        },
+    let mut worker = Worker {
+        chromium_path,
+        profile,
+        target,
+        events,
+        active: None,
+        stopped: LinkState::Checking,
     };
-    let launched = tokio::select! {
-        _ = &mut shutdown => return,
-        result = Browser::launch(&chromium_path, &profile, &target) => result,
-    };
-    let (mut browser, mut incoming) = match launched {
-        Ok(browser) => browser,
-        Err(error) => {
-            warn!(reason = %browser_diagnostic(&error), "WhatsApp browser could not start");
-            fail_unavailable_jobs(
-                Some((first.id, first.work.kind(), error)),
-                &mut jobs,
-                &events,
-                &mut shutdown,
-            )
-            .await;
-            return;
-        }
-    };
-
-    let mut first = Some(first);
-    let mut browser_lost = false;
-    'worker: loop {
-        let job = match first.take() {
-            Some(job) => job,
-            None => tokio::select! {
-                _ = &mut shutdown => break,
-                event = incoming.recv() => match event {
-                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); continue; }
-                    None => { browser_lost = true; break; }
-                },
-                job = jobs.recv() => match job {
-                    Some(job) => job,
-                    None => break,
-                },
-            },
-        };
-        let kind = job.work.kind();
-        let id = job.id;
-        let operation = perform(&mut browser, job);
-        tokio::pin!(operation);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown => break 'worker,
-                result = &mut operation => {
-                    browser_lost = matches!(&result, BrowserResult::Send(Err(SendError::Interrupted(_))));
-                    let _ = events.send(BrowserEvent::Finished { id, result });
-                    if browser_lost { break 'worker; }
-                    break;
-                }
-                event = incoming.recv() => match event {
-                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); }
-                    None => {
-                        browser_lost = true;
-                        let _ = events.send(BrowserEvent::Finished {
-                            id,
-                            result: unavailable(kind, anyhow::anyhow!("Chromium controller stopped during operation")),
-                        });
-                        break 'worker;
-                    }
-                },
-            }
-        }
+    tokio::select! {
+        _ = shutdown => {}
+        _ = worker.run(&mut jobs) => {}
     }
-    if browser_lost {
-        let _ = events.send(BrowserEvent::Page(PageEvent::LinkState(
-            LinkState::Unavailable,
-        )));
-    }
-    if let Err(error) = browser.close().await {
-        warn!(reason = %browser_diagnostic(&error), "WhatsApp browser did not close cleanly");
-    }
-    if browser_lost {
-        fail_unavailable_jobs(None, &mut jobs, &events, &mut shutdown).await;
-    } else {
-        let _ = events.send(BrowserEvent::Exited);
-    }
+    let _ = worker.close().await;
+    let _ = worker.events.send(BrowserEvent::Exited);
 }
+
+#[cfg(test)]
+#[path = "browser_worker_tests.rs"]
+mod tests;

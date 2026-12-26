@@ -1,7 +1,7 @@
-// Text-only adaptation of whatsapp-web.js 1.34.7 (Copyright 2019 Pedro S Lopez,
+// Adaptation of whatsapp-web.js 1.34.7 (Copyright 2019 Pedro S Lopez,
 // Apache-2.0; https://github.com/wwebjs/whatsapp-web.js), with full-ID handling
 // adapted from its v1.34.8 fix (commit 58ddf1561cd783d6a548fa812eb70a05944604b4).
-// The upstream client supports many message types; this adapter retains only direct text.
+// Media resolution follows v1.34.8, restricted to fresh direct replies.
 (function createAdapter(targetNumber) {
     const pending = [];
     let state = 'idle';
@@ -14,6 +14,7 @@
     let messages;
     let quotedMessages;
     let listener;
+    let freshMedia = new WeakSet();
 
     // Provider exception messages can contain message text or account data.
     function errorInfo(error, stage) {
@@ -43,6 +44,7 @@
 
     function reset() {
         generation++;
+        freshMedia = new WeakSet();
         pending.length = 0;
         if (messages && listener && typeof messages.off === 'function') {
             try { messages.off('add', listener); } catch (_) {}
@@ -53,30 +55,74 @@
         state = 'idle';
     }
 
-    function acceptMessage(msg, epoch) {
+    function inspectReply(msg, epoch) {
         if (!isCurrent(epoch) || !identities) return;
         // Check the resolved chat and direction before examining message contents.
         const id = msg?.id;
         const remote = serialized(id?.remote);
         if (id?.fromMe !== false || !identities.has(remote)) return;
-        if (msg.type !== 'chat' || msg.isStatusV3 || msg.broadcast || msg.mediaObject || msg.caption) return;
-        if (typeof msg.body !== 'string' || !msg.body) return;
+        if (msg.isStatusV3 || msg.broadcast || msg.isViewOnce) return;
+        const media = msg.type === 'image' || msg.type === 'document';
+        if (!media && msg.type !== 'chat') return;
         const messageId = serialized(id);
         if (!messageId) return;
+        if (!msg.serialize().quotedMsg) return;
+        const quotedId = quotedMessages.getQuotedMsgObj(msg)?.id;
+        if (quotedId?.fromMe !== true || !identities.has(serialized(quotedId.remote))) return;
+        const fullQuotedId = serialized(quotedId);
+        if (!fullQuotedId) return;
+        if (media) {
+            if (!msg.mediaData || (msg.caption != null && typeof msg.caption !== 'string')) return;
+            return { id: messageId, quoted_id: fullQuotedId, attachment_kind: msg.type, text: msg.caption ?? '' };
+        }
+        if (msg.mediaObject || msg.caption || typeof msg.body !== 'string' || !msg.body) return;
+        return { id: messageId, quoted_id: fullQuotedId, text: msg.body };
+    }
 
+    function acceptMessage(msg, epoch) {
         try {
-            // The upstream message model marks a quote in its serialized form.
-            // Only the already-authorized, fresh text message is inspected here.
-            if (!msg.serialize().quotedMsg) return;
-            const quoted = quotedMessages.getQuotedMsgObj(msg);
-            const quotedId = quoted?.id;
-            if (quotedId?.fromMe !== true || !identities.has(serialized(quotedId.remote))) return;
-            const fullQuotedId = serialized(quotedId);
-            if (!fullQuotedId) return;
-            pending.push({ id: messageId, quoted_id: fullQuotedId, text: msg.body });
+            const reply = inspectReply(msg, epoch);
+            if (!reply) return;
+            if (reply.attachment_kind) freshMedia.add(msg);
+            pending.push(reply);
         } catch (error) {
             failure = errorInfo(error, 'quote');
             state = 'error';
+        }
+    }
+
+    async function download(request, limit) {
+        try {
+            const epoch = generation;
+            if (!isCurrent(epoch) || state !== 'ready') return null;
+            const msg = messages.get(request.id);
+            if (!freshMedia.delete(msg)) return null;
+            function matches() {
+                if (!isCurrent(epoch) || state !== 'ready' || messages.get(request.id) !== msg) return false;
+                const reply = inspectReply(msg, epoch);
+                return reply?.id === request.id && reply.quoted_id === request.quoted_id &&
+                    reply.attachment_kind === request.kind && reply.text === request.text;
+            }
+            if (!matches() || msg.mediaData.mediaStage === 'REUPLOADING') return null;
+            if (msg.size != null && (!Number.isSafeInteger(msg.size) || msg.size <= 0 || msg.size > limit)) return null;
+            await msg.downloadMedia({ isUserInitiated: true, downloadEvenIfExpensive: true, rmrReason: 1 });
+            if (!matches()) return null;
+            const stage = msg.mediaData.mediaStage;
+            if (stage.includes('ERROR') || stage === 'FETCHING' || stage === 'REUPLOADING') return null;
+            const media = msg.mediaObject;
+            const cached = media?.filehash && window.require('WAWebMediaInMemoryBlobCache').InMemoryMediaBlobCache.get(media.filehash);
+            const blob = cached || media?.mediaBlob?.forceToBlob();
+            if (!(blob instanceof Blob) || !blob.size || blob.size > limit) return null;
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            if (!matches()) return null;
+            const chunks = [];
+            for (let i = 0; i < bytes.length; i += 16384) {
+                chunks.push(String.fromCharCode(...bytes.subarray(i, i + 16384)));
+            }
+            const filename = typeof msg.filename === 'string' && msg.filename.length <= 255 ? msg.filename : null;
+            return { kind: request.kind, data_base64: btoa(chunks.join('')), filename };
+        } catch (_) {
+            return null;
         }
     }
 
@@ -243,5 +289,5 @@
         }
     }
 
-    return { linkState, poll, prepare, startPairing, logout, send };
+    return { linkState, poll, prepare, startPairing, logout, send, download };
 })

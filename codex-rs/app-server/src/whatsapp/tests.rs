@@ -28,6 +28,7 @@ fn attached_thread_with_source(source: &Source) -> ExtensionData {
     thread.insert(ThreadPublication::new(
         source,
         Path::new("/home/me/workspace"),
+        true,
     ));
     thread
 }
@@ -42,6 +43,7 @@ fn answer() -> Answer {
         turn_id: "turn-a".into(),
         item_id: "item-a".into(),
         question: None,
+        attachment: None,
         text: "  human reply  ".into(),
         whatsapp_id: "wa-reply-id".into(),
     }
@@ -162,6 +164,7 @@ fn completed_assistant_text_preserves_kind_and_excludes_other_items() {
                 item_id: "item-a".into(),
                 sender: "Lead · workspace".into(),
                 origin: PublicationOrigin::Lead,
+                accepts_direct_input: true,
                 body: MessageBody::Text {
                     kind,
                     text: "assistant text".into(),
@@ -306,7 +309,7 @@ fn quoted_question_uses_tui_identity_and_human_input_source() {
         index: 1,
         title: "Choose?".into(),
     });
-    let request = answer_request(&answer).unwrap();
+    let request = answer_request(&answer, None).unwrap();
     assert_eq!(
         request.input_source,
         Some(TurnInputSource::AsyncQuestionAnswer)
@@ -330,25 +333,25 @@ fn quoted_question_uses_tui_identity_and_human_input_source() {
 #[test]
 fn plain_quote_is_ordinary_input_and_rendered_input_limit_is_enforced() {
     let mut answer = answer();
-    let request = answer_request(&answer).unwrap();
+    let request = answer_request(&answer, None).unwrap();
     assert_eq!(request.input_source, None);
     let TurnInput::UserInput { content, .. } = request.input else {
         panic!("expected user input")
     };
     assert!(matches!(&content[..], [UserInput::Text { text, .. }] if text == "  human reply  "));
     answer.text = "a".repeat(MAX_USER_INPUT_TEXT_CHARS + 1);
-    assert!(answer_request(&answer).is_err());
+    assert!(answer_request(&answer, None).is_err());
     answer.text = "a".repeat(MAX_USER_INPUT_TEXT_CHARS);
     answer.question = Some(QuestionRef {
         index: 0,
         title: "Question?".into(),
     });
     assert!(
-        answer_request(&answer).is_err(),
+        answer_request(&answer, None).is_err(),
         "rendered envelope counts toward the native limit"
     );
     answer.text = " \n ".into();
-    assert!(answer_request(&answer).is_err());
+    assert!(answer_request(&answer, None).is_err());
 }
 
 #[derive(Default)]
@@ -397,6 +400,7 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
             title: title.into(),
         }),
         text: text.into(),
+        attachment: None,
         whatsapp_id: whatsapp_id.into(),
     };
     admit_answer(
@@ -414,13 +418,14 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
     let active_turn = test.codex.installed_turn_id().await.expect("active turn");
     assert_ne!(active_turn, "already-finished-turn");
 
-    admit_answer(
-        manager,
-        config_manager,
-        admission,
-        question_answer(1, "Second?", "second answer", "wa-second"),
-    )
-    .await?;
+    let mut second = question_answer(1, "Second?", "second answer", "wa-second");
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    second.attachment = Some(codex_wpp_server::Attachment {
+        kind: codex_wpp_server::AttachmentKind::Image,
+        filename: None,
+        data_base64: png.into(),
+    });
+    admit_answer(manager, config_manager, admission, second).await?;
     assert_eq!(
         test.codex.installed_turn_id().await.as_deref(),
         Some(active_turn.as_str())
@@ -449,6 +454,10 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
         vec![Some("wa-first"), Some("wa-second")]
     );
     assert_eq!(
+        messages[1].images,
+        Some(vec![format!("data:image/png;base64,{png}")])
+    );
+    assert_eq!(
         messages
             .iter()
             .map(|message| question_reply_payload(&message.message))
@@ -459,7 +468,7 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
                 "questionItemId": "[\"request_user_input_async\",\"item-a\",0]",
             }]),
             serde_json::json!([{
-                "answer": "second answer", "question": "Second?",
+                "answer": "Attached image\nsecond answer", "question": "Second?",
                 "questionItemId": "[\"request_user_input_async\",\"item-a\",1]",
             }]),
         ]

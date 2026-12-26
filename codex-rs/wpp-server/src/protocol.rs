@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde::Serialize;
@@ -15,6 +17,7 @@ pub struct Message {
     pub item_id: String,
     pub sender: String,
     pub origin: PublicationOrigin,
+    pub accepts_direct_input: bool,
     pub body: MessageBody,
 }
 
@@ -42,6 +45,20 @@ pub enum LinkState {
     Linked,
     Unlinked,
     Unavailable,
+    BrowserMissing,
+    PageUnresponsive,
+    ProfileInUse,
+}
+
+impl LinkState {
+    /// An unknown provider failure or a competing profile owner is not a restart target.
+    pub fn can_restart_browser(self) -> bool {
+        matches!(self, Self::BrowserMissing | Self::PageUnresponsive)
+    }
+
+    pub fn is_unavailable(self) -> bool {
+        self.can_restart_browser() || matches!(self, Self::Unavailable | Self::ProfileInUse)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -99,6 +116,47 @@ pub struct QuestionRef {
     pub title: String,
 }
 
+pub const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_ATTACHMENT_BASE64_BYTES: usize = MAX_ATTACHMENT_BYTES.div_ceil(3) * 4;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Attachment {
+    pub kind: AttachmentKind,
+    pub data_base64: String,
+    pub filename: Option<String>,
+}
+
+impl Attachment {
+    pub fn decode(&self) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            self.data_base64.len() <= MAX_ATTACHMENT_BASE64_BYTES,
+            "WhatsApp attachment exceeds the encoded size limit"
+        );
+        let bytes = STANDARD.decode(&self.data_base64)?;
+        anyhow::ensure!(
+            (1..=MAX_ATTACHMENT_BYTES).contains(&bytes.len()),
+            "invalid WhatsApp attachment size"
+        );
+        Ok(bytes)
+    }
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachment")
+            .field("kind", &self.kind)
+            .field("encoded_bytes", &self.data_base64.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Answer {
     pub thread_id: String,
@@ -106,6 +164,7 @@ pub struct Answer {
     pub item_id: String,
     pub question: Option<QuestionRef>,
     pub text: String,
+    pub attachment: Option<Attachment>,
     pub whatsapp_id: String,
 }
 
@@ -116,6 +175,8 @@ pub type SaveSetting =
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) enum ControlRequest {
     Status,
+    Diagnose,
+    RestartBrowser { expected_revision: u64 },
     Set(SettingChange),
     Pair { expected_revision: u64 },
     Logout { expected_revision: u64 },

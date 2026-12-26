@@ -20,6 +20,7 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::ThreadLifecycleContributor;
 use codex_extension_api::ThreadReadyInput;
+use codex_extension_api::ThreadStopInput;
 use codex_extension_api::TurnLifecycleContributor;
 use codex_protocol::ThreadId;
 use codex_protocol::items::AgentMessageContent;
@@ -46,8 +47,13 @@ use codex_wpp_server::TextKind;
 
 use crate::config_manager::ConfigManager;
 use crate::request_processors::TurnRequestProcessor;
+use crate::request_processors::thread_input::can_accept_direct_input;
 use crate::request_processors::thread_input::ensure_direct_input_allowed;
 use crate::turn_admission::TurnAdmission;
+
+mod attachments;
+use attachments::Documents;
+use attachments::PreparedAttachment;
 
 pub(crate) struct Options {
     executable: PathBuf,
@@ -184,11 +190,13 @@ fn sender_label(source: &Source, workspace: &Path) -> String {
 struct ThreadPublication {
     sender: String,
     origin: PublicationOrigin,
+    accepts_direct_input: bool,
 }
 
 impl ThreadPublication {
-    fn new(source: &Source, workspace: &Path) -> Self {
+    fn new(source: &Source, workspace: &Path, accepts_direct_input: bool) -> Self {
         Self {
+            accepts_direct_input,
             sender: sender_label(source, workspace),
             origin: match source {
                 Source::Lead => PublicationOrigin::Lead,
@@ -219,9 +227,18 @@ impl ThreadLifecycleContributor<Config> for WhatsApp {
             else {
                 return;
             };
-            input
-                .thread_store
-                .insert(ThreadPublication::new(&source, snapshot.cwd().as_path()));
+            input.thread_store.get_or_init(Documents::default);
+            input.thread_store.insert(ThreadPublication::new(
+                &source,
+                snapshot.cwd().as_path(),
+                can_accept_direct_input(thread.multi_agent_version(), &snapshot.session_source),
+            ));
+        })
+    }
+
+    fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            input.thread_store.remove::<Documents>();
         })
     }
 }
@@ -278,6 +295,7 @@ fn messages_for_item(
             item_id: item.id.clone(),
             sender: publication.sender.clone(),
             origin: publication.origin,
+            accepts_direct_input: publication.accepts_direct_input,
             body,
         })
         .collect()
@@ -304,8 +322,33 @@ impl TurnLifecycleContributor for WhatsApp {
     }
 }
 
-fn answer_request(answer: &Answer) -> anyhow::Result<TurnInputRequest> {
-    let text = answer.text.as_str();
+fn answer_request(
+    answer: &Answer,
+    attachment: Option<&mut PreparedAttachment>,
+) -> anyhow::Result<TurnInputRequest> {
+    let mut text = answer.text.clone();
+    let mut image = None;
+    if let Some(attachment) = attachment {
+        let description = match attachment {
+            PreparedAttachment::Image(url) => {
+                image = Some(V2UserInput::Image {
+                    image: codex_app_server_protocol::ImageReference::Inline {
+                        url: std::mem::take(url),
+                    },
+                    detail: None,
+                });
+                "Attached image".to_string()
+            }
+            PreparedAttachment::Document(document) => {
+                format!("Attached document: {}", document.path().display())
+            }
+        };
+        text = if text.trim().is_empty() {
+            description
+        } else {
+            format!("{description}\n{text}")
+        };
+    }
     anyhow::ensure!(!text.trim().is_empty(), "empty reply");
     let (text, input_source) = match &answer.question {
         Some(question) => {
@@ -316,16 +359,18 @@ fn answer_request(answer: &Answer) -> anyhow::Result<TurnInputRequest> {
                 .context("failed to render question reply")?;
             (text, Some(TurnInputSource::AsyncQuestionAnswer))
         }
-        None => (text.to_string(), None),
+        None => (text, None),
     };
     let input = V2UserInput::Text {
         text,
         text_elements: Vec::new(),
     };
-    TurnRequestProcessor::validate_v2_input_limit(std::slice::from_ref(&input))
+    let mut inputs = vec![input];
+    inputs.extend(image);
+    TurnRequestProcessor::validate_v2_input_limit(&inputs)
         .map_err(|_| anyhow::anyhow!("reply exceeds the input limit"))?;
     Ok(TurnInputRequest::new(TurnInput::UserInput {
-        content: vec![input.into_core()],
+        content: inputs.into_iter().map(V2UserInput::into_core).collect(),
         client_id: Some(answer.whatsapp_id.clone()),
     })
     .with_input_source(input_source))
@@ -335,7 +380,7 @@ async fn admit_answer(
     manager: Weak<ThreadManager>,
     config_manager: ConfigManager,
     admission: TurnAdmission,
-    answer: Answer,
+    mut answer: Answer,
 ) -> anyhow::Result<()> {
     let _permit = admission
         .admit()
@@ -355,7 +400,23 @@ async fn admit_answer(
         .check_thread_model_provider_for_input(thread.config().await.as_ref())
         .await
         .map_err(|_| anyhow::anyhow!("thread provider does not accept input"))?;
-    let request = answer_request(&answer)?;
+    let mut attachment = match answer.attachment.take() {
+        Some(media) => Some(attachments::prepare(&manager, &thread, media).await?),
+        None => None,
+    };
+    let request = answer_request(&answer, attachment.as_mut())?;
+    submit_answer(&thread, request, answer).await?;
+    if let Some(PreparedAttachment::Document(document)) = attachment {
+        document.retain();
+    }
+    Ok(())
+}
+
+async fn submit_answer(
+    thread: &codex_core::CodexThread,
+    request: TurnInputRequest,
+    answer: Answer,
+) -> anyhow::Result<()> {
     if answer.question.is_some() {
         // Multiple answers can outlive their original turn and arrive while a newer turn is active.
         return match thread

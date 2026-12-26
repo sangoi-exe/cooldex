@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -36,8 +37,11 @@ use tokio::time::timeout;
 use crate::protocol::LinkState;
 use crate::protocol::PairingPage;
 
+mod media;
 mod pairing;
+mod profile;
 mod session_control;
+pub(crate) use profile::ProfileInUse;
 use session_control::control_page;
 
 const WHATSAPP_URL: &str = "https://web.whatsapp.com/";
@@ -47,11 +51,13 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(crate) struct IncomingQuote {
     pub(crate) id: String,
     pub(crate) quoted_id: String,
     pub(crate) text: String,
+    #[serde(default)]
+    pub(crate) attachment_kind: Option<crate::protocol::AttachmentKind>,
 }
 
 #[derive(Debug)]
@@ -67,6 +73,7 @@ enum BrowserState {
     Checking,
     Linked(String),
     Unlinked,
+    PageUnresponsive,
     Unavailable(String),
 }
 
@@ -76,6 +83,7 @@ impl BrowserState {
             Self::Checking => LinkState::Checking,
             Self::Linked(_) => LinkState::Linked,
             Self::Unlinked => LinkState::Unlinked,
+            Self::PageUnresponsive => LinkState::PageUnresponsive,
             Self::Unavailable(_) => LinkState::Unavailable,
         }
     }
@@ -103,6 +111,7 @@ impl From<anyhow::Error> for SendError {
 
 pub(crate) struct Browser {
     process: BrowserProcess,
+    profile: PathBuf,
     cdp: Arc<Cdp>,
     state: watch::Receiver<BrowserState>,
     commands: mpsc::UnboundedSender<Control>,
@@ -114,6 +123,23 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
+    pub(crate) fn missing_status(profile: &Path) -> LinkState {
+        if profile::acquire(profile).is_ok() {
+            LinkState::BrowserMissing
+        } else {
+            LinkState::ProfileInUse
+        }
+    }
+
+    pub(crate) async fn confirm_unresponsive(&mut self) -> bool {
+        if !matches!(*self.state.borrow(), BrowserState::PageUnresponsive) {
+            return false;
+        }
+        self.link_status().await == LinkState::PageUnresponsive
+            && matches!(*self.state.borrow(), BrowserState::PageUnresponsive)
+            && !self.cdp.is_closed()
+    }
+
     pub(crate) async fn launch(
         executable: &Path,
         profile_dir: &Path,
@@ -149,6 +175,7 @@ impl Browser {
         Ok((
             Self {
                 process,
+                profile: profile_dir.to_owned(),
                 cdp,
                 state,
                 commands,
@@ -168,6 +195,11 @@ impl Browser {
             return LinkState::Unavailable;
         }
         match timeout(STATUS_TIMEOUT, result).await {
+            Ok(Ok(LinkState::PageUnresponsive))
+                if profile::check_singleton(&self.profile, self.process.child.id()).is_err() =>
+            {
+                LinkState::ProfileInUse
+            }
             Ok(Ok(link)) => link,
             Ok(Err(_)) => LinkState::Unavailable,
             Err(_) => LinkState::Checking,
@@ -251,6 +283,9 @@ async fn send_text_with_prepare_timeout(
             },
             BrowserState::Linked(session) => break session,
             BrowserState::Unlinked => return Err(SendError::Suppressed),
+            BrowserState::PageUnresponsive => {
+                return Err(anyhow::anyhow!("WhatsApp page is unresponsive").into());
+            }
             BrowserState::Unavailable(error) => return Err(anyhow::anyhow!(error).into()),
         }
     };
@@ -292,6 +327,7 @@ struct ChromiumTransport {
 }
 
 fn spawn_chromium(executable: &Path, profile_dir: &Path) -> anyhow::Result<ChromiumTransport> {
+    let profile_lock = profile::acquire(profile_dir).context(ProfileInUse)?;
     let (chrome_read, parent_write) = make_pipe()?;
     let (parent_read, chrome_write) = make_pipe()?;
     // The source descriptors cannot collide with Chromium's fixed pipe descriptors.
@@ -329,7 +365,7 @@ fn spawn_chromium(executable: &Path, profile_dir: &Path) -> anyhow::Result<Chrom
         });
     }
     let child = command.spawn().context("starting dedicated Chromium")?;
-    let process = BrowserProcess::new(child)?;
+    let process = BrowserProcess::new(child, profile_lock)?;
     drop(chrome_read);
     drop(chrome_write);
 
@@ -358,15 +394,17 @@ impl Drop for Browser {
 struct BrowserProcess {
     child: Child,
     group: Option<i32>,
+    _profile_lock: std::fs::File,
 }
 
 impl BrowserProcess {
-    fn new(child: Child) -> anyhow::Result<Self> {
+    fn new(child: Child, profile_lock: std::fs::File) -> anyhow::Result<Self> {
         let pid = child.id().context("Chromium did not have a process ID")?;
         let group = i32::try_from(pid).context("invalid Chromium process ID")?;
         Ok(Self {
             child,
             group: Some(group),
+            _profile_lock: profile_lock,
         })
     }
 

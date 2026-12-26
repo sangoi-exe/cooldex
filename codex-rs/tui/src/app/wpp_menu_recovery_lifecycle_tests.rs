@@ -118,11 +118,7 @@ async fn retired_orphan_action_cannot_release_its_old_socket() -> color_eyre::Re
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     assert!(matches!(&result, Err(WppFailure::OrphanSocket(_))));
     app.finish_wpp_request(&server, request_id, result);
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    let action = match rx.try_recv()? {
-        AppEvent::WppAction(action @ WppAction::ReleaseSocket(_)) => action,
-        other => panic!("unexpected menu event: {other:?}"),
-    };
+    let action = confirm_orphan(&mut app, &server, &mut rx)?;
 
     app.wpp_menu.retire_discarded_presentation();
     app.handle_wpp_action(&server, action);
@@ -155,11 +151,7 @@ async fn release_rechecks_config_after_orphan_was_presented() -> color_eyre::Res
     assert!(matches!(&result, Err(WppFailure::OrphanSocket(_))));
     app.finish_wpp_request(&server, request_id, result);
     std::fs::remove_file(home.path().join("config.toml"))?;
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    let action = match rx.try_recv()? {
-        AppEvent::WppAction(action @ WppAction::ReleaseSocket(_)) => action,
-        other => panic!("unexpected menu event: {other:?}"),
-    };
+    let action = confirm_orphan(&mut app, &server, &mut rx)?;
     app.handle_wpp_action(&server, action);
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     assert!(matches!(&result, Err(WppFailure::Unconfigured)));
@@ -268,11 +260,7 @@ async fn daemon_rotation_retires_pending_release_and_reopen_serializes_status()
         .write(true)
         .open(socket.parent().unwrap().join("startup.lock"))?;
     startup_lock.try_lock()?;
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    let action = match events.try_recv()? {
-        AppEvent::WppAction(action @ WppAction::ReleaseSocket(_)) => action,
-        other => panic!("unexpected menu event: {other:?}"),
-    };
+    let action = confirm_orphan(&mut app, &session, &mut events)?;
     app.handle_wpp_action(&session, action);
     let old_request_id = app.wpp_menu.pending.unwrap().0;
     let controller = Arc::clone(&app.wpp_menu.controller);

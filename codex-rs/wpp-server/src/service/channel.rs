@@ -18,7 +18,6 @@ use crate::browser::PageEvent;
 use crate::browser::SendError;
 use crate::client::RuntimePaths;
 use crate::client::verify_peer;
-use crate::protocol::Answer;
 use crate::protocol::ChannelSettings;
 use crate::protocol::ChannelStatus;
 use crate::protocol::ClientMessage;
@@ -43,6 +42,10 @@ use super::browser_worker::BrowserEvent;
 use super::browser_worker::BrowserJob;
 use super::browser_worker::BrowserResult;
 use super::browser_worker::BrowserWork;
+
+mod replies;
+
+use replies::PendingReply;
 
 const FIRST_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -130,6 +133,7 @@ struct Route {
     turn_id: String,
     item_id: String,
     origin: PublicationOrigin,
+    accepts_direct_input: bool,
     question: Option<(QuestionRef, Vec<String>)>,
 }
 
@@ -178,6 +182,7 @@ impl PendingSend {
                 turn_id: message.turn_id,
                 item_id: message.item_id,
                 origin: message.origin,
+                accepts_direct_input: message.accepts_direct_input,
                 question,
             }),
         }
@@ -195,34 +200,12 @@ impl PendingSend {
     }
 }
 
-fn answer_for(route: &Route, quote: IncomingQuote) -> Answer {
-    let (question, text) = match &route.question {
-        None => (None, quote.text),
-        Some((question, options)) => {
-            let text = quote
-                .text
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|number| number.checked_sub(1))
-                .and_then(|index| options.get(index))
-                .cloned()
-                .unwrap_or(quote.text);
-            (Some(question.clone()), text)
-        }
-    };
-    Answer {
-        thread_id: route.thread_id.clone(),
-        turn_id: route.turn_id.clone(),
-        item_id: route.item_id.clone(),
-        question,
-        text,
-        whatsapp_id: quote.id,
-    }
-}
-
 enum PendingControl {
     Probe,
+    Restart {
+        connection: u64,
+        expected_revision: u64,
+    },
     Pair {
         connection: u64,
         expected_revision: u64,
@@ -236,6 +219,15 @@ enum PendingControl {
 enum ActiveWork {
     Probe {
         id: u64,
+    },
+    Restart {
+        id: u64,
+        connection: u64,
+    },
+    Download {
+        id: u64,
+        generation: u64,
+        quote: IncomingQuote,
     },
     Pair {
         id: u64,
@@ -257,6 +249,8 @@ impl ActiveWork {
     fn id(&self) -> u64 {
         match self {
             Self::Probe { id }
+            | Self::Restart { id, .. }
+            | Self::Download { id, .. }
             | Self::Pair { id, .. }
             | Self::Logout { id, .. }
             | Self::Send { id, .. } => *id,
@@ -280,7 +274,8 @@ struct Broker {
     seen_origins: HashSet<OriginKey>,
     seen_incoming: HashSet<String>,
     routes: HashMap<String, Option<Route>>,
-    pending_replies: HashMap<String, u64>,
+    pending_replies: HashMap<String, PendingReply>,
+    downloads: VecDeque<IncomingQuote>,
     queue: VecDeque<PendingSend>,
     active: Option<ActiveWork>,
     early_quotes: Vec<IncomingQuote>,
@@ -311,6 +306,7 @@ impl Broker {
             seen_incoming: HashSet::new(),
             routes: HashMap::new(),
             pending_replies: HashMap::new(),
+            downloads: VecDeque::new(),
             queue: VecDeque::new(),
             active: None,
             early_quotes: Vec::new(),
@@ -362,6 +358,7 @@ impl Broker {
         self.queue.clear();
         self.routes.clear();
         self.pending_replies.clear();
+        self.downloads.clear();
         self.early_quotes.clear();
         Ok(())
     }
@@ -390,10 +387,7 @@ impl Broker {
             _ => PairingStatus::Idle,
         };
         self.revision()?;
-        if matches!(
-            link,
-            LinkState::Linked | LinkState::Unlinked | LinkState::Unavailable
-        ) {
+        if link != LinkState::Checking {
             self.restore_pending = false;
         }
         Ok(())
@@ -480,48 +474,12 @@ impl Broker {
                     .push_back(PendingSend::publication(connection, message));
                 self.request_probe();
             }
-            LinkState::Checking | LinkState::Unlinked | LinkState::Unavailable => {}
-        }
-    }
-
-    fn route_quote(&mut self, quote: IncomingQuote) {
-        let Some(route) = self.routes.get(&quote.quoted_id) else {
-            return;
-        };
-        if let Some(route) = route
-            && let Some(client) = self.connections.get(&route.connection)
-        {
-            let id = quote.id.clone();
-            if client
-                .send(ServerMessage::Answer(answer_for(route, quote)))
-                .is_ok()
-            {
-                self.pending_replies.insert(id, route.connection);
-            } else {
-                self.queue.push_back(PendingSend::refusal());
-            }
-        } else {
-            self.queue.push_back(PendingSend::refusal());
-        }
-    }
-
-    fn quote(&mut self, quote: IncomingQuote) {
-        if !self.status.settings.enabled
-            || self.status.link != LinkState::Linked
-            || !self.seen_incoming.insert(quote.id.clone())
-        {
-            return;
-        }
-        if self.routes.contains_key(&quote.quoted_id) {
-            self.route_quote(quote);
-        } else if matches!(
-            &self.active,
-            Some(ActiveWork::Send {
-                kind: SendKind::Publication(_),
-                ..
-            })
-        ) {
-            self.early_quotes.push(quote);
+            LinkState::Checking
+            | LinkState::Unlinked
+            | LinkState::Unavailable
+            | LinkState::BrowserMissing
+            | LinkState::PageUnresponsive
+            | LinkState::ProfileInUse => {}
         }
     }
 
@@ -534,6 +492,34 @@ impl Broker {
             self.next_job += 1;
             let (work, active) = match control {
                 PendingControl::Probe => (BrowserWork::Probe, ActiveWork::Probe { id }),
+                PendingControl::Restart {
+                    connection,
+                    expected_revision,
+                } => {
+                    if !self.connections.contains_key(&connection) {
+                        continue;
+                    }
+                    let expected = self.status.link;
+                    if expected_revision != self.status.revision
+                        || !expected.can_restart_browser()
+                        || self.status.pairing != PairingStatus::Idle
+                    {
+                        self.respond(
+                            connection,
+                            ControlResponse::Status(Err(
+                                "WhatsApp recovery is no longer available".into(),
+                            )),
+                        );
+                        continue;
+                    }
+                    // Recovery is not startup. Drop old reply routes and do not replay pending sends.
+                    self.restore_pending = false;
+                    self.link_changed(LinkState::Checking)?;
+                    (
+                        BrowserWork::Restart { expected },
+                        ActiveWork::Restart { id, connection },
+                    )
+                }
                 PendingControl::Pair {
                     connection,
                     expected_revision,
@@ -578,6 +564,23 @@ impl Broker {
             jobs.send(BrowserJob { id, work })
                 .map_err(|_| anyhow::anyhow!("WhatsApp browser worker stopped"))?;
             self.active = Some(active);
+            return Ok(());
+        }
+        if let Some(quote) = self.next_download() {
+            let id = self.next_job;
+            self.next_job += 1;
+            jobs.send(BrowserJob {
+                id,
+                work: BrowserWork::Download {
+                    quote: quote.clone(),
+                },
+            })
+            .map_err(|_| anyhow::anyhow!("WhatsApp browser worker stopped"))?;
+            self.active = Some(ActiveWork::Download {
+                id,
+                generation: self.generation,
+                quote,
+            });
             return Ok(());
         }
         if self.status.settings.enabled
@@ -629,6 +632,33 @@ impl Broker {
                 }
                 for connection in std::mem::take(&mut self.status_waiters) {
                     self.observe_status(connection);
+                }
+            }
+            (ActiveWork::Restart { connection, .. }, BrowserResult::Restart(result)) => {
+                match result {
+                    Ok(link) => {
+                        self.link_changed(link)?;
+                        self.observe_status(connection);
+                    }
+                    Err(_) => {
+                        self.respond(
+                            connection,
+                            ControlResponse::Status(Err(
+                                "WhatsApp browser recovery was refused".into()
+                            )),
+                        );
+                        self.request_probe();
+                    }
+                }
+            }
+            (
+                ActiveWork::Download {
+                    generation, quote, ..
+                },
+                BrowserResult::Download(result),
+            ) => {
+                if generation == self.generation {
+                    self.finish_download(quote, result);
                 }
             }
             (ActiveWork::Pair { connection, .. }, BrowserResult::Pair(result)) => {
@@ -763,7 +793,7 @@ pub(super) async fn run_broker(
                     broker.publish(connection, message, enqueued_at);
                 }
                 ConnectionEvent::Frame(connection, ClientMessage::ReplyResult { whatsapp_id, accepted }) => {
-                    if broker.pending_replies.get(&whatsapp_id) == Some(&connection) {
+                    if broker.pending_replies.get(&whatsapp_id).is_some_and(|reply| reply.connection == connection) {
                         broker.pending_replies.remove(&whatsapp_id);
                         if !accepted && broker.status.settings.enabled && broker.status.link == LinkState::Linked {
                             broker.queue.push_back(PendingSend::refusal());
@@ -771,11 +801,16 @@ pub(super) async fn run_broker(
                     }
                 }
                 ConnectionEvent::Frame(connection, ClientMessage::Control(request)) if broker.connections.contains_key(&connection) => match request {
-                    ControlRequest::Status if matches!(broker.status.link, LinkState::Checking | LinkState::Unavailable) => {
+                    ControlRequest::Diagnose => {
+                        broker.status_waiters.push(connection);
+                        broker.request_probe();
+                    }
+                    ControlRequest::Status if broker.status.link == LinkState::Checking || broker.status.link.is_unavailable() => {
                         broker.status_waiters.push(connection);
                         broker.request_probe();
                     }
                     ControlRequest::Status => broker.observe_status(connection),
+                    ControlRequest::RestartBrowser { expected_revision } => broker.controls.push_back(PendingControl::Restart { connection, expected_revision }),
                     ControlRequest::Set(change) => broker.set(connection, change).await?,
                     ControlRequest::Pair { expected_revision } => broker.controls.push_back(PendingControl::Pair { connection, expected_revision }),
                     ControlRequest::Logout { expected_revision } => broker.controls.push_back(PendingControl::Logout { connection, expected_revision }),
@@ -785,7 +820,7 @@ pub(super) async fn run_broker(
                     broker.connections.remove(&connection);
                     broker.observers.remove(&connection);
                     broker.status_waiters.retain(|owner| *owner != connection);
-                    broker.pending_replies.retain(|_, owner| *owner != connection);
+                    broker.pending_replies.retain(|_, reply| reply.connection != connection);
                     for route in broker.routes.values_mut() {
                         if route.as_ref().is_some_and(|route| route.connection == connection) { *route = None; }
                     }

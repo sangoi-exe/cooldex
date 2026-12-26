@@ -55,7 +55,7 @@ impl App {
                 tx.send(AppEvent::WppAction(WppAction::Dismiss(id)));
             }));
         }
-        if !params.items.is_empty() {
+        if !params.items.is_empty() && params.initial_selected_idx.is_none() {
             params.initial_selected_idx = self
                 .chat_widget
                 .selected_index_for_present_view(WPP_VIEW_ID)
@@ -136,7 +136,9 @@ impl App {
             return;
         }
         let Some(status) = status else {
-            let failure = if self.wpp_menu.pending.is_some() {
+            let failure = if self.wpp_menu.pending.is_some() && self.wpp_menu.doctor.is_some() {
+                WppFailure::DiagnosisUnavailable
+            } else if self.wpp_menu.pending.is_some() {
                 WppFailure::ActionUncertain
             } else {
                 WppFailure::Unavailable
@@ -156,6 +158,7 @@ impl App {
         };
         if let Some(receipt) = &self.wpp_menu.initiated {
             if status.pairing == PairingStatus::Confirmed(receipt.id) {
+                self.wpp_menu.doctor = None;
                 let mut header = vec![Line::from("Vínculo efetuado com sucesso!".bold())];
                 if let Some(message) = failure {
                     header.push(Line::from(message.dim()));
@@ -177,8 +180,9 @@ impl App {
                 return;
             }
             // A peer can change settings before PairingStarted arrives. A newer revision can clear the wait hint, not ownership of this job.
-            if status.revision <= receipt.revision
-                || status.pairing == PairingStatus::Pending(receipt.id)
+            if self.wpp_menu.doctor.is_none()
+                && (status.revision <= receipt.revision
+                    || status.pairing == PairingStatus::Pending(receipt.id))
             {
                 let message = if receipt.opened {
                     "Aguardando a leitura do QR no navegador..."
@@ -188,6 +192,10 @@ impl App {
                 self.replace_wpp_menu(Some(status), failure.or(Some(message)));
                 return;
             }
+        }
+        if let Some(id) = self.wpp_menu.doctor {
+            self.replace_wpp_view(doctor::params(id, Some(status)));
+            return;
         }
         let pending = matches!(status.pairing, PairingStatus::Pending(_));
         self.replace_wpp_menu(

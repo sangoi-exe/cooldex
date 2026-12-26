@@ -3,6 +3,27 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 
 #[test]
+fn only_one_image_may_follow_a_single_question_reply() {
+    let envelope = UserInput::Text {
+        text: r#"<send_user_message_question_reply>{"questionItemId":"one","question":"First?","answer":"Attached image"}</send_user_message_question_reply>"#.into(),
+        text_elements: Vec::new(),
+    };
+    let image = UserInput::Image {
+        image: codex_app_server_protocol::ImageReference::Inline {
+            url: "data:image/png;base64,AA==".into(),
+        },
+        detail: None,
+    };
+    assert_eq!(
+        parse_input(&[envelope.clone(), image.clone()]).unwrap()[0].answer,
+        "Attached image"
+    );
+    assert!(parse_input(&[envelope.clone(), envelope.clone()]).is_none());
+    assert!(parse_input(&[envelope.clone(), image.clone(), image.clone()]).is_none());
+    assert!(parse_input(&[image, envelope]).is_none());
+}
+
+#[test]
 fn desktop_question_reply_accepts_single_and_batched_envelopes() {
     let reply = json!({"questionItemId": "[\"request_user_input_async\",\"item\",0]", "question": "Which environment?", "answer": "Staging", "extra": true});
     for payload in [reply.clone(), json!([reply])] {

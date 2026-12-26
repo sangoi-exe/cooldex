@@ -102,6 +102,19 @@ impl Controller {
         self.status_request(ControlRequest::Status).await
     }
 
+    /// Ask the worker for a fresh observation even when the last status was linked.
+    pub async fn diagnose(&mut self) -> anyhow::Result<ChannelStatus> {
+        self.status_request(ControlRequest::Diagnose).await
+    }
+
+    pub async fn restart_browser(
+        &mut self,
+        expected_revision: u64,
+    ) -> anyhow::Result<ChannelStatus> {
+        self.status_request(ControlRequest::RestartBrowser { expected_revision })
+            .await
+    }
+
     pub async fn set(&mut self, change: SettingChange) -> anyhow::Result<ChannelStatus> {
         self.status_request(ControlRequest::Set(change)).await
     }

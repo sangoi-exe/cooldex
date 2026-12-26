@@ -1,7 +1,7 @@
 use super::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-async fn live_menu() -> color_eyre::Result<(
+pub(super) async fn live_menu() -> color_eyre::Result<(
     Box<App>,
     AppServerSession,
     UnboundedReceiver<AppEvent>,
@@ -30,7 +30,7 @@ async fn live_menu() -> color_eyre::Result<(
     Ok((app, server, rx, updates))
 }
 
-async fn deliver(
+pub(super) async fn deliver(
     app: &mut App,
     server: &AppServerSession,
     rx: &mut UnboundedReceiver<AppEvent>,

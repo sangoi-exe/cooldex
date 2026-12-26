@@ -52,6 +52,9 @@ use crate::protocol::write_frame;
 const WAIT: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(50);
 
+#[path = "service_tests/recovery_and_media.rs"]
+mod recovery_and_media;
+
 fn enabled() -> ChannelSettings {
     ChannelSettings {
         enabled: true,
@@ -271,6 +274,7 @@ impl BrokerFixture {
                 id: id.to_owned(),
                 quoted_id: quoted_id.to_owned(),
                 text: text.to_owned(),
+                attachment_kind: None,
             })))
             .unwrap_or_else(|_| panic!("broker stopped"));
     }
@@ -298,6 +302,7 @@ fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Messag
         item_id: format!("{thread}-item"),
         sender: format!("{thread}-sender"),
         origin: PublicationOrigin::Lead,
+        accepts_direct_input: true,
         body: MessageBody::Question {
             index,
             title: title.to_owned(),
@@ -313,6 +318,7 @@ fn text_message(item: &str, kind: TextKind, text: &str) -> Message {
         item_id: item.into(),
         sender: "Agent researcher (scout) · workspace".into(),
         origin: PublicationOrigin::Subagent,
+        accepts_direct_input: true,
         body: MessageBody::Text {
             kind,
             text: text.into(),
@@ -384,6 +390,7 @@ async fn text_publications_keep_labels_bodies_and_ordinary_quote() {
             item_id: "final".into(),
             question: None,
             text: "  human reply  ".into(),
+            attachment: None,
             whatsapp_id: "in-text".into(),
         }
     );
@@ -445,6 +452,7 @@ async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
                 title: " Choose?\n raw title ".into(),
             }),
             text: "Second".into(),
+            attachment: None,
             whatsapp_id: "in-b".into(),
         }
     );
@@ -460,6 +468,7 @@ async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
                 title: "Proceed?".into(),
             }),
             text: "free form".into(),
+            attachment: None,
             whatsapp_id: "in-a".into(),
         }
     );
@@ -1154,11 +1163,8 @@ async fn failed_browser_launch_stays_unavailable_without_relaunch() {
         })
         .unwrap_or_else(|_| panic!("browser worker stopped"));
     assert!(matches!(
-        timeout(WAIT, events_rx.recv()).await.unwrap(),
-        Some(BrowserEvent::Finished {
-            id: 1,
-            result: BrowserResult::Probe(LinkState::Unavailable)
-        })
+        worker_result(&mut events_rx, 1).await,
+        BrowserResult::Probe(LinkState::BrowserMissing)
     ));
     jobs_tx
         .send(BrowserJob {
@@ -1178,7 +1184,7 @@ async fn failed_browser_launch_stays_unavailable_without_relaunch() {
 }
 
 #[tokio::test]
-async fn interrupted_worker_send_fails_later_jobs_without_retry() {
+async fn interrupted_send_requires_explicit_browser_recovery_without_replay() {
     let home = tempdir().unwrap();
     let chromium = home.path().join("fake-chromium");
     std::fs::write(
@@ -1208,10 +1214,14 @@ while True:
             elif '.prepare()' in expression:
                 value = {'ready': True}
             elif '.send(' in expression:
-                with open(os.path.join(os.path.dirname(__file__), 'actions'), 'a') as actions:
-                    print('send', file=actions)
-                os.close(4)
-                os._exit(0)
+                path = os.path.join(os.path.dirname(__file__), 'actions')
+                restored = os.path.exists(path)
+                with open(path, 'a') as actions:
+                    print('fresh' if 'fresh' in expression else 'first', file=actions)
+                if not restored:
+                    os.close(4)
+                    os._exit(0)
+                value = {'id': 'after-recovery'}
             else:
                 value = True
             result = {'result': {'value': value}}
@@ -1279,11 +1289,37 @@ while True:
         .unwrap_or_else(|_| panic!("worker stopped"));
     assert!(matches!(
         worker_result(&mut events_rx, 4).await,
-        BrowserResult::Probe(LinkState::Unavailable)
+        BrowserResult::Probe(LinkState::BrowserMissing)
+    ));
+    jobs_tx
+        .send(BrowserJob {
+            id: 5,
+            work: BrowserWork::Restart {
+                expected: LinkState::BrowserMissing,
+            },
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 5).await,
+        BrowserResult::Restart(Ok(LinkState::Linked))
+    ));
+    let (_permit_tx, permit) = tokio::sync::watch::channel(true);
+    jobs_tx
+        .send(BrowserJob {
+            id: 6,
+            work: BrowserWork::Send {
+                text: "fresh".into(),
+                permit,
+            },
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 6).await,
+        BrowserResult::Send(Ok(id)) if id == "after-recovery"
     ));
     assert_eq!(
         std::fs::read_to_string(home.path().join("actions")).unwrap(),
-        "send\n"
+        "first\nfresh\n"
     );
     shutdown_tx.send(()).unwrap();
     timeout(WAIT, worker).await.unwrap().unwrap();

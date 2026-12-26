@@ -133,6 +133,7 @@ tikv-jemallocator = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # Merge-safety anchor: the personal WhatsApp contributor and shared answer identity are Linux-only app-server dependencies.
 codex-context-fragments = { workspace = true }
+codex-utils-image = { workspace = true }
 codex-wpp-server = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
