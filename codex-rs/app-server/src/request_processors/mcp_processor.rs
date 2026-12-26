@@ -30,6 +30,40 @@ pub(crate) struct McpRequestProcessor {
     pub(super) thread_state_manager: ThreadStateManager,
 }
 
+fn status_page<'a>(
+    keys: impl Iterator<Item = &'a String>,
+    params: &ListMcpServerStatusParams,
+) -> Result<(Vec<String>, Option<String>), JSONRPCErrorError> {
+    let mut keys: Vec<_> = keys
+        .filter(|key| {
+            params
+                .server_name
+                .as_ref()
+                .is_none_or(|selected| *key == selected)
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let total = keys.len();
+    let start = match &params.cursor {
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))?,
+        None => 0,
+    };
+    if start > total {
+        return Err(invalid_request(format!(
+            "cursor {start} exceeds total MCP servers {total}"
+        )));
+    }
+    let limit = params.limit.map_or(total, |limit| limit.max(1) as usize);
+    let end = start.saturating_add(limit).min(total);
+    Ok((
+        keys[start..end].iter().copied().cloned().collect(),
+        (end < total).then(|| end.to_string()),
+    ))
+}
+
 impl McpRequestProcessor {
     pub(crate) fn new(
         auth_manager: Arc<AuthManager>,
@@ -425,15 +459,23 @@ impl McpRequestProcessor {
             McpServerStatusDetail::ToolsAndAuthOnly => McpSnapshotDetail::ToolsAndAuthOnly,
         };
 
+        let runtime_statuses;
+        let (server_names, next_cursor);
         let (mcp_config, snapshot) = if let (Some(thread), Some(server)) =
             (thread.as_ref(), params.server_name.as_deref())
         {
-            thread
+            let (config, snapshot) = thread
                 .mcp_server_status_snapshot(server, detail, /*expected_registration*/ None)
                 .await
                 .map_err(|error| {
                     internal_error(format!("failed to read MCP server status: {error:#}"))
-                })?
+                })?;
+            runtime_statuses = thread.mcp_connection_statuses(&config).await;
+            (server_names, next_cursor) = status_page(
+                snapshot.server_names.iter().chain(runtime_statuses.keys()),
+                &params,
+            )?;
+            (config, snapshot)
         } else {
             let config = match thread.as_ref() {
                 Some(thread) => {
@@ -450,17 +492,74 @@ impl McpRequestProcessor {
             };
             let mcp_manager = self.thread_manager.mcp_manager();
             let auth = self.auth_manager.auth().await;
-            let (mcp_config, runtime_context) = match thread.as_ref() {
-                Some(thread) => thread.runtime_mcp_config_and_context(&config).await,
-                None => (
-                    mcp_manager.runtime_config(&config).await,
-                    McpRuntimeContext::new(
-                        self.thread_manager.environment_manager(),
-                        config.cwd.to_path_buf(),
-                    ),
-                ),
+            let (mcp_config, runtime_context, mut servers) = match thread.as_ref() {
+                Some(thread) => {
+                    thread
+                        .mcp_status_config_and_context(&config, auth.as_ref())
+                        .await
+                }
+                None => {
+                    let mcp_config = mcp_manager.runtime_config(&config).await;
+                    let servers = codex_mcp::effective_mcp_servers(&mcp_config, auth.as_ref());
+                    (
+                        mcp_config,
+                        McpRuntimeContext::new(
+                            self.thread_manager.environment_manager(),
+                            config.cwd.to_path_buf(),
+                        ),
+                        servers,
+                    )
+                }
             };
-            let mut snapshot = collect_mcp_server_status_snapshot_with_detail(
+            let page_statuses = match thread.as_ref() {
+                Some(thread) => thread.mcp_connection_statuses(&mcp_config).await,
+                None => HashMap::new(),
+            };
+            (server_names, next_cursor) =
+                status_page(servers.keys().chain(page_statuses.keys()), &params)?;
+            let page: HashSet<_> = server_names.iter().collect();
+            servers.retain(|name, _| page.contains(name));
+
+            let mut snapshot = McpServerStatusSnapshot::default();
+            // EMA startup and rejected-grant cleanup can refresh the publication. Capture the other connections afterwards.
+            if let Some(thread) = &thread
+                && mcp_config.xaa_enabled
+            {
+                for name in &server_names {
+                    let Some(registration) = mcp_config.mcp_server_catalog.server(name) else {
+                        continue;
+                    };
+                    if !servers.contains_key(name)
+                        || !matches!(registration.config().auth, McpServerAuth::EmaAuth)
+                    {
+                        continue;
+                    }
+                    let (_, selected) = thread
+                        .mcp_server_status_snapshot(name, detail, Some(registration))
+                        .await
+                        .map_err(|error| {
+                            internal_error(format!("failed to read MCP server status: {error:#}"))
+                        })?;
+                    if !selected.server_names.is_empty() {
+                        servers.remove(name);
+                        snapshot.extend(selected);
+                    }
+                }
+            }
+            let reusable = match &thread {
+                Some(thread) if !servers.is_empty() => {
+                    thread
+                        .select_mcp_status_servers(
+                            &mcp_config,
+                            auth.as_ref(),
+                            &mut servers,
+                            &runtime_context,
+                        )
+                        .await
+                }
+                _ => None,
+            };
+            let discover = collect_mcp_server_status_snapshot_with_detail(
                 &mcp_config,
                 auth.as_ref(),
                 Some(&self.auth_manager),
@@ -468,63 +567,22 @@ impl McpRequestProcessor {
                 mcp_manager.codex_apps_tools_cache(),
                 mcp_manager.tool_catalog_cache(),
                 detail,
-                params.server_name.as_deref(),
-            )
-            .await;
-            if mcp_config.xaa_enabled
-                && let Some(thread) = thread.as_ref()
-            {
-                // EMA can only use its admitted thread connection. Keep ordinary
-                // status discovery unchanged and replace the threadless EMA results.
-                for (name, server) in mcp_config.mcp_server_catalog.configured_servers() {
-                    if !matches!(server.auth, McpServerAuth::EmaAuth) {
-                        continue;
-                    }
-                    let (selected_config, mut selected) = thread
-                        .mcp_server_status_snapshot(
-                            &name,
-                            detail,
-                            mcp_config.mcp_server_catalog.server(&name),
-                        )
-                        .await
-                        .map_err(|error| {
-                            internal_error(format!("failed to read MCP server status: {error:#}"))
-                        })?;
-                    if selected_config.mcp_server_catalog.server(&name)
-                        != mcp_config.mcp_server_catalog.server(&name)
-                    {
-                        continue;
-                    }
-                    snapshot.server_infos.remove(&name);
-                    snapshot.server_infos.extend(selected.server_infos);
-                    snapshot.server_capabilities.remove(&name);
-                    if let Some(capabilities) = selected.server_capabilities.remove(&name) {
-                        snapshot
-                            .server_capabilities
-                            .insert(name.clone(), capabilities);
-                    }
-                    snapshot.tools_by_server.remove(&name);
-                    snapshot.tools_by_server.extend(selected.tools_by_server);
-                    snapshot.tool_list_meta.remove(&name);
-                    snapshot.tool_list_meta.extend(selected.tool_list_meta);
-                    snapshot.tools_errors.remove(&name);
-                    snapshot.tools_errors.extend(selected.tools_errors);
-                    snapshot.resources.remove(&name);
-                    snapshot.resources.extend(selected.resources);
-                    snapshot.resource_templates.remove(&name);
-                    snapshot
-                        .resource_templates
-                        .extend(selected.resource_templates);
-                    snapshot.auth_statuses.remove(&name);
-                    snapshot.auth_statuses.extend(selected.auth_statuses);
-                }
+                servers,
+            );
+            if let Some(selection) = reusable {
+                let (live, fresh) = tokio::join!(selection.snapshot(detail), discover);
+                snapshot.extend(live);
+                snapshot.extend(fresh);
+            } else {
+                snapshot.extend(discover.await);
             }
+            runtime_statuses = match thread.as_ref() {
+                Some(thread) if !server_names.is_empty() => {
+                    thread.mcp_connection_statuses(&mcp_config).await
+                }
+                _ => page_statuses,
+            };
             (Arc::new(mcp_config), snapshot)
-        };
-
-        let runtime_statuses = match thread {
-            Some(thread) => thread.mcp_connection_statuses(&mcp_config).await,
-            None => HashMap::new(),
         };
         let McpServerStatusSnapshot {
             mut server_infos,
@@ -535,45 +593,10 @@ impl McpRequestProcessor {
             mut resources,
             mut resource_templates,
             mut auth_statuses,
-            mut server_names,
+            ..
         } = snapshot;
-        server_names.extend(runtime_statuses.keys().cloned());
-        server_names.extend(
-            auth_statuses
-                .keys()
-                .cloned()
-                .chain(resources.keys().cloned())
-                .chain(resource_templates.keys().cloned()),
-        );
-        server_names.sort();
-        server_names.dedup();
-        server_names.retain(|name| {
-            params
-                .server_name
-                .as_deref()
-                .is_none_or(|server| name == server)
-        });
 
-        let total = server_names.len();
-        let limit = params.limit.unwrap_or(total as u32).max(1) as usize;
-        let effective_limit = limit.min(total);
-        let start = match params.cursor {
-            Some(cursor) => match cursor.parse::<usize>() {
-                Ok(idx) => idx,
-                Err(_) => return Err(invalid_request(format!("invalid cursor: {cursor}"))),
-            },
-            None => 0,
-        };
-
-        if start > total {
-            return Err(invalid_request(format!(
-                "cursor {start} exceeds total MCP servers {total}"
-            )));
-        }
-
-        let end = start.saturating_add(effective_limit).min(total);
-
-        let data: Vec<McpServerStatus> = server_names[start..end]
+        let data: Vec<McpServerStatus> = server_names
             .iter()
             .map(|name| McpServerStatus {
                 name: name.clone(),
@@ -614,12 +637,6 @@ impl McpRequestProcessor {
                     .into(),
             })
             .collect();
-
-        let next_cursor = if end < total {
-            Some(end.to_string())
-        } else {
-            None
-        };
 
         Ok(ListMcpServerStatusResponse { data, next_cursor })
     }

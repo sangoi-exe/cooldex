@@ -352,6 +352,18 @@ impl McpServerConnectionIdentity {
             && self.requires_read_only_mcp_tools == other.requires_read_only_mcp_tools
     }
 
+    // Merge-safety anchor: status reuse also permits static stdio, without widening HTTP retry or pooling eligibility.
+    pub(crate) fn has_fixed_status_credentials(&self) -> bool {
+        match &self.transport {
+            McpServerTransportConfig::Stdio { env_vars, .. } => {
+                env_vars.is_empty()
+                    && self.runtime_auth.is_none()
+                    && !matches!(self.auth, McpServerAuth::EmaAuth)
+            }
+            McpServerTransportConfig::StreamableHttp { .. } => self.has_fixed_http_credentials(),
+        }
+    }
+
     /// A retry may resolve credentials again after the shared catalog key was captured.
     pub(crate) fn has_fixed_http_credentials(&self) -> bool {
         self.runtime_auth.is_none()

@@ -1481,6 +1481,34 @@ impl CodexThread {
         self.session.runtime_mcp_config_and_context(config).await
     }
 
+    pub async fn mcp_status_config_and_context(
+        &self,
+        config: &crate::config::Config,
+        auth: Option<&codex_login::CodexAuth>,
+    ) -> (
+        codex_mcp::McpConfig,
+        codex_mcp::McpRuntimeContext,
+        std::collections::HashMap<String, codex_mcp::EffectiveMcpServer>,
+    ) {
+        self.session
+            .mcp_status_config_and_context(config, auth)
+            .await
+    }
+
+    pub async fn select_mcp_status_servers(
+        &self,
+        config: &codex_mcp::McpConfig,
+        auth: Option<&codex_login::CodexAuth>,
+        servers: &mut std::collections::HashMap<String, codex_mcp::EffectiveMcpServer>,
+        context: &codex_mcp::McpRuntimeContext,
+    ) -> Option<codex_mcp::McpStatusSelection> {
+        self.session
+            .services
+            .mcp_runtime
+            .select_status_servers(config, auth, servers, context)
+            .await
+    }
+
     /// Captures the exact MCP config and environment bindings for the current thread state.
     pub async fn current_mcp_config_and_runtime_context(
         &self,

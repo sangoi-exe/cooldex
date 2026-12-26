@@ -516,7 +516,7 @@ pub async fn read_mcp_resource(
     result
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct McpServerStatusSnapshot {
     pub server_infos: HashMap<String, McpServerInfo>,
     pub server_capabilities: HashMap<String, serde_json::Value>,
@@ -529,6 +529,20 @@ pub struct McpServerStatusSnapshot {
     pub server_names: Vec<String>,
 }
 
+impl McpServerStatusSnapshot {
+    pub fn extend(&mut self, other: Self) {
+        self.server_names.extend(other.server_names);
+        self.server_infos.extend(other.server_infos);
+        self.server_capabilities.extend(other.server_capabilities);
+        self.tool_list_meta.extend(other.tool_list_meta);
+        self.tools_by_server.extend(other.tools_by_server);
+        self.tools_errors.extend(other.tools_errors);
+        self.resources.extend(other.resources);
+        self.resource_templates.extend(other.resource_templates);
+        self.auth_statuses.extend(other.auth_statuses);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn collect_mcp_server_status_snapshot_with_detail(
     config: &McpConfig,
@@ -538,22 +552,10 @@ pub async fn collect_mcp_server_status_snapshot_with_detail(
     codex_apps_tools_cache: ConnectorRuntimeManager<ToolInfo>,
     tool_catalog_cache: crate::McpToolCatalogCache,
     detail: McpSnapshotDetail,
-    server_name: Option<&str>,
+    mcp_servers: HashMap<String, EffectiveMcpServer>,
 ) -> McpServerStatusSnapshot {
-    let mut mcp_servers = effective_mcp_servers(config, auth);
-    mcp_servers.retain(|name, _| server_name.is_none_or(|selected| name == selected));
     if mcp_servers.is_empty() {
-        return McpServerStatusSnapshot {
-            server_infos: HashMap::new(),
-            server_capabilities: HashMap::new(),
-            tool_list_meta: HashMap::new(),
-            tools_by_server: HashMap::new(),
-            tools_errors: HashMap::new(),
-            resources: HashMap::new(),
-            resource_templates: HashMap::new(),
-            auth_statuses: HashMap::new(),
-            server_names: Vec::new(),
-        };
+        return McpServerStatusSnapshot::default();
     }
 
     let auth_status_entries = compute_auth_statuses(

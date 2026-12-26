@@ -127,7 +127,7 @@ if os.fork() == 0:  # fork() returns zero in the child.
 def emit_diagnostic():
     while not trigger_path.exists():
         time.sleep(0.01)
-    print(sys.argv[5], file=sys.stderr, flush=True)
+    os.write(2, b"test\xe9\r\n" + sys.argv[5].encode() + b"\n")
     written_path.write_text("written")
 threading.Thread(target=emit_diagnostic, daemon=True).start()
 for line in sys.stdin:
@@ -208,11 +208,12 @@ for line in sys.stdin:
         "stderr reader still owns a file descriptor while the escaped child is alive"
     );
     assert_eq!(unsafe { libc::kill(escaped.0, 0) }, 0);
-    let captured_logs = String::from_utf8(
-        logs.lock()
-            .map_err(|_| anyhow::anyhow!("log buffer lock"))?
-            .clone(),
-    )?;
+    let captured_logs = String::from_utf8(std::mem::take(
+        &mut *logs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("log buffer lock"))?,
+    ))?;
+    assert!(captured_logs.contains("test\u{fffd}"));
     assert!(
         captured_logs.contains(diagnostic),
         "stderr diagnostic written before teardown was lost: {captured_logs}"
