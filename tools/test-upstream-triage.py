@@ -77,8 +77,10 @@ class TriageTests(unittest.TestCase):
             {"stable": "original", "gone": None, "api/item": "same", "new": "upstream"}
         )
         self.git("switch", "-qc", "dev", self.base)
-        old_fork = self.commit({"local": "old"})
-        self.commit({"api/item": "same", "local": "new", "a\tb\nc": "fork"})
+        old_fork = self.commit({"local": "old", "local-gone": "temporary"})
+        self.commit(
+            {"api/item": "same", "local": "new", "local-gone": None, "a\tb\nc": "fork"}
+        )
         checkpoint = ("--since", previous, old_fork)
         changed = self.rows(*checkpoint, "--changes")
         self.assertEqual(
@@ -92,12 +94,17 @@ class TriageTests(unittest.TestCase):
                 "api/item": ("M", "M", "same"),
                 "new": ("A", "-", "A"),
                 "local": ("-", "M", "D"),
+                "local-gone": ("-", "D", "absent"),
                 r"a\tb\nc": ("-", "A", "D"),
             },
         )
         full = self.rows(*checkpoint, "--paths")
         self.assertEqual(set(full), set(changed) | {"old"})
         self.assertEqual(full["old"]["Q_to_P"], "A")
+        self.assertEqual((full["old"]["B_to_U"], full["old"]["B_to_F"]), ("A", "-"))
+        self.assertEqual(
+            (full["local-gone"]["B_to_U"], full["local-gone"]["B_to_F"]), ("-", "-")
+        )
         raw = self.rows("--paths")
         self.assertEqual(set(raw), {"api/item", "old", "new", "local", r"a\tb\nc"})
         self.assertNotIn("P_to_U", raw["old"])
@@ -105,7 +112,14 @@ class TriageTests(unittest.TestCase):
     def test_catalog_routes_both_sides_and_keeps_unmatched_paths(self):
         self.commit({"api/item": None, "api/nested/file": "new", "api-other": "miss"})
         self.git("switch", "-qc", "dev", self.base)
-        self.commit({"api/item": "local"})
+        self.commit(
+            {
+                "api/item": "local",
+                "stable": "fork",
+                "outside": "miss",
+                "api/local": "new",
+            }
+        )
         catalog = self.root / ".sangoi/reference/areas/upstream-families.toml"
         catalog.parent.mkdir(parents=True)
         data = f"""upstream = "{self.base}"
@@ -114,22 +128,30 @@ assessment = "report"
 [family]
 exact = {{ status = "incorporated", decision = "Check deletion", evidence = "report:1", watch = ["api/item"] }}
 scope = {{ status = "excluded", decision = "Check scope", evidence = "report:2", watch = ["api/", "api/item"] }}
-quiet = {{ status = "pending", decision = "Keep open", evidence = "report:3", watch = ["stable"] }}
+local = {{ status = "pending", decision = "Check fork", evidence = "report:3", watch = ["stable"] }}
 """
         catalog.write_text(data)
         before = self.git("show-ref")
         changed = self.rows("--catalog", "--changes")
         self.assertEqual(changed["api/item"]["families"], "exact,scope")
         self.assertEqual(changed["api/nested/file"]["families"], "scope")
+        self.assertEqual(changed["stable"]["families"], "local")
         self.assertEqual(
-            self.rows("--catalog", "--changes", "unmatched"),
-            {"api-other": changed["api-other"]},
+            set(self.rows("--catalog", "--changes", "unmatched")),
+            {"api-other", "outside"},
         )
         review = self.rows("--catalog", "--families", key="family")
-        self.assertEqual(set(review), {"exact", "scope"})
+        self.assertEqual(set(review), {"exact", "scope", "local"})
         self.assertEqual(review["exact"]["status"], "incorporated")
         self.assertEqual(
-            (review["scope"]["upstream_hits"], review["scope"]["fork_hits"]), ("2", "1")
+            (review["scope"]["upstream_hits"], review["scope"]["fork_hits"]), ("2", "2")
+        )
+        self.assertEqual(
+            (review["local"]["upstream_hits"], review["local"]["fork_hits"]), ("0", "1")
+        )
+        self.assertIn(
+            "6 changed paths: 2 upstream only, 3 fork only, 1 both",
+            self.cli("--catalog"),
         )
         self.assertEqual(catalog.read_text(), data)
         self.assertEqual(self.git("show-ref"), before)
@@ -146,7 +168,10 @@ later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watc
 """)
         args = ("--catalog", "catalog.toml")
         self.assertEqual(self.rows(*args, "--changes"), {})
-        self.assertEqual(set(self.rows(*args, "--paths")), {"local"})
+        full = self.rows(*args, "--paths")
+        self.assertEqual(set(full), {"local"})
+        self.assertEqual(full["local"]["families"], "open")
+        self.assertIn("Unresolved open: Need an invocation count", self.cli(*args))
         review = self.rows(*args, "--families", key="family")
         self.assertEqual(set(review), {"open"})
         self.assertEqual(review["open"]["revisit"], "Need an invocation count")
@@ -158,6 +183,7 @@ later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watc
     def test_patches_include_shared_changes_and_rename_partners_only(self):
         area = "codex-rs/kept"
         shared = f"{area}/src/lib.rs"
+        converged = f"{area}/src/common.rs"
         old = f"{area}/src/old[1].rs"
         base = self.commit(
             {f"{area}/Cargo.toml": "manifest", shared: "start", old: "moved"}
@@ -167,19 +193,31 @@ later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watc
                 old: None,
                 "elsewhere/file": "moved",
                 shared: "upstream",
+                converged: "identical",
                 f"{area}/src/tests/nested.rs": "test",
             }
         )
         self.git("switch", "-qc", "dev", base)
-        self.commit({shared: "fork", "excluded": "outside"})
+        self.commit(
+            {
+                shared: "fork",
+                converged: "identical",
+                f"{area}/src/local.rs": "only-local",
+                "excluded": "outside",
+            }
+        )
         args = ("--since", base, base, "--area", area, "--patch")
         upstream = self.cli(*args, "upstream")
         self.assertIn("+upstream", upstream)
+        self.assertIn("+identical", upstream)
+        self.assertNotIn("+only-local", upstream)
         self.assertIn(f"rename from {old}", upstream)
         self.assertIn("rename to elsewhere/file", upstream)
         self.assertNotIn("nested.rs", upstream)
         fork = self.cli(*args, "fork")
         self.assertIn("+fork", fork)
+        self.assertIn("+identical", fork)
+        self.assertIn("+only-local", fork)
         self.assertNotIn("elsewhere", fork)
         self.assertNotIn("excluded", fork)
 

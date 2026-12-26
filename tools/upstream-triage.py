@@ -174,8 +174,12 @@ def read_catalog(path):
             "[0-9a-f]{40}|[0-9a-f]{64}", oid
         ):
             raise ValueError(f"{key} must be a full commit ID")
-        if resolve(oid) != oid:
-            raise ValueError(f"{key} is not a commit")
+        try:
+            commit = resolve(oid)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"cannot resolve {key} commit {oid}") from error
+        if commit != oid:
+            raise ValueError(f"{key} must name the commit itself, not a tag: {oid}")
     if (
         not isinstance(document["assessment"], str)
         or not document["assessment"].strip()
@@ -401,7 +405,12 @@ def main():
         base = resolve(args.base)
         require_ancestor(base, tip)
     else:
-        bases = git("merge-base", "--all", fork, tip).decode().splitlines()
+        try:
+            bases = git("merge-base", "--all", fork, tip).decode().splitlines()
+        except subprocess.CalledProcessError as error:
+            if error.returncode != 1:
+                raise
+            bases = []
         if len(bases) != 1:
             parser.error("expected a unique merge base; specify --base")
         base = bases[0]
