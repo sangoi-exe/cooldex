@@ -83,7 +83,7 @@ where
         self.scan_next_with(crate::parse_rollout_line_bytes)
     }
 
-    /// Reads a line for model reconstruction, omitting display-only tool data.
+    /// Merge-safety anchor: the projected scan still validates the timestamp and optional ordinal in the persisted line.
     /// Use [`Self::scan_next_rollout_line`] for the full transcript.
     pub fn scan_next_model_context_line(&mut self) -> io::Result<Option<ScanOutcome<RolloutLine>>> {
         self.scan_next_with(crate::model_context::parse_model_context_line)

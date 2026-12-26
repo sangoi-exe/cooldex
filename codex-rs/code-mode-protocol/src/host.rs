@@ -3,7 +3,7 @@
 /// Maximum encoded gRPC message size.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of unresolved delegate callbacks across a host's sessions.
+/// Merge-safety anchor: a session must advertise a positive capacity. All sessions also share this host limit.
 pub const MAX_PENDING_DELEGATE_CALLS: usize = 4_096;
 
 /// Maximum aggregate text bytes retained per server-truncated observation.

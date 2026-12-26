@@ -298,6 +298,7 @@ impl Session {
         self.services.thread_extension_data.insert(selected_plugins);
     }
 
+    // Merge-safety anchor: status reuse and live startup must bind the same executor paths, MXC choice and permissions.
     pub(super) fn bind_mcp_server_environments(
         config: &mut McpConfig,
         root: &Config,

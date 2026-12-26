@@ -158,7 +158,7 @@ async fn grpc_session_pins_output_mode_across_recovery_and_shutdown() -> Result<
                                 replacement_host
                             };
                             if host == Client {
-                                // Simulate a host ignoring output mode, not callback admission.
+                                // Merge-safety anchor: omit output mode but keep mandatory callback capacity so this reaches output negotiation.
                                 let request = codex_code_mode_protocol::grpc::OpenSessionRequest {
                                     max_pending_delegate_calls:
                                         codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS

@@ -1,4 +1,4 @@
-//! Callback admission is shared across sessions without changing isolate or subscription budgets.
+//! Merge-safety anchor: reject missing capacity instead of negotiating a budget for an older client.
 
 use codex_code_mode_protocol::grpc as proto;
 use codex_code_mode_protocol::grpc::code_mode_host_server::CodeModeHost;

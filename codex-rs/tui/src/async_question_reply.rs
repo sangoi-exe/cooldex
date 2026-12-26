@@ -57,6 +57,7 @@ pub(crate) fn parse_input(input: &[UserInput]) -> Option<Vec<AsyncQuestionReply>
         return None;
     };
     let replies = parse(text)?;
+    // Merge-safety anchor: a quoted WhatsApp photo follows exactly one answer envelope and resolves the same question on replay.
     match content.next() {
         None => Some(replies),
         Some(UserInput::Image { .. }) if replies.len() == 1 && content.next().is_none() => {
