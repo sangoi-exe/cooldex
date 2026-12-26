@@ -447,6 +447,15 @@ surfaces = ["cli"]
 flags = ["runtime"]
 
 [[path_rules]]
+patterns = [
+  "codex-rs/features/src/lib.rs",
+  "codex-rs/features/src/feature_configs.rs",
+  "codex-rs/features/src/legacy.rs",
+]
+surfaces = ["config_schema"]
+generators = ["write-config-schema"]
+
+[[path_rules]]
 patterns = ["codex-rs/protocol/**"]
 packages = ["codex-protocol"]
 surfaces = ["cli"]

@@ -2421,6 +2421,9 @@ class CargoValidateTests(unittest.TestCase):
         self.assertEqual("", process.stdout)
 
     def test_features_and_tools_paths_have_explicit_cli_runtime_rules(self) -> None:
+        prep = self.action_json("prep-plan", "--file", "codex-rs/features/src/lib.rs")
+        self.assertIn(["just", "write-config-schema"], self.command_lines(prep))
+
         plan = self.plan_json(
             "--file",
             "codex-rs/features/src/lib.rs",
