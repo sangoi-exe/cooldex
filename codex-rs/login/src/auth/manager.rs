@@ -2602,7 +2602,7 @@ impl AuthManager {
     #[instrument(level = "trace", skip_all)]
     pub async fn auth(&self) -> Option<CodexAuth> {
         if self.has_external_auth() {
-            self.reload().await;
+            let _ = self.try_reload().await;
             return self.auth_cached();
         }
 

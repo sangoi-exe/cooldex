@@ -1072,7 +1072,7 @@ while True:
     assert_eq!(actions.lines().filter(|line| *line == "logout").count(), 1);
     drop(client);
     drop(timeout(WAIT, broker).await.unwrap().unwrap().unwrap());
-    shutdown.send(()).unwrap();
+    let _ = shutdown.send(());
     timeout(WAIT, worker).await.unwrap().unwrap();
 }
 
@@ -1228,6 +1228,8 @@ while True:
         else:
             result = {}
         os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
+        if method == 'Browser.close':
+            raise SystemExit(0)
 "#,
     )
     .unwrap();
