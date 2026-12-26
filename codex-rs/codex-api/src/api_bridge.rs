@@ -195,6 +195,9 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                         .contains("The image data you provided does not represent a valid image")
                     {
                         CodexErr::InvalidImageRequest()
+                    } else if body_text.is_empty() {
+                        // Merge-safety anchor: a stalled error body must not erase the status or make a 400 retryable.
+                        CodexErr::InvalidRequest(format!("HTTP {status}"))
                     } else {
                         CodexErr::InvalidRequest(body_text)
                     }

@@ -529,6 +529,20 @@ fn map_api_error_preserves_misalignment_details_from_wrapped_websocket_error() {
 }
 
 #[test]
+fn bad_request_without_a_diagnostic_reports_status_without_retrying() {
+    let error = map_api_error(ApiError::Transport(TransportError::Http {
+        retry_after: None,
+        status: http::StatusCode::BAD_REQUEST,
+        url: None,
+        headers: None,
+        body: None,
+    }));
+
+    assert_eq!(error.to_string(), "HTTP 400 Bad Request");
+    assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+}
+
+#[test]
 fn map_api_error_keeps_other_400_errors_generic() {
     for code in ["invalid_request", "some_other_policy"] {
         let body = serde_json::json!({
