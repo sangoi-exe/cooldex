@@ -1291,7 +1291,10 @@ impl App {
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
         // Merge-safety anchor: the main conversation always renders into terminal scrollback; only temporary overlays own a separate viewport.
+        self.chat_widget.begin_steer_hint_draw();
         let area = self.render_inline_chat_widget_frame(tui, screen_size)?;
+        self.chat_widget
+            .finish_steer_hint_draw(self.overlay.is_none());
         // Merge-safety anchor: a queued prompt stays quarantined independently of startup, including when a redraw beats buffered input or a timer advances the queue during pre_draw_tick.
         if !area.is_empty()
             && self.overlay.is_none()

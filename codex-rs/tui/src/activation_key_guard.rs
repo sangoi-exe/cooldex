@@ -1,7 +1,7 @@
-//! Suppress a key held across a view transition from activating the child view.
+//! Suppress repeated input from a key already handled by the TUI.
 //!
 //! Terminals with enhanced keyboard reporting distinguish a held `Repeat` from a fresh `Press`.
-//! Press-only terminals use a bounded window that extends while repeat events continue to arrive.
+//! View transitions can also use a bounded window for presses on legacy terminals.
 
 use crate::key_hint::KeyBinding;
 use crossterm::event::KeyEventKind;
@@ -15,16 +15,16 @@ const LEGACY_REPEAT_GUARD: Duration = Duration::from_secs(/*secs*/ 1);
 pub(crate) struct ActivationKeyGuard {
     key: KeyBinding,
     block_until: Instant,
-    key_releases_reported: bool,
+    reported_repeats_only: bool,
     active: bool,
 }
 
 impl ActivationKeyGuard {
-    pub(crate) fn new_at(key: KeyBinding, now: Instant, key_releases_reported: bool) -> Self {
+    pub(crate) fn new_at(key: KeyBinding, now: Instant, reported_repeats_only: bool) -> Self {
         Self {
             key,
             block_until: now.checked_add(INITIAL_GUARD).unwrap_or(now),
-            key_releases_reported,
+            reported_repeats_only,
             active: true,
         }
     }
@@ -44,7 +44,7 @@ impl ActivationKeyGuard {
                 return true;
             }
             // Enhanced keyboard reporting labels a held key as Repeat, so a new Press is fresh.
-            if self.key_releases_reported && kind == KeyEventKind::Press {
+            if self.reported_repeats_only && kind == KeyEventKind::Press {
                 self.active = false;
                 return false;
             }

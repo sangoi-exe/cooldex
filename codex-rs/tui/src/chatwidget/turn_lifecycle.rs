@@ -5,12 +5,21 @@ use std::time::Instant;
 
 use codex_utils_sleep_inhibitor::SleepInhibitor;
 
+/// State of the interrupt-and-send hint in the last terminal frame.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SteerHint {
+    Hidden,
+    Pending,
+    Acknowledged,
+}
+
 #[derive(Debug)]
 pub(super) struct TurnLifecycleState {
     pub(super) sleep_inhibitor: SleepInhibitor,
     /// Tracks whether codex-core currently considers an agent turn to be in progress.
     pub(super) agent_turn_running: bool,
     pub(super) last_turn_id: Option<String>,
+    pub(super) steer_hint: SteerHint,
     pub(super) budget_limited_turn_ids: HashSet<String>,
     /// Retired operation ids cannot revive a stale live compaction phase.
     pub(super) retired_compaction_ids: HashSet<String>,
@@ -25,6 +34,7 @@ impl TurnLifecycleState {
             sleep_inhibitor: SleepInhibitor::new(prevent_idle_sleep),
             agent_turn_running: false,
             last_turn_id: None,
+            steer_hint: SteerHint::Hidden,
             budget_limited_turn_ids: HashSet::new(),
             retired_compaction_ids: HashSet::new(),
             rendered_completion_turn_ids: HashSet::new(),
@@ -33,6 +43,7 @@ impl TurnLifecycleState {
     }
 
     pub(super) fn start(&mut self, now: Instant) {
+        self.steer_hint = SteerHint::Hidden;
         self.retired_compaction_ids.clear();
         self.agent_turn_running = true;
         self.goal_status_active_turn_started_at = Some(now);
@@ -40,6 +51,7 @@ impl TurnLifecycleState {
     }
 
     pub(super) fn finish(&mut self) {
+        self.steer_hint = SteerHint::Hidden;
         self.agent_turn_running = false;
         self.goal_status_active_turn_started_at = None;
         self.sleep_inhibitor
@@ -47,6 +59,7 @@ impl TurnLifecycleState {
     }
 
     pub(super) fn restore_running(&mut self, running: bool, now: Instant) {
+        self.steer_hint = SteerHint::Hidden;
         self.agent_turn_running = running;
         self.goal_status_active_turn_started_at = running.then_some(now);
         self.sleep_inhibitor.set_turn_running(running);

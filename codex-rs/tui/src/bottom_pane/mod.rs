@@ -1853,6 +1853,10 @@ impl BottomPane {
         self.is_task_running
     }
 
+    pub(crate) fn take_painted_steer_hint(&self) -> bool {
+        self.pending_input_preview.painted_steer_hint.take()
+    }
+
     pub(crate) fn should_interrupt_running_task(&self, key_event: KeyEvent) -> bool {
         let is_agent_command = self
             .composer_text()
@@ -2012,6 +2016,16 @@ impl BottomPane {
                 key,
                 activated_at,
                 self.enhanced_keys_supported,
+            ));
+    }
+
+    pub(crate) fn suppress_reported_repeats(&mut self, key: KeyBinding) {
+        // A second Press is deliberate even on a terminal without release events.
+        self.view_transition_key_guard =
+            Some(crate::activation_key_guard::ActivationKeyGuard::new_at(
+                key,
+                Instant::now(),
+                /*reported_repeats_only*/ true,
             ));
     }
 

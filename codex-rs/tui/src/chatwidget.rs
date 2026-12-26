@@ -386,6 +386,7 @@ mod usage_history;
 use self::transcript::TranscriptState;
 mod turn_lifecycle;
 mod turn_runtime;
+use self::turn_lifecycle::SteerHint;
 use self::turn_lifecycle::TurnLifecycleState;
 mod usage;
 mod user_messages;
@@ -1329,6 +1330,14 @@ impl ChatWidget {
             })
         {
             if let Some(pending) = self.input_queue.pending_steers.pop_front() {
+                // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
+                if self.input_queue.pending_steers.is_empty()
+                    && self.turn_lifecycle.steer_hint == SteerHint::Pending
+                    && self.turn_lifecycle.agent_turn_running
+                    && self.last_turn_id() == Some(turn_id)
+                {
+                    self.turn_lifecycle.steer_hint = SteerHint::Acknowledged;
+                }
                 self.refresh_pending_input_preview();
                 let pending_display =
                     user_message_display_for_history(pending.user_message, &pending.history_record);

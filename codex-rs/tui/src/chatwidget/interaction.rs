@@ -117,6 +117,27 @@ impl ChatWidget {
         .then_some(label)
     }
 
+    fn ignore_late_interrupt(
+        &mut self,
+        key_event: KeyEvent,
+        activation_key: Option<KeyBinding>,
+    ) -> bool {
+        if self.turn_lifecycle.steer_hint != SteerHint::Acknowledged
+            || !self.bottom_pane.should_interrupt_running_task(key_event)
+        {
+            return false;
+        }
+        self.turn_lifecycle.steer_hint = SteerHint::Hidden;
+        self.bottom_pane.suppress_reported_repeats(
+            activation_key.unwrap_or_else(|| KeyBinding::from_event(key_event)),
+        );
+        self.bottom_pane.show_footer_flash(
+            "Message received. Ignored one interrupt.".dim().into(),
+            Duration::from_secs(3),
+        );
+        true
+    }
+
     pub(crate) fn handle_key_event_with_activation_key(
         &mut self,
         key_event: KeyEvent,
@@ -189,6 +210,9 @@ impl ChatWidget {
             && self.pending_image_submission.is_some()
         {
             if self.is_cancellable_work_active() {
+                if self.ignore_late_interrupt(key_event, activation_key) {
+                    return KeyEventAction::None;
+                }
                 self.requeue_image_submission();
                 self.input_queue.recovered_queue = true;
                 if self.submit_op(AppCommand::interrupt()) {
@@ -314,6 +338,9 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
+        if self.ignore_late_interrupt(key_event, activation_key) {
+            return KeyEventAction::None;
+        }
         let had_modal_or_popup = !self.bottom_pane.no_modal_or_popup_active();
         let should_pause_active_goal = self.bottom_pane.should_interrupt_running_task(key_event);
         let input_result = self
