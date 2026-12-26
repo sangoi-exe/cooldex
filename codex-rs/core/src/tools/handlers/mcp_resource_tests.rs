@@ -256,8 +256,13 @@ async fn resource_operation_bounds_event_hook_and_dispatch_trace() -> anyhow::Re
     use tokio_util::sync::CancellationToken;
 
     let trace_root = tempfile::tempdir()?;
-    let (mut session, turn, events) =
+    let (mut session, mut turn, events) =
         crate::session::tests::make_session_and_context_with_rx().await;
+    crate::session::tests::configure_post_tool_use_hook(
+        &session,
+        Arc::get_mut(&mut turn).expect("turn is not yet shared"),
+        "^read_mcp_resource$",
+    );
     let session_mut = Arc::get_mut(&mut session).expect("session is not yet shared");
     let trace = codex_rollout_trace::ThreadTraceContext::start_root_in_root_for_test(
         trace_root.path(),

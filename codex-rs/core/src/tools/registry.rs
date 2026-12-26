@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::function_tool::FunctionCallError;
 use crate::function_tool::OrCancelToolExt;
+use crate::hook_environment_executor::with_tool_environment_hooks;
 use crate::hook_runtime::PreToolUseHookResult;
 use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
@@ -139,9 +140,23 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
             return None;
         };
 
+        if !result.success_for_logging() {
+            return None;
+        }
+        let tool_name = function_hook_tool_name(invocation);
+        let hooks = with_tool_environment_hooks(
+            &invocation.session,
+            &invocation.step_context.turn,
+            &invocation.step_context.environments,
+            &invocation.environments.hook_ids(),
+        );
+        if !hooks.has_post_tool_use_match(tool_name.name(), tool_name.matcher_aliases()) {
+            return None;
+        }
+
         Some(PostToolUsePayload {
             tool_cwd: result.post_tool_use_cwd(),
-            tool_name: function_hook_tool_name(invocation),
+            tool_name,
             tool_use_id: result.post_tool_use_id(&invocation.call_id),
             tool_input: result
                 .post_tool_use_input(&invocation.payload)
@@ -888,7 +903,7 @@ impl ToolRegistry {
 
         let log_payload = tool_log_payload(&invocation.payload, &invocation.source);
 
-        let result = otel
+        let mut result = otel
             .log_tool_result_with_tags(
                 &tool_name,
                 &call_id_owned,
@@ -916,11 +931,12 @@ impl ToolRegistry {
             });
         }
         emit_metric_for_tool_read(&invocation, success);
+        // Merge-safety anchor: handle_any_tool captures MCP delivery evidence before taking the payload, even without matching hooks.
         let post_tool_use_payload = if success {
             result
-                .as_ref()
+                .as_mut()
                 .ok()
-                .and_then(|result| result.post_tool_use_payload.clone())
+                .and_then(|result| result.post_tool_use_payload.take())
         } else {
             None
         };

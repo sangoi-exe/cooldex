@@ -51,10 +51,14 @@ pub(crate) async fn maybe_prompt_and_install_mcp_dependencies(
     }
 
     let config = turn_context.config.clone();
-    if mentioned_skills.is_empty()
-        || !config
-            .features
-            .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+    if !config
+        .features
+        .enabled(codex_features::Feature::SkillMcpDependencyInstall)
+        || mentioned_skills
+            .iter()
+            .flat_map(mcp_dependencies)
+            .next()
+            .is_none()
     {
         return;
     }
@@ -466,6 +470,14 @@ fn mcp_dependency_to_server_config(
     Err(format!("unsupported transport {transport}"))
 }
 
+fn mcp_dependencies(skill: &SkillMetadata) -> impl Iterator<Item = &SkillToolDependency> {
+    skill
+        .dependencies
+        .iter()
+        .flat_map(|dependencies| &dependencies.tools)
+        .filter(|tool| tool.r#type.eq_ignore_ascii_case("mcp"))
+}
+
 fn collect_missing_mcp_dependencies(
     mentioned_skills: &[SkillMetadata],
     installed: &HashMap<String, McpServerConfig>,
@@ -478,14 +490,7 @@ fn collect_missing_mcp_dependencies(
     let mut seen_canonical_keys = HashSet::new();
 
     for skill in mentioned_skills {
-        let Some(dependencies) = skill.dependencies.as_ref() else {
-            continue;
-        };
-
-        for tool in &dependencies.tools {
-            if !tool.r#type.eq_ignore_ascii_case("mcp") {
-                continue;
-            }
+        for tool in mcp_dependencies(skill) {
             let dependency_key = match canonical_mcp_dependency_key(tool) {
                 Ok(key) => key,
                 Err(err) => {
@@ -521,4 +526,54 @@ fn collect_missing_mcp_dependencies(
     }
 
     missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::protocol::SkillScope;
+    use codex_skills::SkillDependencies;
+    use codex_utils_path_uri::PathUri;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn mcp_dependencies_ignore_other_tools_and_preserve_mixed_case_oauth() {
+        let mut skill = SkillMetadata {
+            name: "demo".into(),
+            description: "demo".into(),
+            short_description: None,
+            interface: None,
+            dependencies: None,
+            policy: None,
+            path_to_skills_md: PathUri::parse("file:///demo/SKILL.md").unwrap(),
+            scope: SkillScope::User,
+            plugin_id: None,
+            remote_plugin_id: None,
+        };
+        assert!(mcp_dependencies(&skill).next().is_none());
+
+        let mut tool = SkillToolDependency {
+            r#type: "connector".into(),
+            value: "demo".into(),
+            description: None,
+            transport: None,
+            command: None,
+            url: Some("https://example.com/mcp".into()),
+            oauth_callback_port: Some(4567),
+        };
+        skill.dependencies = Some(SkillDependencies {
+            tools: vec![tool.clone()],
+        });
+        assert!(mcp_dependencies(&skill).next().is_none());
+
+        tool.r#type = "McP".into();
+        tool.value = "server".into();
+        skill.dependencies.as_mut().unwrap().tools.push(tool);
+        let missing = collect_missing_mcp_dependencies(&[skill], &HashMap::new());
+        assert_eq!(missing.len(), 1);
+        assert_eq!(
+            missing["server"].oauth.as_ref().unwrap().callback_port,
+            Some(4567)
+        );
+    }
 }

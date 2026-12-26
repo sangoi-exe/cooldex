@@ -7500,6 +7500,29 @@ pub(crate) async fn make_session_with_controller(
     session
 }
 
+pub(crate) fn configure_post_tool_use_hook(
+    session: &Session,
+    turn: &mut TurnContext,
+    matcher: &str,
+) {
+    let hooks = session.hooks().reconfigured(HooksConfig {
+        feature_enabled: true,
+        ..HooksConfig::default()
+    });
+    session.services.hooks.store(Arc::new(hooks));
+    let TurnEnvironmentState::Ready(environment) = &mut turn.initial_environments.environments[0]
+    else {
+        panic!("primary environment should be ready");
+    };
+    environment.config_mut().environment_hooks = serde_json::from_value(json!({
+        "PostToolUse": [{
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": "echo"}]
+        }]
+    }))
+    .expect("valid PostToolUse hook");
+}
+
 // todo: use online model info
 pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
     let (tx_event, _rx_event) = async_channel::unbounded();

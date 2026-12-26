@@ -48,6 +48,12 @@ struct ConfigSkillsCacheEntry {
     snapshot: Arc<OnceCell<HostSkillsSnapshot>>,
 }
 
+#[derive(Default)]
+struct SkillsCache {
+    by_cwd: RwLock<HashMap<AbsolutePathBuf, HostSkillsSnapshot>>,
+    by_config: RwLock<VecDeque<ConfigSkillsCacheEntry>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostSkillsLoadInput {
     cwd: AbsolutePathBuf,
@@ -87,8 +93,7 @@ pub struct HostSkillsService {
     codex_home: AbsolutePathBuf,
     restriction_product: Option<Product>,
     extra_roots: RwLock<Vec<AbsolutePathBuf>>,
-    cache_by_cwd: RwLock<HashMap<AbsolutePathBuf, HostSkillsSnapshot>>,
-    cache_by_config: RwLock<VecDeque<ConfigSkillsCacheEntry>>,
+    cache: RwLock<Arc<SkillsCache>>,
     empty_remote_roots: Mutex<EmptyRemoteRootsCache>,
     // Shared across cwds so root scheduling cannot multiply per-root I/O fanout.
     root_scan_slots: Arc<Semaphore>,
@@ -100,6 +105,7 @@ pub(crate) type RequestSkillRootSnapshots =
 /// Shares host-root scans between workspaces for the lifetime of one request.
 pub struct HostSkillsRequest<'a> {
     service: &'a HostSkillsService,
+    cache: Arc<SkillsCache>,
     root_snapshots: RequestSkillRootSnapshots,
 }
 
@@ -112,6 +118,7 @@ impl HostSkillsRequest<'_> {
     ) -> HostSkillsSnapshot {
         self.service
             .snapshot_for_cwd_with_root_snapshots(
+                &self.cache,
                 input,
                 force_reload,
                 fs,
@@ -135,8 +142,7 @@ impl HostSkillsService {
             codex_home,
             restriction_product,
             extra_roots: RwLock::new(Vec::new()),
-            cache_by_cwd: RwLock::new(HashMap::new()),
-            cache_by_config: RwLock::new(VecDeque::new()),
+            cache: RwLock::default(),
             empty_remote_roots: Mutex::default(),
             root_scan_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ROOT_SCANS)),
         };
@@ -152,6 +158,7 @@ impl HostSkillsService {
     pub fn for_request(&self) -> HostSkillsRequest<'_> {
         HostSkillsRequest {
             service: self,
+            cache: self.cache(),
             root_snapshots: RwLock::new(HashMap::new()),
         }
     }
@@ -184,6 +191,7 @@ impl HostSkillsService {
         input: &HostSkillsLoadInput,
         fs: Option<Arc<dyn ExecutorFileSystem>>,
     ) -> HostSkillsSnapshot {
+        let cache = self.cache();
         let roots = self
             .skill_roots_for_config(input, fs, Some(&self.empty_remote_roots))
             .await;
@@ -192,16 +200,11 @@ impl HostSkillsService {
             &input.config_layer_stack,
             SkillConfigPathIdentity::HostCanonical,
         );
-        let cache_key = config_skills_cache_key(
-            &roots,
-            &skill_config_rules,
-            input.plugin_skill_snapshots.as_ref(),
-        );
         self.snapshot_for_skill_roots(
+            &cache,
             input,
             roots,
             &skill_config_rules,
-            cache_key,
             /*force_reload*/ false,
             /*request_root_snapshots*/ None,
         )
@@ -252,6 +255,7 @@ impl HostSkillsService {
 
     async fn snapshot_for_cwd_with_root_snapshots(
         &self,
+        cache: &SkillsCache,
         input: &HostSkillsLoadInput,
         force_reload: bool,
         fs: Option<Arc<dyn ExecutorFileSystem>>,
@@ -265,7 +269,12 @@ impl HostSkillsService {
         let cache_snapshot_by_cwd = use_cwd_cache && input.effective_skill_roots.is_empty();
         if cache_snapshot_by_cwd
             && !force_reload
-            && let Some(snapshot) = self.cached_snapshot_for_cwd(&input.cwd)
+            && let Some(snapshot) = cache
+                .by_cwd
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&input.cwd)
+                .cloned()
         {
             return snapshot;
         }
@@ -293,16 +302,11 @@ impl HostSkillsService {
             SkillConfigPathIdentity::HostCanonical,
         );
         let snapshot = if use_cwd_cache {
-            let cache_key = config_skills_cache_key(
-                &roots,
-                &skill_config_rules,
-                input.plugin_skill_snapshots.as_ref(),
-            );
             self.snapshot_for_skill_roots(
+                cache,
                 input,
                 roots,
                 &skill_config_rules,
-                cache_key,
                 force_reload,
                 request_root_snapshots,
             )
@@ -314,8 +318,8 @@ impl HostSkillsService {
             ))
         };
         if cache_snapshot_by_cwd {
-            let mut cache = self
-                .cache_by_cwd
+            let mut cache = cache
+                .by_cwd
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.insert(input.cwd.clone(), snapshot.clone());
@@ -325,16 +329,21 @@ impl HostSkillsService {
 
     async fn snapshot_for_skill_roots(
         &self,
+        cache: &SkillsCache,
         input: &HostSkillsLoadInput,
         roots: Vec<HostSkillRoot>,
         skill_config_rules: &SkillConfigRules,
-        cache_key: ConfigSkillsCacheKey,
         force_reload: bool,
         request_root_snapshots: Option<&RequestSkillRootSnapshots>,
     ) -> HostSkillsSnapshot {
+        let cache_key = config_skills_cache_key(
+            &roots,
+            skill_config_rules,
+            input.plugin_skill_snapshots.as_ref(),
+        );
         let snapshot_cell = {
-            let mut cache = self
-                .cache_by_config
+            let mut cache = cache
+                .by_config
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let snapshot_cell = cache
@@ -400,33 +409,33 @@ impl HostSkillsService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        let cleared_cwd = {
-            let mut cache = self
-                .cache_by_cwd
+        // In-flight reads keep their old cache. They cannot populate the replacement.
+        let old_cache = std::mem::take(
+            &mut *self
+                .cache
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cleared = cache.len();
-            cache.clear();
-            cleared
-        };
-        let cleared_config = {
-            let mut cache = self
-                .cache_by_config
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cleared = cache.len();
-            cache.clear();
-            cleared
-        };
-        let cleared = cleared_cwd + cleared_config;
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let cleared = old_cache
+            .by_cwd
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            + old_cache
+                .by_config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
         info!("skills cache cleared ({cleared} entries)");
     }
 
-    fn cached_snapshot_for_cwd(&self, cwd: &AbsolutePathBuf) -> Option<HostSkillsSnapshot> {
-        match self.cache_by_cwd.read() {
-            Ok(cache) => cache.get(cwd).cloned(),
-            Err(err) => err.into_inner().get(cwd).cloned(),
-        }
+    fn cache(&self) -> Arc<SkillsCache> {
+        Arc::clone(
+            &self
+                .cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn extra_roots(&self) -> Vec<AbsolutePathBuf> {

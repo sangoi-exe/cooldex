@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::tests::configure_post_tool_use_hook;
 use codex_protocol::DEFAULT_FUNCTION_NAMESPACE;
 use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::TruncationPolicy;
@@ -444,9 +445,74 @@ async fn readiness_selects_exact_tool_with_registry_owned_exposure() {
     );
 }
 
+struct UnconvertedOutput {
+    success: bool,
+}
+
+impl ToolOutput for UnconvertedOutput {
+    fn log_output(&self) -> String {
+        String::new()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        self.success
+    }
+
+    fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<Value> {
+        panic!("an ineligible hook must not build the tool response")
+    }
+
+    fn to_response_item(&self, _call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
+        panic!("an ineligible hook must not convert the model response")
+    }
+}
+
+#[tokio::test]
+async fn function_tools_skip_conversion_without_an_effective_post_hook() {
+    let (session, mut turn) = crate::session::tests::make_session_and_context().await;
+    configure_post_tool_use_hook(&session, &mut turn, "^echo$");
+    let handler = TestHandler {
+        tool_name: ToolName::plain("echo"),
+    };
+    let mut invocation = test_invocation(
+        Arc::new(session),
+        Arc::new(turn),
+        "call",
+        handler.tool_name(),
+    );
+    let success = UnconvertedOutput { success: true };
+    assert_eq!(
+        handler.post_tool_use_payload(&invocation, &UnconvertedOutput { success: false }),
+        None
+    );
+    invocation.environments = ToolEnvironments::Mcp {
+        server: None,
+        owner: Some("unselected".to_string()),
+    };
+    assert_eq!(handler.post_tool_use_payload(&invocation, &success), None);
+    invocation.environments = ToolEnvironments::All;
+    invocation.tool_name = ToolName::plain("other");
+    assert_eq!(handler.post_tool_use_payload(&invocation, &success), None);
+    invocation.tool_name = handler.tool_name();
+    invocation.payload = ToolPayload::Custom {
+        input: String::new(),
+    };
+    assert_eq!(handler.post_tool_use_payload(&invocation, &success), None);
+    invocation.payload = ToolPayload::Function {
+        arguments: "{}".to_string(),
+    };
+    let disabled = invocation
+        .session
+        .hooks()
+        .reconfigured(codex_hooks::HooksConfig::default());
+    invocation.session.services.hooks.store(Arc::new(disabled));
+    assert_eq!(handler.post_tool_use_payload(&invocation, &success), None);
+}
+
 #[tokio::test]
 async fn function_tools_expose_default_hook_payloads_and_rewrites() -> anyhow::Result<()> {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, mut turn) = crate::session::tests::make_session_and_context().await;
+    configure_post_tool_use_hook(&session, &mut turn, r"^functions\.echo$");
     let tool_name = codex_tools::ToolName::namespaced("functions.", "echo");
     let handler = TestHandler {
         tool_name: tool_name.clone(),
@@ -516,7 +582,8 @@ async fn function_hook_input_defaults_empty_arguments_to_object() {
 
 #[tokio::test]
 async fn spawn_agent_function_tools_use_agent_matcher_alias() {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, mut turn) = crate::session::tests::make_session_and_context().await;
+    configure_post_tool_use_hook(&session, &mut turn, "^Agent$");
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 
@@ -536,6 +603,14 @@ async fn spawn_agent_function_tools_use_agent_matcher_alias() {
             },
             ..test_invocation(Arc::clone(&session), Arc::clone(&turn), "call-1", tool_name)
         };
+        let output = FunctionToolOutput::from_text("ok".to_string(), Some(true));
+        assert_eq!(
+            handler
+                .post_tool_use_payload(&invocation, &output)
+                .expect("Agent alias matches")
+                .tool_name,
+            HookToolName::spawn_agent()
+        );
         handler.pre_tool_use_payload(&invocation)
     })
     .collect::<Vec<_>>();
@@ -561,7 +636,8 @@ async fn spawn_agent_function_tools_use_agent_matcher_alias() {
 
 #[tokio::test]
 async fn code_mode_wait_does_not_expose_default_hook_payloads() {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, mut turn) = crate::session::tests::make_session_and_context().await;
+    configure_post_tool_use_hook(&session, &mut turn, ".*");
     let output = crate::tools::context::FunctionToolOutput::from_text("ok".to_string(), Some(true));
 
     let wait = crate::tools::handlers::CodeModeWaitHandler::new(
