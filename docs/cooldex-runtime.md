@@ -81,6 +81,8 @@ On cold root resume, [V2 restoration](../codex-rs/core/src/agent/control/spawn.r
 
 ### Segmented session history
 
+Only the [model-context scan](../codex-rs/thread-store/src/local/model_context.rs) uses the [projected decoder](../codex-rs/rollout/src/model_context.rs). For completed events it omits display-only command output, MCP results and unnecessary arguments. It retains the requested widget account for resource-origin checks. Model-facing calls and outputs, checkpoints, branch cutoffs, recovery records and the persisted data do not change. Full history, export and Recall read the original records.
+
 New local rollouts use `sessions/YYYY/MM/DD/<session-id>/<thread-id>/<rollout-id>/`. The date is the root thread's local opening day, even for agents created later. Each branch has its own rollout ID and an anchor file that starts its history. Only an installed compaction starts a new JSONL part with the checkpoint bundle, not preparation or replay of a copied marker. A cut can fall inside a turn. It changes neither thread nor branch identity, and decoded byte positions, raw line numbers and record ordinals continue across parts. See [placement](../codex-rs/rollout/src/recorder.rs) and [part publication](../codex-rs/rollout/src/segments.rs).
 
 The SQLite catalog selects the branch. Within it, the published head selects the active part after the first cut; a higher-numbered file alone proves nothing. A hook's [`transcript_path`](../codex-rs/core/src/session/mod.rs) points to the active part, initially the anchor. For the complete transcript, use the [logical session reader](../codex-rs/thread-store/src/local/read_thread.rs), which follows the selected parts and inherited history up to its saved cutoffs. Reading the hook path alone misses earlier parts; concatenating every branch can restore text excluded by a prompt edit.
@@ -205,6 +207,8 @@ Native and injected agent mail can interrupt sampling only while the matching tu
 
 ### Root instructions, effective configuration and profiles
 
+Each [skills request](../codex-rs/ext/skills/src/host_service.rs) uses one cache generation, including scans that span several working directories. Invalidation replaces the generation. A scan already in progress cannot refill the new cache. A [skill mention](../codex-rs/core/src/mcp_skill_dependencies.rs) without an MCP dependency does not trigger a server lookup.
+
 A [configured base](../codex-rs/models-manager/src/model_info.rs) replaces the model's instruction template. On every model, the resolved copy omits generic skill and plugin guidance and uses local wording for explicit plugin selections and recommendations. Without a configured base, the model retains its catalog settings. Neither path changes the raw catalog.
 
 The [skills catalog](../codex-rs/ext/skills/src/world_state_catalogs.rs), explicit selections and tool declarations have separate availability rules. The [app guide](../codex-rs/core/src/session/world_state.rs) requires `include_apps_instructions`, an accessible enabled app and a model that requests the guide. A custom base does not restore the bundled Astra template or force its generic app guide on.
@@ -237,6 +241,10 @@ When a thread switch exposes a pending approval or question, the [last transcrip
 
 ### Model requests, retry and remembered choice
 
+A failed [credential read](../codex-rs/login/src/auth/manager.rs) does not publish a logout or invalidate the current owner's network policy. A successful read that returns no credentials still clears the cached identity. Logout and Analytics require a successful check of the active source before using the account.
+
+For HTTP Responses, the [opening deadline](../codex-rs/codex-api/src/endpoint/session.rs) uses the provider's stream idle interval. Each attempt starts its own deadline after authentication. The [transport](../codex-rs/http-client/src/transport.rs) applies the same deadline to headers and a non-success response body. If that body stalls, the status and headers still determine retry and authentication behavior. A successful stream uses the separate SSE idle check, not a total time limit.
+
 <!-- Merge-safety anchor: capacity retries share the existing stream budget, while remembered safety-buffering actions stay client-owned and use the active user configuration destination. -->
 
 The [global `responses_format` setting](config.md#responses-request-format) applies once to [resolved model metadata](../codex-rs/models-manager/src/model_info.rs). `catalog` (the default) keeps the provider's effective metadata or the synthetic model default. `lite` and `full` override that choice for every model and provider, including child sessions. The setting does not change HTTP versus WebSocket selection or guarantee provider support.
@@ -258,6 +266,10 @@ After error classification, either input can end local backoff. Neither can bypa
 The TUI persists a deliberate keep-waiting choice or confirmed faster retry to the active user file, including a selected profile; Learn more and Esc do not overwrite it. By default the saved available action is only preselected, while explicit automatic application can run an available saved choice; a missing choice or unavailable saved retry leaves the ordinary prompt and preference intact. Faster retry uses the native interrupt, fork and resubmit path, not a rollback of file work. See [local settings](../codex-rs/tui/src/local_settings.rs), [choice UI](../codex-rs/tui/src/chatwidget/safety_buffering.rs), [retry handling](../codex-rs/tui/src/app/safety_buffering.rs), and the [setup guide](config.md#safety-buffering-preferences).
 
 ### Tool catalogs and terminal sessions
+
+The [status processor](../codex-rs/app-server/src/request_processors/mcp_processor.rs) selects the requested page before discovery. A named thread query reports that thread's registration. A bulk query uses current configuration and [reuses live catalogs](../codex-rs/codex-mcp/src/runtime/status.rs) only for eligible, unchanged connections already starting or connected. It discovers the remaining page entries concurrently without waking dormant thread connections. Apps and enterprise-managed grants retain their own selection rules. A [local MCP process](../codex-rs/rmcp-client/src/stdio_server_launcher.rs) can emit non-UTF-8 diagnostics without closing its stderr reader.
+
+An ordinary function invocation builds a [post-tool payload](../codex-rs/core/src/tools/registry.rs) only after success and an effective handler match. The preflight uses the same alias and environment selection as dispatch. Custom MCP delivery evidence is captured before moving the payload into the hook.
 
 For [incremental tools](../codex-rs/core/src/session/world_state.rs), the runtime skips redundant top-level instruction rendering and reuses an ordered declaration set only within the turn. The [tool search handler](../codex-rs/core/src/tools/handlers/tool_search.rs) builds its index on first search, not on registration.
 
