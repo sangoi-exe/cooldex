@@ -145,7 +145,10 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    transport.stream(req).await
+                    // A request timeout would also interrupt a healthy, long-running SSE body.
+                    let deadline =
+                        tokio::time::Instant::now().checked_add(self.provider.stream_idle_timeout);
+                    transport.stream_with_deadline(req, deadline).await
                 }
             },
         )

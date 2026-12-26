@@ -19,6 +19,7 @@ use codex_client::RequestBody;
 use codex_client::Response;
 use codex_client::StreamResponse;
 use codex_client::TransportError;
+use codex_http_client::HttpClientBuilder;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -29,6 +30,10 @@ use http::HeaderValue;
 use http::StatusCode;
 use pretty_assertions::assert_eq;
 use serde_json::value::RawValue;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
 
 // Merge-safety anchor: Responses HTTP serialization must omit an unset generation cap and retain
 // an explicitly requested hard cap.
@@ -509,6 +514,40 @@ async fn streaming_client_adds_auth_headers() -> Result<()> {
         accept_header.unwrap().to_str().ok(),
         Some("text/event-stream")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_client_times_out_waiting_for_response_headers() -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_raw("", "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut provider = provider("openai");
+    provider.base_url = server.uri();
+    provider.retry.max_attempts = 0;
+    provider.stream_idle_timeout = Duration::from_millis(500);
+    let transport =
+        codex_client::ReqwestTransport::from_http_client(HttpClientBuilder::new().build_direct()?);
+    let client = ResponsesClient::new(transport, provider, Arc::new(NoAuth));
+    let result = client
+        .stream(
+            serde_json::json!({}),
+            HeaderMap::new(),
+            Compression::None,
+            /*turn_state*/ None,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(ApiError::Transport(TransportError::Timeout))
+    ));
     Ok(())
 }
 

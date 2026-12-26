@@ -60,10 +60,43 @@ async fn persistent_unauthorized_stops_after_successful_recovery() {
     assert_unauthorized_after_recovery(RefreshOutcome::Accepted, /*expected_requests*/ 2).await;
 }
 
-async fn assert_unauthorized_after_recovery(outcome: RefreshOutcome, expected_requests: u64) {
-    let auth = CodexAuth::from_external_chatgpt_tokens(
+fn analytics_auth() -> CodexAuth {
+    CodexAuth::from_external_chatgpt_tokens(
         "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3VzZXJfaWQiOiJ1c2VyLWEifX0.test", "account-a", Some("plus"),
-    ).unwrap();
+    ).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn analytics_refuses_cached_identity_when_credentials_cannot_be_read() {
+    let auth = analytics_auth();
+    // A regular file as the home makes the credential read fail with ENOTDIR, not NotFound.
+    let auth_manager = AuthManager::from_auth_for_testing_with_home(
+        auth.clone(),
+        std::env::current_exe().unwrap(),
+    );
+    let session = AnalyticsSession {
+        account: AnalyticsAccount {
+            id: "account-a".into(),
+            email: None,
+            plan_type: auth.account_plan_type(),
+        },
+        client: Client::new_without_redirects(
+            "https://example.com",
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        ),
+        auth_manager,
+        auth,
+    };
+    assert_eq!(
+        session.ensure_identity().await.unwrap_err(),
+        "Couldn't verify account. Press R to retry Analytics."
+    );
+    assert!(session.auth_manager.auth_cached().is_some());
+}
+
+async fn assert_unauthorized_after_recovery(outcome: RefreshOutcome, expected_requests: u64) {
+    let auth = analytics_auth();
     let auth_manager = AuthManager::from_auth_for_testing(auth.clone());
     let credentials = Arc::new(ExternalCredentials {
         auth: auth.clone(),

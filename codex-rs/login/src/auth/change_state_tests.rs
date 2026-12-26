@@ -135,6 +135,31 @@ async fn auth_refresh_read_failure_is_transient_and_preserves_network_permit() {
         assert_eq!(*changes.borrow(), initial_changes);
         assert_eq!(permit.check(), Ok(()));
     }
+
+    let auth_path = home.path().join("auth.json");
+    std::fs::remove_file(&auth_path).unwrap();
+    std::fs::create_dir(&auth_path).unwrap();
+    let revisions = manager.auth_change_receiver();
+    let revision = *revisions.borrow();
+    assert!(!manager.reload().await);
+    assert!(manager.try_reload().await.is_err());
+    assert_eq!(
+        manager.auth_cached().unwrap().get_token_data().unwrap(),
+        initial_tokens
+    );
+    assert_eq!(*changes.borrow(), initial_changes);
+    assert_eq!(*revisions.borrow(), revision);
+    assert_eq!(permit.check(), Ok(()));
+
+    std::fs::remove_dir(auth_path).unwrap();
+    assert!(manager.try_reload().await.unwrap());
+    assert!(manager.auth_cached().is_none());
+    assert_eq!(
+        changes.borrow().owner_generation,
+        initial_changes.owner_generation + 1
+    );
+    assert_eq!(*revisions.borrow(), revision + 1);
+    assert!(permit.check().is_err());
 }
 
 #[tokio::test]

@@ -1563,7 +1563,11 @@ pub(crate) async fn logout_configured_account(
 ) -> Result<Config, JSONRPCErrorError> {
     // Another process may have changed the persisted workspace. Reload both
     // account authority and its policy before selecting a grant to remove.
-    auth_manager.reload().await;
+    // Merge-safety anchor: verify the active source, not only managed storage, before selecting a grant.
+    auth_manager
+        .try_reload()
+        .await
+        .map_err(|_| internal_error("logout failed: could not verify current credentials"))?;
     config_manager.update_managed_config_loader(Arc::clone(auth_manager), fallback_config);
     let config = config_manager
         .load_latest_config(/*fallback_cwd*/ None)

@@ -2820,15 +2820,22 @@ impl AuthManager {
 
     /// Reloads auth from the active source. Returns whether the auth value changed.
     pub async fn reload(&self) -> bool {
+        self.try_reload().await.unwrap_or(false)
+    }
+
+    /// Reload from the active source without publishing failed reads as logout.
+    /// Callers that require current account authority must propagate failures.
+    pub async fn try_reload(&self) -> std::io::Result<bool> {
         tracing::info!("Reloading auth");
         loop {
             let generation = self.auth_change_state_tx.borrow().generation;
-            let new_auth = self.load_auth(/*cached_auth*/ None).await.ok().flatten();
+            // Merge-safety anchor: active-source reload honors external and workload identity policy, unlike the managed-only cached reload.
+            let new_auth = self.load_auth(/*cached_auth*/ None).await?;
             if let Some(publication) = self.publish_reloaded_auth(generation, new_auth) {
-                return publication.changed;
+                return Ok(publication.changed);
             }
             if self.inner.is_poisoned() {
-                return false;
+                return Err(std::io::Error::other("credential cache is unavailable"));
             }
         }
     }
