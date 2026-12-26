@@ -193,7 +193,7 @@ async fn trace_records_budgeted_initial_output_and_wait_error(
     session.services.rollout_thread_trace = trace;
 
     let provider = Arc::new(
-        codex_code_mode::ProcessOwnedCodeModeSessionProvider::with_host_program(
+        crate::code_mode_host::ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
             codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?,
         ),
     );

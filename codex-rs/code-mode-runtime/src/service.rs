@@ -42,7 +42,7 @@ const MIN_YIELD_TIME_FOR_GRACE: Duration = Duration::from_secs(10);
 
 pub struct InProcessCodeModeSession {
     runtime: SessionRuntime,
-    // Merge-safety anchor: catalogs belong to this session, never a process-wide interner.
+    // Merge-safety anchor: revisions are session-local even when immutable metadata is shared.
     catalog: Mutex<(u64, runtime::ToolCatalog)>,
     options: CodeModeSessionOptions,
 }
@@ -140,7 +140,7 @@ impl InProcessCodeModeSession {
                 kind: tool.kind,
             });
         }
-        let tools: runtime::ToolCatalog = tools.into();
+        let tools: runtime::ToolCatalog = EnabledToolMetadata::shared_catalog(tools).into();
         if let Some(revision) = revision {
             let mut catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
             if revision > catalog.0 {

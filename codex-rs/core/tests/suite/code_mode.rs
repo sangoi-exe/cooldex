@@ -16,7 +16,6 @@ use codex_code_mode::CodeModeOutputTruncation;
 use codex_code_mode::CodeModeSessionOptions;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeSessionProviderFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_core::StartThreadOptions;
@@ -334,9 +333,9 @@ impl CodeModeSessionProvider for ServerOutputProvider {
     }
 }
 
+// Merge-safety anchor: exercise both output truncation owners over the same local gRPC wire.
 pub(super) enum OutputHost {
     DefaultClient,
-    ServerStdio,
     ServerGrpc,
 }
 
@@ -350,18 +349,14 @@ impl OutputHost {
                     .enable(Feature::CodeMode)
                     .expect("enable code mode");
             });
-        let host = || {
-            codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")
-                .expect("locate the code-mode host")
-        };
         let provider: Arc<dyn CodeModeSessionProvider> = match self {
             Self::DefaultClient => return builder,
-            Self::ServerStdio => Arc::new(ProcessOwnedCodeModeSessionProvider::with_host_program(
-                host(),
-            )),
-            Self::ServerGrpc => Arc::new(
-                ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(host()),
-            ),
+            Self::ServerGrpc => {
+                Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
+                    codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")
+                        .expect("locate the code-mode host"),
+                ))
+            }
         };
         builder
             .with_config(|config| {
@@ -4026,10 +4021,8 @@ text(JSON.stringify({{
 }
 
 #[cfg_attr(windows, ignore = "no exec_command on Windows")]
-#[test_case(false; "legacy_stdio")]
-#[test_case(true; "grpc_stdio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_mode_only_can_call_nested_tools(grpc_stdio: bool) -> Result<()> {
+async fn code_mode_only_can_call_nested_tools() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     #[cfg(unix)]
@@ -4067,11 +4060,8 @@ text(output.output);
     )
     .await;
 
-    let mut builder = test_codex().with_config(move |config| {
+    let mut builder = test_codex().with_config(|config| {
         let _ = config.features.enable(Feature::CodeModeOnly);
-        if grpc_stdio {
-            let _ = config.features.enable(Feature::CodeModeHostGrpc);
-        }
     });
     #[cfg(unix)]
     {
@@ -4092,12 +4082,7 @@ text(output.output);
     #[cfg(unix)]
     assert_eq!(
         recorder.invocations()?,
-        vec![if grpc_stdio {
-            "--listen grpc+stdio://".to_string()
-        } else {
-            String::new()
-        }],
-        "the feature flag must select the expected host transport"
+        vec!["--listen grpc+stdio://".to_string()]
     );
     assert!(
         request
@@ -4643,8 +4628,7 @@ text(`Variable truncated: ${resultVariableWasTruncated ? "True" : "False"}. Vari
 // The outer directive limits output after JavaScript emits it; it does not
 // limit `result.output` returned by the nested command.
 #[cfg_attr(windows, ignore = "no exec_command on Windows")]
-#[test_case(OutputHost::DefaultClient; "client_stdio")]
-#[test_case(OutputHost::ServerStdio; "server_stdio")]
+#[test_case(OutputHost::DefaultClient; "client_grpc")]
 #[test_case(OutputHost::ServerGrpc; "server_grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_exec_outer_limit_truncates_emitted_output(host: OutputHost) -> Result<()> {
@@ -4719,12 +4703,8 @@ Error:\ boom\n
 
 // An overflow notice is outside the observation budget. This distinguishes
 // actual server formatting from Core silently repeating client truncation.
-#[test_case(false; "stdio")]
-#[test_case(true; "grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_mode_collector_notice_survives_the_observation_budget(
-    grpc_stdio: bool,
-) -> Result<()> {
+async fn code_mode_collector_notice_survives_the_observation_budget() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -4741,11 +4721,6 @@ text("end");
             let _ = config
                 .features
                 .enable(Feature::CodeModeHostOutputTruncation);
-            if grpc_stdio {
-                let _ = config.features.enable(Feature::CodeModeHostGrpc);
-            } else {
-                let _ = config.features.disable(Feature::CodeModeHostGrpc);
-            }
         },
     )
     .await?;
@@ -5649,8 +5624,7 @@ impl ToolLifecycleContributor for TerminationOutputReady {
 }
 
 #[cfg_attr(windows, ignore = "no exec_command on Windows")]
-#[test_case(OutputHost::DefaultClient; "client_stdio")]
-#[test_case(OutputHost::ServerStdio; "server_stdio")]
+#[test_case(OutputHost::DefaultClient; "client_grpc")]
 #[test_case(OutputHost::ServerGrpc; "server_grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_wait_can_terminate_and_continue(host: OutputHost) -> Result<()> {
@@ -6379,8 +6353,7 @@ async fn code_mode_interrupt_terminates_active_cells_and_nested_tools() -> Resul
     Ok(())
 }
 
-#[test_case(OutputHost::DefaultClient; "client_stdio")]
-#[test_case(OutputHost::ServerStdio; "server_stdio")]
+#[test_case(OutputHost::DefaultClient; "client_grpc")]
 #[test_case(OutputHost::ServerGrpc; "server_grpc")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_wait_uses_its_own_max_tokens_budget(host: OutputHost) -> Result<()> {
@@ -6390,7 +6363,7 @@ async fn code_mode_wait_uses_its_own_max_tokens_budget(host: OutputHost) -> Resu
     let mut builder = host.test_codex();
     let test = builder.build_with_auto_env(&server).await?;
 
-    // Both transports accept exec budgets above i32::MAX. The wait uses its own budget.
+    // Both truncation modes accept exec budgets above i32::MAX. The wait uses its own budget.
     let code = r#"// @exec: {"max_output_tokens": 2147483648}
 text("phase 1");
 yield_control();

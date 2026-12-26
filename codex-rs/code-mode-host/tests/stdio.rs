@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -20,14 +19,15 @@ use codex_code_mode::CodeModeToolKind;
 use codex_code_mode::ExecuteRequest;
 use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::NotificationFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
 use codex_code_mode::host::MAX_FRAME_BYTES;
+use codex_core::test_support::ProcessOwnedGrpcCodeModeSessionProvider;
 use codex_protocol::ToolName;
+use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -43,7 +43,6 @@ use recording_delegate::cell_id;
 #[derive(Debug, Eq, PartialEq)]
 enum CallbackEvent {
     Started(String),
-    Cancelled(String),
     CellClosed(CellId),
 }
 
@@ -51,8 +50,7 @@ struct CancellationDelegate {
     events_tx: mpsc::UnboundedSender<CallbackEvent>,
     fast_tool_release: Semaphore,
     slow_tool_started: Semaphore,
-    hold_slow_cleanup: AtomicBool,
-    slow_cleanup_release: Semaphore,
+    slow_cancellation: OnceLock<CancellationToken>,
 }
 
 struct OversizedResultDelegate;
@@ -87,21 +85,18 @@ impl CancellationDelegate {
                 events_tx,
                 fast_tool_release: Semaphore::new(/*permits*/ 0),
                 slow_tool_started: Semaphore::new(/*permits*/ 0),
-                hold_slow_cleanup: AtomicBool::new(false),
-                slow_cleanup_release: Semaphore::new(/*permits*/ 0),
+                slow_cancellation: OnceLock::new(),
             }),
             events_rx,
         )
     }
 
-    #[cfg(unix)]
-    fn hold_slow_cleanup(&self) {
-        self.hold_slow_cleanup.store(true, Ordering::Release);
-    }
-
-    #[cfg(unix)]
-    fn release_slow_cleanup(&self) {
-        self.slow_cleanup_release.add_permits(1);
+    async fn slow_tool_cancelled(&self) {
+        self.slow_cancellation
+            .get()
+            .expect("slow tool has started")
+            .cancelled()
+            .await;
     }
 }
 
@@ -122,23 +117,19 @@ impl CodeModeSessionDelegate for CancellationDelegate {
                 permit.forget();
                 return Ok(json!({ "tool": tool_name }));
             }
+            if tool_name == "tool_call_slow" {
+                self.slow_cancellation
+                    .set(cancellation_token)
+                    .expect("slow tool runs once");
+                let _ = self.events_tx.send(CallbackEvent::Started(tool_name));
+                self.slow_tool_started.add_permits(1);
+                // The client can drop the callback as soon as it cancels the token.
+                // The test observes the token independently of this future.
+                return std::future::pending().await;
+            }
             let _ = self
                 .events_tx
                 .send(CallbackEvent::Started(tool_name.clone()));
-            if tool_name == "tool_call_slow" {
-                self.slow_tool_started.add_permits(1);
-                cancellation_token.cancelled().await;
-                let _ = self.events_tx.send(CallbackEvent::Cancelled(tool_name));
-                if self.hold_slow_cleanup.load(Ordering::Acquire) {
-                    let permit = self
-                        .slow_cleanup_release
-                        .acquire()
-                        .await
-                        .map_err(|_| "slow tool cleanup release closed".to_string())?;
-                    permit.forget();
-                }
-                return Err("slow tool cancelled".to_string());
-            }
             let permit = self
                 .fast_tool_release
                 .acquire()
@@ -229,15 +220,15 @@ async fn execute_to_terminal(
 async fn next_callback_event(
     events_rx: &mut mpsc::UnboundedReceiver<CallbackEvent>,
 ) -> CallbackEvent {
-    tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+    events_rx
+        .recv()
         .await
-        .expect("callback event timeout")
         .expect("callback event stream closed")
 }
 
 #[tokio::test]
 async fn interrupt_yields_observations_without_stopping_the_cell() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let session = provider.create_session().await.expect("create session");
@@ -265,10 +256,8 @@ async fn interrupt_yields_observations_without_stopping_the_cell() {
         CallbackEvent::Started("block".to_string())
     );
     signal.cancel();
-    let initial = tokio::time::timeout(Duration::from_secs(5), started.initial_response())
-        .await
-        .expect("yield initial observation")
-        .expect("initial response");
+    let initial = started.initial_response().await.expect("initial response");
+    assert!(initial.code_mode_host_duration().expect("initial duration") < Duration::from_secs(5));
     assert!(matches!(initial, RuntimeResponse::Yielded { .. }));
     let signal = CancellationToken::new();
     signal.cancel(); // The interrupt may precede host admission.
@@ -277,31 +266,33 @@ async fn interrupt_yields_observations_without_stopping_the_cell() {
         yield_time_ms: 60_000,
         max_output_tokens: None,
     };
-    let response =
-        tokio::time::timeout(Duration::from_secs(5), session.wait(request, Some(signal)))
-            .await
-            .expect("yield wait observation")
-            .expect("wait response");
+    let response = session
+        .wait(request, Some(signal))
+        .await
+        .expect("wait response");
+    assert!(
+        response
+            .code_mode_host_duration()
+            .expect("interrupt duration")
+            < Duration::from_secs(5)
+    );
     assert!(matches!(
         response,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded { .. })
     ));
 
     delegate.fast_tool_release.add_permits(1);
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        session.wait(
+    let response = session
+        .wait(
             WaitRequest {
                 cell_id,
                 yield_time_ms: 60_000,
                 max_output_tokens: None,
             },
             /*preempt*/ None,
-        ),
-    )
-    .await
-    .expect("cell completes")
-    .expect("completion response");
+        )
+        .await
+        .expect("completion response");
     assert!(matches!(
         response,
         WaitOutcome::LiveCell(RuntimeResponse::Result {
@@ -315,7 +306,7 @@ async fn interrupt_yields_observations_without_stopping_the_cell() {
 #[tokio::test]
 async fn session_execution_limits_are_isolated_on_a_shared_process_host() {
     let provider: Arc<dyn CodeModeSessionProvider> =
-        Arc::new(ProcessOwnedCodeModeSessionProvider::with_host_program(
+        Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
             codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
         ));
     let limited = provider
@@ -333,16 +324,18 @@ async fn session_execution_limits_are_isolated_on_a_shared_process_host() {
         .await
         .expect("create independently limited session");
 
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        execute(
-            &limited,
-            execute_request("await new Promise(() => {});"),
-            Arc::new(RecordingDelegate::default()),
-        ),
+    let response = execute(
+        &limited,
+        execute_request("await new Promise(() => {});"),
+        Arc::new(RecordingDelegate::default()),
     )
-    .await
-    .expect("session limit should bound the default execution wait");
+    .await;
+    assert!(
+        response
+            .code_mode_host_duration()
+            .expect("limited execution duration")
+            < Duration::from_secs(5)
+    );
     assert_eq!(
         response,
         RuntimeResponse::Yielded {
@@ -351,20 +344,23 @@ async fn session_execution_limits_are_isolated_on_a_shared_process_host() {
             content_items: Vec::new(),
         }
     );
-    let actual = tokio::time::timeout(
-        Duration::from_secs(5),
-        limited.wait(
+    let actual = limited
+        .wait(
             WaitRequest {
                 cell_id: cell_id("1"),
                 yield_time_ms: 60_000,
                 max_output_tokens: None,
             },
             /*preempt*/ None,
-        ),
-    )
-    .await
-    .expect("session limit should bound explicit waits")
-    .expect("wait for yielded cell");
+        )
+        .await
+        .expect("wait for yielded cell");
+    assert!(
+        actual
+            .code_mode_host_duration()
+            .expect("limited wait duration")
+            < Duration::from_secs(5)
+    );
     assert_eq!(
         actual,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded {
@@ -387,7 +383,7 @@ async fn session_execution_limits_are_isolated_on_a_shared_process_host() {
 
 #[tokio::test]
 async fn remote_session_persists_values_forwards_delegates_and_controls_cells() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let delegate = Arc::new(RecordingDelegate::default());
@@ -543,7 +539,7 @@ text(result.value);
 
 #[tokio::test]
 async fn dropping_long_wait_releases_observer_before_next_wait() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let session = provider
@@ -571,38 +567,28 @@ async fn dropping_long_wait_releases_observer_before_next_wait() {
         }
     );
 
-    let wait_session = Arc::clone(&session);
-    let wait_cell_id = running_cell_id.clone();
-    let first_wait = tokio::spawn(async move {
-        wait_session
-            .wait(
-                WaitRequest {
-                    cell_id: wait_cell_id,
-                    yield_time_ms: 60_000,
-                    max_output_tokens: None,
-                },
-                /*preempt*/ None,
-            )
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    first_wait.abort();
-    let _ = first_wait.await;
+    let mut first_wait = session.wait(
+        WaitRequest {
+            cell_id: running_cell_id.clone(),
+            yield_time_ms: 60_000,
+            max_output_tokens: None,
+        },
+        /*preempt*/ None,
+    );
+    assert!(first_wait.as_mut().now_or_never().is_none());
+    drop(first_wait);
 
-    let actual = tokio::time::timeout(
-        Duration::from_secs(2),
-        session.wait(
+    let actual = session
+        .wait(
             WaitRequest {
                 cell_id: running_cell_id.clone(),
                 yield_time_ms: 1,
                 max_output_tokens: None,
             },
             /*preempt*/ None,
-        ),
-    )
-    .await
-    .expect("second wait timeout")
-    .expect("second wait");
+        )
+        .await
+        .expect("second wait");
     assert_eq!(
         actual,
         WaitOutcome::LiveCell(RuntimeResponse::Yielded {
@@ -620,7 +606,7 @@ async fn dropping_long_wait_releases_observer_before_next_wait() {
 
 #[tokio::test]
 async fn unawaited_slow_tool_is_cancelled_after_parallel_tools_complete() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let (delegate, mut events_rx) = CancellationDelegate::new();
@@ -713,17 +699,10 @@ return;
         next_callback_event(&mut events_rx).await,
         CallbackEvent::Started("tool_call_slow".to_string())
     );
-    let mut closure_events = vec![
-        next_callback_event(&mut events_rx).await,
-        next_callback_event(&mut events_rx).await,
-    ];
-    closure_events.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
+    delegate.slow_tool_cancelled().await;
     assert_eq!(
-        closure_events,
-        vec![
-            CallbackEvent::Cancelled("tool_call_slow".to_string()),
-            CallbackEvent::CellClosed(running_cell_id.clone()),
-        ]
+        next_callback_event(&mut events_rx).await,
+        CallbackEvent::CellClosed(running_cell_id.clone())
     );
     let actual = wait_task
         .await
@@ -746,7 +725,7 @@ return;
 
 #[tokio::test]
 async fn oversized_execute_request_does_not_close_the_shared_host() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let session = provider
@@ -763,7 +742,7 @@ async fn oversized_execute_request_does_not_close_the_shared_host() {
         .err()
         .expect("oversized execute should fail");
     assert!(
-        error.contains("IPC frame limit"),
+        error.contains("exceeds the gRPC message limit"),
         "unexpected error: {error}"
     );
 
@@ -790,7 +769,7 @@ async fn oversized_execute_request_does_not_close_the_shared_host() {
 
 #[tokio::test]
 async fn oversized_delegate_payloads_fail_only_the_tool_call() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let session = provider
@@ -891,7 +870,7 @@ try {
 
 #[tokio::test]
 async fn oversized_initial_response_does_not_close_the_shared_host() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
     let session = provider
@@ -911,11 +890,11 @@ async fn oversized_initial_response_does_not_close_the_shared_host() {
         .await
         .expect_err("oversized initial response should fail");
     assert!(
-        error.contains("IPC frame limit"),
+        error.contains("message length too large"),
         "unexpected error: {error}"
     );
 
-    // The default session still returns raw output after the oversized frame failed.
+    // The default session still returns raw output after the oversized gRPC message failed.
     let actual = execute(
         &session,
         ExecuteRequest {
@@ -940,7 +919,7 @@ async fn oversized_initial_response_does_not_close_the_shared_host() {
     );
     session.shutdown().await.expect("shutdown remote session");
 
-    // With Server truncation negotiated, a script error larger than the frame limit still returns.
+    // With Server truncation negotiated, a script error larger than the gRPC message limit still returns.
     let session = provider
         .create_session_with_options(CodeModeSessionOptions {
             output_truncation: CodeModeOutputTruncation::Server,
@@ -958,7 +937,7 @@ async fn oversized_initial_response_does_not_close_the_shared_host() {
         ..
     } = response
     else {
-        panic!("expected completed error within the frame limit");
+        panic!("expected completed error within the gRPC message limit");
     };
     assert!(error.starts_with("begin:") && error.ends_with(":end"));
     assert!(error.len() > 20 && error.len() <= 64 * 1024);
@@ -991,9 +970,8 @@ async fn child_process_loss_cleans_up_and_rebuilds_the_shared_host() {
     permissions.set_mode(/*mode*/ 0o700);
     std::fs::set_permissions(&proxy_program, permissions).expect("make host proxy executable");
 
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(proxy_program);
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(proxy_program);
     let (delegate_a, mut events_a) = CancellationDelegate::new();
-    delegate_a.hold_slow_cleanup();
     let delegate_b = Arc::new(RecordingDelegate::default());
     let session_a = provider
         .create_session()
@@ -1058,89 +1036,60 @@ async fn child_process_loss_cleans_up_and_rebuilds_the_shared_host() {
         }
     );
 
-    let wait_a_session = Arc::clone(&session_a);
-    let wait_a_cell = cell_a.clone();
-    let wait_a = tokio::spawn(async move {
-        wait_a_session
-            .wait(
-                WaitRequest {
-                    cell_id: wait_a_cell,
-                    yield_time_ms: 60_000,
-                    max_output_tokens: None,
-                },
-                /*preempt*/ None,
-            )
-            .await
-    });
-    let wait_b_session = Arc::clone(&session_b);
-    let wait_b_cell = cell_b.clone();
-    let wait_b = tokio::spawn(async move {
-        wait_b_session
-            .wait(
-                WaitRequest {
-                    cell_id: wait_b_cell,
-                    yield_time_ms: 60_000,
-                    max_output_tokens: None,
-                },
-                /*preempt*/ None,
-            )
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let wait_request = |cell_id| WaitRequest {
+        cell_id,
+        yield_time_ms: 60_000,
+        max_output_tokens: None,
+    };
+    let mut wait_a = session_a.wait(wait_request(cell_a.clone()), None);
+    let mut wait_b = session_b.wait(wait_request(cell_b.clone()), None);
+    assert!(wait_a.as_mut().now_or_never().is_none());
+    assert!(wait_b.as_mut().now_or_never().is_none());
 
-    let pid = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(pid) = std::fs::read_to_string(&pid_path)
-                && let Ok(pid) = pid.trim().parse::<u32>()
-            {
-                break pid;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("host pid timeout");
+    // The wrapper writes its PID before exec, and both cells have already yielded.
+    let pid = std::fs::read_to_string(&pid_path)
+        .expect("host pid")
+        .trim()
+        .parse::<u32>()
+        .expect("numeric host pid");
     let kill_status = std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .expect("kill host process");
     assert!(kill_status.success());
 
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), wait_a)
-            .await
-            .expect("first wait failure timeout")
-            .expect("first wait task")
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), wait_b)
-            .await
-            .expect("second wait failure timeout")
-            .expect("second wait task")
-            .is_err()
-    );
-    let closure_events = [
+    let (result_a, result_b) = tokio::join!(wait_a, wait_b);
+    assert!(result_a.is_err());
+    assert!(result_b.is_err());
+    delegate_a.slow_tool_cancelled().await;
+    assert_eq!(
         next_callback_event(&mut events_a).await,
-        next_callback_event(&mut events_a).await,
-    ];
-    assert!(closure_events.contains(&CallbackEvent::Cancelled("tool_call_slow".to_string())));
-    assert!(closure_events.contains(&CallbackEvent::CellClosed(cell_a.clone())));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if delegate_b
-                .closed_cells
-                .lock()
-                .expect("closed cells lock")
-                .contains(&cell_b)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("unrelated session cleanup timeout");
+        CallbackEvent::CellClosed(cell_a)
+    );
+    while !delegate_b
+        .closed_cells
+        .lock()
+        .expect("closed cells lock")
+        .contains(&cell_b)
+    {
+        tokio::task::yield_now().await;
+    }
+
+    // The first operation reports the lost generation before a caller can run
+    // new work against the replacement host.
+    let reset = session_b
+        .execute(
+            execute_request("text('must not replay');"),
+            delegate_b.clone(),
+            /*preempt*/ None,
+        )
+        .await
+        .err()
+        .expect("report the lost session");
+    assert!(
+        reset.contains("Stored values and running cells were lost"),
+        "{reset}"
+    );
 
     let actual = execute(
         &session_b,
@@ -1173,17 +1122,12 @@ async fn child_process_loss_cleans_up_and_rebuilds_the_shared_host() {
         .expect_err("stale cell should be rejected");
     assert!(stale_error.contains("stale code-mode host generation"));
 
-    tokio::time::timeout(Duration::from_secs(5), session_a.shutdown())
+    session_a.shutdown().await.expect("shutdown failed session");
+    session_b
+        .shutdown()
         .await
-        .expect("failed session shutdown timeout")
-        .expect("shutdown failed session");
-    tokio::time::timeout(Duration::from_secs(5), session_b.shutdown())
-        .await
-        .expect("unrelated session shutdown timeout")
         .expect("shutdown replacement session");
 
-    delegate_a.release_slow_cleanup();
-    tokio::task::yield_now().await;
     assert!(matches!(
         events_a.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

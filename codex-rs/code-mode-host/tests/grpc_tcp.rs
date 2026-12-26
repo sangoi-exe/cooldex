@@ -149,6 +149,8 @@ async fn tcp_listener_opens_a_grpc_session() -> Result<()> {
         }
         let response = client
             .open_session(grpc::OpenSessionRequest {
+                max_pending_delegate_calls:
+                    codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS as u32,
                 cell_execution_limits: None,
                 output_truncation: None,
             })

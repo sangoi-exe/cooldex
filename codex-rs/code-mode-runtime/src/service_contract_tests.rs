@@ -226,6 +226,15 @@ if (ALL_TOOLS[0].description !== "\n\noriginal guidance" ||
 
     request.enabled_tools[0].tool_name = ToolName::namespaced("group", "replacement");
     request.enabled_tools[0].signature = Some("block(args: {}): Promise<string>".into());
+    request.enabled_tools.insert(
+        0,
+        ToolDefinition {
+            name: "other".into(),
+            tool_name: ToolName::plain("other"),
+            signature: Some("other(args: {}): Promise<unknown>".into()),
+            ..blocking_tool()
+        },
+    );
     request
         .namespace_instructions
         .insert("group".into(), "updated guidance".into());
@@ -244,9 +253,11 @@ if (ALL_TOOLS[0].description !== "\n\noriginal guidance" ||
     delegate_c.release_tool();
     let source = r#"
 const expected = {name: "block", description: "\n\nupdated guidance", signature: "block(args: {}): Promise<string>"};
-if (JSON.stringify(ALL_TOOLS) !== JSON.stringify([expected])) throw Error("wrong catalog");
-ALL_TOOLS[0].signature = "edited";
-if (ALL_TOOLS[0].signature !== "edited") throw Error("not writable");
+const other = {name: "other", description: "", signature: "other(args: {}): Promise<unknown>"};
+if (JSON.stringify(ALL_TOOLS) !== JSON.stringify([other, expected])) throw Error("wrong catalog");
+if (Object.keys(tools).join(",") !== "other,block") throw Error("wrong binding order");
+ALL_TOOLS[1].signature = "edited";
+if (ALL_TOOLS[1].signature !== "edited") throw Error("not writable");
 if (await tools.block({}) !== "replacement") throw Error("wrong callback");
 "#;
     let reused = service

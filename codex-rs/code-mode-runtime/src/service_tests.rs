@@ -571,6 +571,12 @@ fn catalog_revisions_are_session_local_and_never_roll_back() {
             .as_deref(),
         Some("unknown code-mode catalog revision")
     );
+    let other = InProcessCodeModeSession::new();
+    let equal = other.runtime_request(request.clone(), Some(1)).unwrap();
+    assert!(Arc::ptr_eq(
+        &installed.enabled_tools[0],
+        &equal.enabled_tools[0]
+    ));
     let mut changed = request;
     changed.enabled_tools[0].signature = Some("echo(args: {}): Promise<string>".into());
     assert_eq!(
@@ -581,6 +587,10 @@ fn catalog_revisions_are_session_local_and_never_roll_back() {
         Some("conflicting code-mode catalog revision")
     );
     let late = service.runtime_request(changed.clone(), Some(1)).unwrap();
+    assert!(!Arc::ptr_eq(
+        &installed.enabled_tools[0],
+        &late.enabled_tools[0]
+    ));
     assert_eq!(
         late.enabled_tools[0].signature,
         "echo(args: {}): Promise<string>"
@@ -1416,6 +1426,97 @@ text("done");
                 error_text: None,
             }
         ))
+    );
+}
+
+#[tokio::test]
+async fn catalog_globals_preserve_mutations_within_each_cell() {
+    let service = InProcessCodeModeSession::new();
+    let source = r#"
+const entry = ALL_TOOLS[0];
+const name = entry.name;
+entry.name = "local";
+const callback = tools[name];
+tools[name] = null;
+text(JSON.stringify([name, typeof callback, ALL_TOOLS[0].name, tools[name]]));
+"#;
+    for _ in 0..2 {
+        let response = execute(
+            &service,
+            ExecuteRequest {
+                enabled_tools: vec![echo_tool()],
+                yield_time_ms: None,
+                ..execute_request(source)
+            },
+        )
+        .await;
+        let RuntimeResponse::Result {
+            content_items,
+            error_text: None,
+            ..
+        } = response
+        else {
+            panic!("catalog lookup failed: {response:?}");
+        };
+        assert_eq!(
+            content_items,
+            vec![FunctionCallOutputContentItem::InputText {
+                text: r#"["echo","function","local",null]"#.into(),
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_globals_ignore_inherited_setters() {
+    let service = InProcessCodeModeSession::new();
+    let source = r#"
+let setterCalls = 0;
+Object.defineProperty(Object.prototype, "name", {
+  configurable: true,
+  set(value) { setterCalls++; globalThis.ALL_TOOLS = []; }
+});
+for (const key of ["description", "signature", "echo"]) {
+  Object.defineProperty(Object.prototype, key, {
+    configurable: true,
+    set(value) { setterCalls++; }
+  });
+}
+Object.defineProperty(Array.prototype, "0", {
+  configurable: true,
+  set(value) { setterCalls++; }
+});
+const entry = ALL_TOOLS[0];
+const callback = tools.echo;
+delete Object.prototype.name;
+delete Object.prototype.description;
+delete Object.prototype.signature;
+delete Object.prototype.echo;
+delete Array.prototype[0];
+text(JSON.stringify([entry.name, entry.description, entry.signature, typeof callback, setterCalls]));
+"#;
+    let response = execute(
+        &service,
+        ExecuteRequest {
+            enabled_tools: vec![echo_tool()],
+            yield_time_ms: None,
+            ..execute_request(source)
+        },
+    )
+    .await;
+    let RuntimeResponse::Result {
+        content_items,
+        error_text: None,
+        ..
+    } = response
+    else {
+        panic!("catalog lookup failed: {response:?}");
+    };
+    assert_eq!(
+        content_items,
+        vec![FunctionCallOutputContentItem::InputText {
+            text: r#"["echo","","echo(args: {}): Promise<unknown>","function",0]"#.into(),
+        }]
     );
 }
 

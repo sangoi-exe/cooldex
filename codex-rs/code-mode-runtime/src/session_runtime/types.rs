@@ -81,8 +81,8 @@ pub(crate) enum CellEvent {
     },
 }
 
-// Merge-safety anchor: one shared slice per admitted catalog, not one allocation per tool.
-pub(crate) type ToolCatalog = Arc<[EnabledToolMetadata]>;
+// Merge-safety anchor: each cell retains the admitted ordering used by its callback indices.
+pub(crate) type ToolCatalog = Arc<[Arc<EnabledToolMetadata>]>;
 
 /// Transport-neutral input for creating a cell.
 ///

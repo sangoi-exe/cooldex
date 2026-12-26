@@ -16,7 +16,6 @@ use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_code_mode::NoopCodeModeSessionDelegate;
 use codex_code_mode::NotificationFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
@@ -28,6 +27,7 @@ use codex_code_mode_protocol::grpc;
 use codex_code_mode_protocol::grpc::code_mode_host_client::CodeModeHostClient;
 #[cfg(unix)]
 use codex_code_mode_protocol::grpc::code_mode_host_server::CodeModeHostServer;
+use codex_core::test_support::ProcessOwnedGrpcCodeModeSessionProvider;
 use codex_protocol::ToolName;
 use futures::FutureExt;
 use pretty_assertions::assert_eq;
@@ -222,7 +222,7 @@ async fn structured_catalog_reuse_and_refresh_preserve_callbacks_on_both_transpo
 {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let grpc = GrpcCodeModeSessionProvider::new(host.endpoint);
-    let stdio = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let stdio = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?,
     );
     for provider in [&grpc as &dyn CodeModeSessionProvider, &stdio] {
@@ -310,7 +310,8 @@ async fn tcp_session_persists_values_and_forwards_tools_notifications_and_closur
     let mut callback = request(
         r#"const result = await tools.echo({ value: String(load("key")) }); notify("notice"); text(result.value);"#,
     );
-    callback.tool_call_id = "call-2".to_string();
+    let outer_id = "é".repeat(8 * 1024);
+    callback.tool_call_id = outer_id.clone();
     callback.enabled_tools = vec![tool("echo")];
     let actual = execute(&session, callback, delegate.clone()).await?;
     assert_eq!(
@@ -338,7 +339,7 @@ async fn tcp_session_persists_values_and_forwards_tools_notifications_and_closur
             .notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
-        vec![("call-2".to_string(), cell_id("2"), "notice".to_string())]
+        vec![(outer_id, cell_id("2"), "notice".to_string())]
     );
 
     session.shutdown().await.map_err(anyhow::Error::msg)?;
@@ -1235,6 +1236,8 @@ async fn dropping_a_grpc_lease_retires_its_server_session() -> Result<()> {
         .context("connect raw gRPC client")?;
     let mut lease = client
         .open_session(grpc::OpenSessionRequest {
+            max_pending_delegate_calls: codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS
+                as u32,
             cell_execution_limits: None,
             output_truncation: None,
         })

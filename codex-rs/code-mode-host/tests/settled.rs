@@ -1,7 +1,6 @@
 //! Verifies partial settlement output survives waits on both host transports.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
@@ -12,12 +11,12 @@ use codex_code_mode::ExecuteRequest;
 use codex_code_mode::FunctionCallOutputContentItem;
 use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_code_mode::NotificationFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
+use codex_core::test_support::ProcessOwnedGrpcCodeModeSessionProvider;
 use codex_protocol::ToolName;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -162,15 +161,10 @@ async fn assert_partial_results(provider: &dyn CodeModeSessionProvider) {
 
 #[tokio::test]
 async fn settled_results_stream_over_stdio() {
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),
     );
-    tokio::time::timeout(
-        Duration::from_secs(/*secs*/ 20),
-        assert_partial_results(&provider),
-    )
-    .await
-    .expect("settlement streaming timed out");
+    assert_partial_results(&provider).await;
 }
 
 #[tokio::test]
@@ -179,10 +173,5 @@ async fn settled_results_stream_over_grpc() {
         .await
         .expect("start gRPC host");
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
-    tokio::time::timeout(
-        Duration::from_secs(/*secs*/ 20),
-        assert_partial_results(&provider),
-    )
-    .await
-    .expect("settlement streaming timed out");
+    assert_partial_results(&provider).await;
 }

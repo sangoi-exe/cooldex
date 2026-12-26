@@ -137,6 +137,7 @@ async fn grpc_session_pins_output_mode_across_recovery_and_shutdown() -> Result<
     use axum::body::Body;
     use axum::extract::Request;
     use axum::middleware::Next;
+    use prost::Message;
 
     // A Server-capable host honors either choice. A Client-only host ignores the new field.
     for (initial_host, replacement_host) in [(Server, Server), (Server, Client), (Client, Server)] {
@@ -157,10 +158,20 @@ async fn grpc_session_pins_output_mode_across_recovery_and_shutdown() -> Result<
                                 replacement_host
                             };
                             if host == Client {
-                                // No resource limits were requested, so ignoring the output mode
-                                // leaves an empty OpenSessionRequest in one uncompressed gRPC frame.
+                                // Simulate a host ignoring output mode, not callback admission.
+                                let request = codex_code_mode_protocol::grpc::OpenSessionRequest {
+                                    max_pending_delegate_calls:
+                                        codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS
+                                            as u32,
+                                    ..Default::default()
+                                };
+                                let mut frame = vec![0];
+                                frame.extend_from_slice(
+                                    &(request.encoded_len() as u32).to_be_bytes(),
+                                );
+                                request.encode(&mut frame).expect("encode session request");
                                 rpc.headers_mut().remove("content-length");
-                                *rpc.body_mut() = Body::from(&[0_u8; 5][..]);
+                                *rpc.body_mut() = Body::from(frame);
                             }
                         } else if rpc.uri().path().ends_with("/Execute")
                             && opens.load(Ordering::SeqCst) == 1

@@ -183,11 +183,6 @@ fn run_runtime(
     let context = v8::Context::new(scope, Default::default());
     let scope = &mut v8::ContextScope::new(scope, context);
 
-    if let Err(error_text) = globals::install_globals(scope, &config.enabled_tools) {
-        send_result(&event_tx, HashMap::new(), Some(error_text));
-        return;
-    }
-
     scope.set_slot(RuntimeState {
         event_tx: event_tx.clone(),
         pending_tool_calls: HashMap::new(),
@@ -201,6 +196,11 @@ fn run_runtime(
         runtime_command_tx,
         exit_requested: false,
     });
+
+    if let Err(error_text) = globals::install_globals(scope) {
+        send_result(&event_tx, HashMap::new(), Some(error_text));
+        return;
+    }
 
     let _ = event_tx.blocking_send(RuntimeEvent::Started);
 

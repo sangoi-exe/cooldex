@@ -9,6 +9,7 @@ use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::grpc;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS;
 use codex_protocol::ToolName;
+use codex_protocol::protocol::W3cTraceContext;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -22,13 +23,19 @@ struct ActiveCallback {
 pub(super) type ClosedCell = (CellId, Arc<dyn CodeModeSessionDelegate>);
 
 pub(super) enum CallbackAdmission {
-    Active(CancellationToken, Arc<dyn CodeModeSessionDelegate>),
+    Active(
+        CancellationToken,
+        Arc<dyn CodeModeSessionDelegate>,
+        Option<W3cTraceContext>,
+    ),
     Cancelled,
     Closed,
     Rejected(String),
 }
 
 struct ExecutionRecord {
+    // Keep the caller's context for callbacks without extending its span across a yield.
+    trace: Option<W3cTraceContext>,
     delegate: Arc<dyn CodeModeSessionDelegate>,
     cell_id: Option<CellId>,
     tool_call_id: String,
@@ -115,7 +122,11 @@ impl SessionState {
         if request.execution_id.is_empty() || self.executions.contains_key(&request.execution_id) {
             return Err("code-mode execution ID was empty or reused".to_string());
         }
-        super::validate_identifier(&request.tool_call_id, "tool call ID")?;
+        super::validate_identifier_with_limit(
+            &request.tool_call_id,
+            "tool call ID",
+            grpc::MAX_TOOL_CALL_ID_BYTES,
+        )?;
         let enabled_tools = request
             .enabled_tools
             .iter()
@@ -134,6 +145,7 @@ impl SessionState {
         self.executions.insert(
             request.execution_id.clone(),
             ExecutionRecord {
+                trace: codex_otel::current_span_w3c_trace_context(),
                 tool_call_id: request.tool_call_id.clone(),
                 enabled_tools,
                 delegate,
@@ -242,6 +254,7 @@ impl SessionState {
         Ok(CallbackAdmission::Active(
             cancellation,
             Arc::clone(&execution.delegate),
+            execution.trace.clone(),
         ))
     }
 
@@ -252,7 +265,11 @@ impl SessionState {
         self.require_open()?;
         Uuid::parse_str(&notification.notification_id)
             .map_err(|_| "code-mode notification ID must be a UUID".to_string())?;
-        super::validate_identifier(&notification.call_id, "notification call ID")?;
+        super::validate_identifier_with_limit(
+            &notification.call_id,
+            "notification call ID",
+            grpc::MAX_TOOL_CALL_ID_BYTES,
+        )?;
         self.check_cell_ownership(&notification.execution_id, &notification.cell_id)?;
         let Some(execution) = self.executions.get_mut(&notification.execution_id) else {
             return Ok(CallbackAdmission::Closed);
@@ -274,6 +291,7 @@ impl SessionState {
         Ok(CallbackAdmission::Active(
             execution.cancellation.child_token(),
             Arc::clone(&execution.delegate),
+            execution.trace.clone(),
         ))
     }
 

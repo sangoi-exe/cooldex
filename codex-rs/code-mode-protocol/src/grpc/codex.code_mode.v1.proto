@@ -60,6 +60,9 @@ message OpenSessionRequest {
   optional SessionCellExecutionLimits cell_execution_limits = 1;
   // Absent preserves the legacy client-side truncation behavior.
   optional OutputTruncation output_truncation = 2;
+  // Merge-safety anchor: the client must declare a positive callback capacity.
+  // The host also enforces its shared limit across sessions.
+  uint32 max_pending_delegate_calls = 3;
 }
 
 enum OutputTruncation {
@@ -155,6 +158,7 @@ message Notification {
   string notification_id = 1;
   string execution_id = 2;
   string cell_id = 3;
+  // Echoes ExecuteRequest.tool_call_id, including long provider IDs.
   string call_id = 4;
   string text = 5;
 }
@@ -184,6 +188,7 @@ message ExecuteRequest {
 
   // Chosen by the client so callbacks can be correlated before cell admission.
   string execution_id = 2;
+  // Provider-issued identifier, up to 16 KiB. Other identifiers retain their own limits.
   string tool_call_id = 3;
   string source = 4;
   repeated ToolDefinition enabled_tools = 5;

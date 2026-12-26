@@ -1,4 +1,4 @@
-//! Real stdio callbacks retain each execution's context after it yields.
+//! Real gRPC callbacks retain each execution's context after it yields.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,12 +9,12 @@ use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeToolKind;
 use codex_code_mode::ExecuteRequest;
 use codex_code_mode::NotificationFuture;
-use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
 use codex_code_mode::RuntimeResponse;
 use codex_code_mode::ToolDefinition;
 use codex_code_mode::ToolInvocationFuture;
 use codex_code_mode::WaitOutcome;
 use codex_code_mode::WaitRequest;
+use codex_core::test_support::ProcessOwnedGrpcCodeModeSessionProvider;
 use codex_protocol::ToolName;
 use codex_protocol::protocol::W3cTraceContext;
 use opentelemetry::trace::TraceContextExt;
@@ -75,7 +75,7 @@ impl CodeModeSessionDelegate for RecordingDelegate {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stdio_callbacks_preserve_context_across_overlapping_yielded_cells() {
+async fn grpc_callbacks_preserve_context_across_overlapping_yielded_cells() {
     let exported = InMemorySpanExporter::default();
     let telemetry = SdkTracerProvider::builder()
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOff)))
@@ -84,7 +84,7 @@ async fn stdio_callbacks_preserve_context_across_overlapping_yielded_cells() {
     let subscriber = tracing_subscriber::registry()
         .with(tracing_opentelemetry::layer().with_tracer(telemetry.tracer("code-mode-test")));
     let _subscriber = tracing::subscriber::set_default(subscriber);
-    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(
+    let provider = ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
         codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").unwrap(),
     );
     let session = provider.create_session().await.unwrap();
@@ -235,7 +235,7 @@ async fn stdio_callbacks_preserve_context_across_overlapping_yielded_cells() {
         .filter(|span| {
             matches!(
                 span.name.as_ref(),
-                "code_mode.stdio.callback" | "code_mode.stdio.notify"
+                "code_mode.grpc.callback" | "code_mode.grpc.notify"
             )
         })
         .map(|span| {
@@ -251,12 +251,12 @@ async fn stdio_callbacks_preserve_context_across_overlapping_yielded_cells() {
         callbacks,
         vec![
             (
-                "code_mode.stdio.callback",
+                "code_mode.grpc.callback",
                 exec.span_context.trace_id(),
                 exec.span_context.span_id()
             ),
             (
-                "code_mode.stdio.notify",
+                "code_mode.grpc.notify",
                 exec.span_context.trace_id(),
                 exec.span_context.span_id()
             ),

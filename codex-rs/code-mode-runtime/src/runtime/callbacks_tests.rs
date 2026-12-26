@@ -96,15 +96,14 @@ clearTimeout(earlyTimer); setTimeout(() => {}, 60000);
         let scope = &mut v8::ContextScope::new(scope, context);
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
         let (runtime_command_tx, _runtime_command_rx) = std_mpsc::channel();
-        let enabled_tools: Arc<[EnabledToolMetadata]> = Arc::from([EnabledToolMetadata {
+        let enabled_tools = Arc::from([Arc::new(EnabledToolMetadata {
             global_name: "echo".to_string(),
             tool_name: ToolName::plain("echo"),
             description: String::new(),
             signature: "echo(args: {}): Promise<unknown>".to_string(),
             namespace_instructions: None,
             kind: CodeModeToolKind::Function,
-        }]);
-        globals::install_globals(scope, &enabled_tools).expect("install globals");
+        })]);
         scope.set_slot(RuntimeState {
             event_tx: event_tx.into(),
             pending_tool_calls: HashMap::new(),
@@ -119,6 +118,7 @@ clearTimeout(earlyTimer); setTimeout(() => {}, 60000);
             exit_requested: false,
         });
 
+        globals::install_globals(scope).expect("install globals");
         let marker = v8::Function::new(scope, mark_exit_requested).expect("exit marker");
         let key = v8::String::new(scope, "markExit").expect("marker name");
         context.global(scope).set(scope, key.into(), marker.into());

@@ -2,6 +2,7 @@
 //! Concurrent executions send a self-contained, unnumbered catalog.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::ToolDefinition;
@@ -14,9 +15,9 @@ pub(crate) struct Catalog {
     snapshot: Option<Snapshot>,
 }
 
-// Merge-safety anchor: snapshots belong to a single binding, with no process-wide interner.
+// Merge-safety anchor: share immutable definitions only; revision and admission stay binding-local.
 struct Snapshot {
-    tools: Vec<ToolDefinition>,
+    tools: Vec<Arc<ToolDefinition>>,
     namespace_instructions: HashMap<String, String>,
 }
 
@@ -32,8 +33,13 @@ impl<'a> CatalogAdmission<'a> {
         }
         let mut cache = cache.try_lock().ok()?;
         let replacement = if cache.snapshot.as_ref().is_some_and(|cached| {
-            cached.tools == request.enabled_tools
-                && cached.namespace_instructions == request.namespace_instructions
+            cached.namespace_instructions == request.namespace_instructions
+                && cached.tools.len() == request.enabled_tools.len()
+                && cached
+                    .tools
+                    .iter()
+                    .map(Arc::as_ref)
+                    .eq(&request.enabled_tools)
         }) {
             None
         } else {
@@ -41,7 +47,7 @@ impl<'a> CatalogAdmission<'a> {
             // A cancelled replacement may already have reached the host.
             cache.snapshot = None;
             Some(Snapshot {
-                tools: request.enabled_tools.clone(),
+                tools: ToolDefinition::shared_catalog(&request.enabled_tools),
                 namespace_instructions: request.namespace_instructions.clone(),
             })
         };
@@ -70,10 +76,8 @@ mod tests {
     use codex_protocol::ToolName;
     use pretty_assertions::assert_eq;
 
-    #[test]
-    fn references_require_an_acknowledged_matching_admission() {
-        let cache = Mutex::new(Catalog::default());
-        let mut request = ExecuteRequest {
+    fn request() -> ExecuteRequest {
+        ExecuteRequest {
             tool_call_id: "call".to_string(),
             source: String::new(),
             yield_time_ms: None,
@@ -89,7 +93,50 @@ mod tests {
                 input_schema_max_bytes: None,
                 output_schema: None,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn bindings_share_definitions_but_admit_ordered_catalogs_independently() {
+        let first = Mutex::new(Catalog::default());
+        let second = Mutex::new(Catalog::default());
+        let mut request = request();
+        let mut another = request.enabled_tools[0].clone();
+        another.name = "other".to_string();
+        another.tool_name = ToolName::namespaced("work", "other");
+        request.enabled_tools.push(another);
+        CatalogAdmission::prepare(&first, &request)
+            .unwrap()
+            .accepted();
+        let independent = CatalogAdmission::prepare(&second, &request).unwrap();
+        assert!(!independent.reuses_catalog());
+        independent.accepted();
+        {
+            let first = first.try_lock().unwrap();
+            let second = second.try_lock().unwrap();
+            assert!(Arc::ptr_eq(
+                &first.snapshot.as_ref().unwrap().tools[0],
+                &second.snapshot.as_ref().unwrap().tools[0],
+            ));
+        }
+        request.enabled_tools.reverse();
+        assert!(
+            !CatalogAdmission::prepare(&first, &request)
+                .unwrap()
+                .reuses_catalog()
+        );
+        request.enabled_tools.reverse();
+        assert!(
+            CatalogAdmission::prepare(&second, &request)
+                .unwrap()
+                .reuses_catalog()
+        );
+    }
+
+    #[test]
+    fn references_require_an_acknowledged_matching_admission() {
+        let cache = Mutex::new(Catalog::default());
+        let mut request = request();
         let initial = CatalogAdmission::prepare(&cache, &request).unwrap();
         assert!(!initial.reuses_catalog());
         assert!(CatalogAdmission::prepare(&cache, &request).is_none());

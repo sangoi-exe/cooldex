@@ -34,6 +34,12 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 60);
 #[cfg(not(any(target_os = "macos", windows)))]
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
 
+// Merge-safety anchor: compare local and explicitly selected external endpoints, both using gRPC.
+enum HostEndpoint {
+    Local,
+    External,
+}
+
 enum TimingOutput {
     HostOnly,
     WithOverhead,
@@ -41,23 +47,23 @@ enum TimingOutput {
 
 /// Responses with overhead use the same host and handler measurements as Bridge,
 /// including app-server waiting. The default shows only host duration.
-#[test_case("exec", "grpc", TimingOutput::HostOnly; "exec_grpc_host_only")]
-#[test_case("wait", "grpc", TimingOutput::HostOnly; "wait_grpc_host_only")]
-#[test_case("exec", "stdio", TimingOutput::HostOnly; "exec_stdio_host_only")]
-#[test_case("wait", "stdio", TimingOutput::HostOnly; "wait_stdio_host_only")]
-#[test_case("exec", "grpc", TimingOutput::WithOverhead; "exec_grpc_with_overhead")]
-#[test_case("wait", "grpc", TimingOutput::WithOverhead; "wait_grpc_with_overhead")]
-#[test_case("exec", "stdio", TimingOutput::WithOverhead; "exec_stdio_with_overhead")]
-#[test_case("wait", "stdio", TimingOutput::WithOverhead; "wait_stdio_with_overhead")]
+#[test_case("exec", HostEndpoint::External, TimingOutput::HostOnly; "exec_external_grpc_host_only")]
+#[test_case("wait", HostEndpoint::External, TimingOutput::HostOnly; "wait_external_grpc_host_only")]
+#[test_case("exec", HostEndpoint::Local, TimingOutput::HostOnly; "exec_local_grpc_host_only")]
+#[test_case("wait", HostEndpoint::Local, TimingOutput::HostOnly; "wait_local_grpc_host_only")]
+#[test_case("exec", HostEndpoint::External, TimingOutput::WithOverhead; "exec_external_grpc_with_overhead")]
+#[test_case("wait", HostEndpoint::External, TimingOutput::WithOverhead; "wait_external_grpc_with_overhead")]
+#[test_case("exec", HostEndpoint::Local, TimingOutput::WithOverhead; "exec_local_grpc_with_overhead")]
+#[test_case("wait", HostEndpoint::Local, TimingOutput::WithOverhead; "wait_local_grpc_with_overhead")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_model_output_uses_structured_host_timing(
     tool_name: &str,
-    transport: &str,
+    endpoint: HostEndpoint,
     timing_output: TimingOutput,
 ) -> Result<()> {
     let experimental_show_cell_overhead = matches!(timing_output, TimingOutput::WithOverhead);
-    let mut host = match transport {
-        "grpc" => Some(
+    let mut host = match endpoint {
+        HostEndpoint::External => Some(
             Command::new(codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?)
                 .args(["--listen", "grpc://127.0.0.1:0"])
                 .stdin(Stdio::null())
@@ -66,8 +72,7 @@ async fn code_mode_model_output_uses_structured_host_timing(
                 .kill_on_drop(/*kill_on_drop*/ true)
                 .spawn()?,
         ),
-        "stdio" => None,
-        _ => anyhow::bail!("unknown host transport: {transport}"),
+        HostEndpoint::Local => None,
     };
     let host_url = if let Some(host) = host.as_mut() {
         let stdout = host.stdout.take().context("host stdout unavailable")?;

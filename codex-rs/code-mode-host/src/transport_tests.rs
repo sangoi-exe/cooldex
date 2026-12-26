@@ -32,15 +32,11 @@ async fn grpc_listener_disables_nagle() {
 }
 
 #[test]
-fn parse_listen_url_accepts_stdio_transports() {
-    assert_eq!(
-        parse_listen_url("stdio").expect("stdio listen URL should parse"),
-        ListenTransport::Stdio
-    );
-    assert_eq!(
-        parse_listen_url("stdio://").expect("stdio URL should parse"),
-        ListenTransport::Stdio
-    );
+fn only_grpc_stdio_is_accepted_for_local_pipes() {
+    assert_eq!(super::DEFAULT_LISTEN_URL, "grpc+stdio://");
+    for legacy in ["stdio", "stdio://"] {
+        assert!(parse_listen_url(legacy).is_err());
+    }
     assert_eq!(
         parse_listen_url("grpc+stdio://").expect("gRPC stdio URL should parse"),
         ListenTransport::GrpcStdio

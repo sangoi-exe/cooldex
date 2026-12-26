@@ -28,6 +28,7 @@ use codex_code_mode_protocol::grpc::code_mode_host_client::CodeModeHostClient;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use rand::Rng;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -39,8 +40,6 @@ use self::state::ClosedCell;
 use self::state::SessionState;
 use self::transport::GrpcTransport;
 use self::transport::SharedTransport;
-use crate::remote_session::ShutdownResultReceiver;
-use crate::remote_session::wait_for_watch;
 
 mod callbacks;
 mod completion;
@@ -54,12 +53,38 @@ mod state;
 mod transport;
 
 type GrpcClient = CodeModeHostClient<GrpcTransport>;
+type ShutdownResultReceiver = watch::Receiver<Option<Result<(), String>>>;
 
-#[derive(Clone)]
-struct SessionAdmission;
+async fn wait_for_watch<T>(
+    mut result_rx: watch::Receiver<Option<Result<T, String>>>,
+) -> Result<T, String>
+where
+    T: Clone,
+{
+    loop {
+        if let Some(result) = result_rx.borrow().clone() {
+            return result;
+        }
+        result_rx
+            .changed()
+            .await
+            .map_err(|_| "code-mode session transition stopped".to_string())?;
+    }
+}
+
+/// Lifecycle requirements for gRPC requests. Untagged calls require a live host and keep it active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcCallKind {
+    /// Opens a session and may start or replace the host.
+    Admission,
+    /// Samples a running host without extending its lifetime.
+    Observation,
+}
 
 const SHUTDOWN_ERROR: &str = "code mode session is shutting down";
 const ROUTE_HEADER: &str = "x-code-mode-route";
+// Throttle bursts of HTTP/2 result frames without limiting running tools.
+const MAX_IN_FLIGHT_COMPLETIONS: usize = 64;
 
 fn inject_span_traceparent<T>(request: &mut tonic::Request<T>, span: &tracing::Span) {
     if let Some(traceparent) =
@@ -79,6 +104,7 @@ fn inject_span_traceparent<T>(request: &mut tonic::Request<T>, span: &tracing::S
 #[derive(Clone)]
 pub struct GrpcCodeModeSessionProvider {
     transport: Arc<SharedTransport>,
+    completion_permits: Arc<Semaphore>,
     // Reloaded threads share this counter rather than reusing a cell namespace.
     next_generation: Arc<AtomicU64>,
 }
@@ -127,6 +153,7 @@ impl GrpcCodeModeSessionProvider {
     fn from_transport(transport: SharedTransport) -> Self {
         Self {
             transport: Arc::new(transport),
+            completion_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_COMPLETIONS)),
             next_generation: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -156,6 +183,9 @@ impl GrpcCodeModeSessionProvider {
             let mut retries = 0;
             loop {
                 let mut request = tonic::Request::new(grpc::OpenSessionRequest {
+                    // Merge-safety anchor: admission requires an explicit positive callback limit.
+                    max_pending_delegate_calls:
+                        codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_CALLS as u32,
                     cell_execution_limits,
                     output_truncation: match requested_mode {
                         CodeModeOutputTruncation::Client => None,
@@ -164,7 +194,7 @@ impl GrpcCodeModeSessionProvider {
                         }
                     },
                 });
-                request.extensions_mut().insert(SessionAdmission);
+                request.extensions_mut().insert(GrpcCallKind::Admission);
                 inject_span_traceparent(&mut request, &open_session_span);
                 let result = async {
                     let response = client.open_session(request).await?;
@@ -255,6 +285,7 @@ impl GrpcCodeModeSessionProvider {
             shutdown_result: Mutex::new(None),
             stopped: CancellationToken::new(),
             stream_tasks: TaskTracker::new(),
+            completion_permits: Arc::clone(&self.completion_permits),
             _transport: Arc::clone(&self.transport),
         });
         let mut opening = OpeningSession {
@@ -400,6 +431,7 @@ pub(super) struct SessionInner {
     shutdown_result: Mutex<Option<ShutdownResultReceiver>>,
     pub(super) stopped: CancellationToken,
     stream_tasks: TaskTracker,
+    completion_permits: Arc<Semaphore>,
     _transport: Arc<SharedTransport>,
 }
 
@@ -511,13 +543,16 @@ impl SessionInner {
 }
 
 fn validate_identifier(value: &str, field: &str) -> Result<(), String> {
+    validate_identifier_with_limit(value, field, grpc::MAX_IDENTIFIER_BYTES)
+}
+
+fn validate_identifier_with_limit(value: &str, field: &str, maximum: usize) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("gRPC code-mode host returned an empty {field}"));
     }
-    if value.len() > grpc::MAX_IDENTIFIER_BYTES {
+    if value.len() > maximum {
         return Err(format!(
-            "gRPC code-mode host returned {field} exceeding {} bytes",
-            grpc::MAX_IDENTIFIER_BYTES
+            "gRPC code-mode host returned {field} exceeding {maximum} bytes"
         ));
     }
     Ok(())

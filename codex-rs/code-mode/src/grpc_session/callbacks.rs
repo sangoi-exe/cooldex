@@ -109,31 +109,16 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admit_invocation(&call)?;
-        let callback_span = tracing::info_span!(
-            "code_mode.grpc.callback",
-            otel.name = "code_mode.grpc.callback",
-            session.id = %call.session_id,
-            execution.id = %call.execution_id,
-            cell.id = %call.cell_id,
-            invocation.id = %call.invocation_id,
-        );
-        if let Some(traceparent) = call.traceparent.as_ref() {
-            codex_otel::set_parent_from_w3c_trace_context(
-                &callback_span,
-                &W3cTraceContext {
-                    traceparent: Some(traceparent.clone()),
-                    tracestate: None,
-                },
-            );
-        }
         let invocation_id = call.invocation_id.clone();
         let cancellation = match admission {
-            CallbackAdmission::Active(cancellation, delegate) => Ok((cancellation, delegate)),
+            CallbackAdmission::Active(cancellation, delegate, trace) => {
+                Ok((cancellation, delegate, trace))
+            }
             CallbackAdmission::Cancelled => return Ok(()),
             CallbackAdmission::Closed => Err(format!("code-mode cell {} is closed", call.cell_id)),
             CallbackAdmission::Rejected(error) => Err(error),
         };
-        let (cancellation, delegate) = match cancellation {
+        let (cancellation, delegate, trace) = match cancellation {
             Ok(cancellation) => cancellation,
             Err(error) => {
                 let inner = Arc::clone(self);
@@ -145,6 +130,26 @@ impl SessionInner {
                 return Ok(());
             }
         };
+        let callback_span = tracing::info_span!(
+            parent: None,
+            "code_mode.grpc.callback",
+            otel.name = "code_mode.grpc.callback",
+            session.id = %call.session_id,
+            execution.id = %call.execution_id,
+            cell.id = %call.cell_id,
+            invocation.id = %call.invocation_id,
+        );
+        // Merge-safety anchor: the issuing span owns both traceparent and tracestate; the host supplies only traceparent.
+        if let Some(trace) = trace.or_else(|| {
+            call.traceparent
+                .as_ref()
+                .map(|traceparent| W3cTraceContext {
+                    traceparent: Some(traceparent.clone()),
+                    tracestate: None,
+                })
+        }) {
+            codex_otel::set_parent_from_w3c_trace_context(&callback_span, &trace);
+        }
         let invocation = conversion::tool_call(call);
         let inner = Arc::clone(self);
         tokio::spawn(
@@ -183,19 +188,24 @@ impl SessionInner {
         cancellation: CancellationToken,
         result: Result<serde_json::Value, String>,
     ) {
-        let request = completion::request(&self.id, &invocation_id, result);
-        let mut client = self.client();
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {}
+            _ = self.stopped.cancelled() => {}
             // NotFound can mean an invocation in a live session was canceled.
             // Check cancellation before treating a completion error as fatal.
-            result = deadline::request(
-                self,
-                "tool invocation completion",
-                Duration::ZERO,
-                client.complete_tool_call(self.request(request)),
-            ) => {
+            result = async {
+                let _permit = self.completion_permits.acquire().await
+                    .map_err(|_| "code-mode completion queue is closed".to_string())?;
+                let request = completion::request(&self.id, &invocation_id, result);
+                let mut client = self.client();
+                deadline::request(
+                    self,
+                    "tool invocation completion",
+                    Duration::ZERO,
+                    client.complete_tool_call(self.request(request)),
+                ).await
+            } => {
                 if let Err(error) = result
                     && !cancellation.is_cancelled()
                     && !self.stopped.is_cancelled()
@@ -219,47 +229,62 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admit_notification(&notification)?;
-        let (cancellation, delegate) = match admission {
-            CallbackAdmission::Active(cancellation, delegate) => (cancellation, delegate),
+        let (cancellation, delegate, trace) = match admission {
+            CallbackAdmission::Active(cancellation, delegate, trace) => {
+                (cancellation, delegate, trace)
+            }
             CallbackAdmission::Cancelled | CallbackAdmission::Closed => return Ok(()),
             CallbackAdmission::Rejected(error) => {
                 warn!("code-mode notification was dropped: {error}");
                 return Ok(());
             }
         };
+        let span = tracing::info_span!(
+            parent: None,
+            "code_mode.grpc.notify",
+            session.id = %self.id,
+            execution.id = %notification.execution_id,
+            cell.id = %notification.cell_id,
+        );
+        if let Some(trace) = trace {
+            codex_otel::set_parent_from_w3c_trace_context(&span, &trace);
+        }
         let execution_id = notification.execution_id;
         let inner = Arc::clone(self);
         // Delegate callbacks stay outside the tracked session tasks so shutdown can cancel
         // them without waiting for arbitrary delegate work to complete.
-        tokio::spawn(async move {
-            let callback = AssertUnwindSafe(async {
-                delegate
-                    .notify(
-                        notification.call_id,
-                        CellId::new(notification.cell_id),
-                        notification.text,
-                        cancellation,
-                    )
-                    .await
-            })
-            .catch_unwind();
-            let result = tokio::select! {
-                biased;
-                _ = inner.stopped.cancelled() => return,
-                result = callback => result,
-            };
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!("code-mode notification delegate failed: {error}"),
-                Err(_) => warn!("code-mode notification delegate panicked"),
+        tokio::spawn(
+            async move {
+                let callback = AssertUnwindSafe(async {
+                    delegate
+                        .notify(
+                            notification.call_id,
+                            CellId::new(notification.cell_id),
+                            notification.text,
+                            cancellation,
+                        )
+                        .await
+                })
+                .catch_unwind();
+                let result = tokio::select! {
+                    biased;
+                    _ = inner.stopped.cancelled() => return,
+                    result = callback => result,
+                };
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => warn!("code-mode notification delegate failed: {error}"),
+                    Err(_) => warn!("code-mode notification delegate panicked"),
+                }
+                let cell = inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .finish_notification(&execution_id);
+                inner.report_closed_cell(cell);
             }
-            let cell = inner
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .finish_notification(&execution_id);
-            inner.report_closed_cell(cell);
-        });
+            .instrument(span),
+        );
         Ok(())
     }
 }

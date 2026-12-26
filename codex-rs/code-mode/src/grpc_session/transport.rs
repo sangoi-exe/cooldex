@@ -18,8 +18,8 @@ use tower::ServiceExt;
 use tower::service_fn;
 use tower::util::BoxCloneSyncService;
 
+use super::GrpcCallKind;
 use super::GrpcClient;
-use super::SessionAdmission;
 
 pub(super) type GrpcTransport = BoxCloneSyncService<Request<Body>, Response<Body>, Status>;
 
@@ -116,7 +116,8 @@ impl SharedTransport {
             let transport = service_fn(move |request: Request<Body>| {
                 let client = client.clone();
                 async move {
-                    let admission = request.extensions().get::<SessionAdmission>().is_some();
+                    let admission = request.extensions().get::<GrpcCallKind>()
+                        == Some(&GrpcCallKind::Admission);
                     let request =
                         request.map(|body| reqwest::Body::wrap_stream(body.into_data_stream()));
                     let request = reqwest::Request::try_from(request)

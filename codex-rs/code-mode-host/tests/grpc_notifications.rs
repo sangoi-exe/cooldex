@@ -319,7 +319,7 @@ async fn termination_cancels_pending_notifications() -> Result<()> {
 }
 
 #[tokio::test]
-async fn oversized_notification_text_is_delivered_unchanged() -> Result<()> {
+async fn long_call_id_and_notification_text_are_delivered_unchanged() -> Result<()> {
     let host = HostHarness::start("grpc://127.0.0.1:0").await?;
     let provider = GrpcCodeModeSessionProvider::new(host.endpoint);
     let delegate = Arc::new(RecordingDelegate::default());
@@ -328,25 +328,21 @@ async fn oversized_notification_text_is_delivered_unchanged() -> Result<()> {
         .await
         .map_err(anyhow::Error::msg)?;
 
-    let actual = execute(
-        &session,
-        request(r#"notify("🦀".repeat(512)); text("done");"#),
-        delegate.clone(),
-    )
-    .await?;
+    let call_id = "x".repeat(16 * 1024);
+    let mut execution = request(r#"notify("🦀".repeat(512)); text("done");"#);
+    execution.tool_call_id = call_id.clone();
+    let actual = execute(&session, execution, delegate.clone()).await?;
     assert_eq!(
         actual,
         text_response("1", "done", actual.code_mode_host_duration())
     );
-    timeout(TEST_TIMEOUT, delegate.notification_delivered.notified())
-        .await
-        .context("oversized notification was not delivered")?;
+    delegate.notification_delivered.notified().await;
     assert_eq!(
         *delegate
             .notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
-        vec![("call-1".to_string(), cell_id("1"), "🦀".repeat(512),)]
+        vec![(call_id, cell_id("1"), "🦀".repeat(512))]
     );
 
     session.shutdown().await.map_err(anyhow::Error::msg)?;

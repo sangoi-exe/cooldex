@@ -8,7 +8,7 @@ use anyhow::Context;
 use anyhow::Result;
 use tempfile::TempDir;
 
-/// Observes host process launches without replacing either transport implementation.
+/// Observes host process launches without replacing the gRPC transport.
 pub struct CodeModeHostRecorder {
     _directory: TempDir,
     program: PathBuf,
