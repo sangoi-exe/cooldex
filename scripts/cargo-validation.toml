@@ -268,6 +268,10 @@ test_suite = "unittest"
 argv = ["python3", "scripts/codex_package/test_v8.py"]
 test_suite = "unittest"
 
+[commands.upstream-triage-tests]
+argv = ["python3", "tools/test-upstream-triage.py"]
+test_suite = "unittest"
+
 [commands.validate-windows-tests]
 argv = ["python3", "scripts/test-cargo-validate-windows.py"]
 test_suite = "unittest"
@@ -931,8 +935,11 @@ patterns = [
   "tools/argument-comment-lint/test-with-clippy-compat.sh",
   "tools/argument-comment-lint/ui/uncommented_literal.stderr",
   "tools/argument-comment-lint/wrapper_common.py",
-  "tools/upstream-triage.py",
 ]
+
+[[path_rules]]
+patterns = ["tools/upstream-triage.py", "tools/test-upstream-triage.py"]
+commands = ["upstream-triage-tests"]
 
 # Repository metadata and documentation do not select executable validation.
 [[path_rules]]

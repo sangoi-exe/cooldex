@@ -1,0 +1,212 @@
+"""Exercise upstream triage at its CLI boundary with independent Git histories."""
+
+import csv
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+TRIAGE = Path(__file__).with_name("upstream-triage.py").resolve()
+
+
+class TriageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="triage-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+        self.git("init", "-q", "-b", "master")
+        self.git("config", "user.name", "Triage")
+        self.git("config", "user.email", "triage@example.invalid")
+        self.base = self.commit({"stable": "original", "api/item": "initial"})
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", *args], cwd=self.root, env=self.env, text=True
+        ).strip()
+
+    def commit(self, files):
+        for name, contents in files.items():
+            path = self.root / name
+            if contents is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(contents)
+        self.git("--literal-pathspecs", "add", "--", *files)
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def cli(self, *args, fails=False):
+        result = subprocess.run(
+            [sys.executable, TRIAGE, "--upstream", "master", "--fork", "dev", *args],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if fails:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            return result.stderr
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def rows(self, *args, key="path"):
+        table = csv.DictReader(
+            io.StringIO(self.cli(*args)), delimiter="\t", quoting=csv.QUOTE_NONE
+        )
+        rows = list(table)
+        by_name = {row[key]: row for row in rows}
+        self.assertEqual(len(rows), len(by_name))
+        return by_name
+
+    def test_two_windows_keep_reversals_agreement_and_old_differences(self):
+        previous = self.commit(
+            {"stable": "temporary", "gone": "temporary", "old": "upstream"}
+        )
+        self.commit(
+            {"stable": "original", "gone": None, "api/item": "same", "new": "upstream"}
+        )
+        self.git("switch", "-qc", "dev", self.base)
+        old_fork = self.commit({"local": "old"})
+        self.commit({"api/item": "same", "local": "new", "a\tb\nc": "fork"})
+        checkpoint = ("--since", previous, old_fork)
+        changed = self.rows(*checkpoint, "--changes")
+        self.assertEqual(
+            {
+                name: (r["P_to_U"], r["Q_to_F"], r["F_to_U"])
+                for name, r in changed.items()
+            },
+            {
+                "stable": ("M", "-", "same"),
+                "gone": ("D", "-", "absent"),
+                "api/item": ("M", "M", "same"),
+                "new": ("A", "-", "A"),
+                "local": ("-", "M", "D"),
+                r"a\tb\nc": ("-", "A", "D"),
+            },
+        )
+        full = self.rows(*checkpoint, "--paths")
+        self.assertEqual(set(full), set(changed) | {"old"})
+        self.assertEqual(full["old"]["Q_to_P"], "A")
+        raw = self.rows("--paths")
+        self.assertEqual(set(raw), {"api/item", "old", "new", "local", r"a\tb\nc"})
+        self.assertNotIn("P_to_U", raw["old"])
+
+    def test_catalog_routes_both_sides_and_keeps_unmatched_paths(self):
+        self.commit({"api/item": None, "api/nested/file": "new", "api-other": "miss"})
+        self.git("switch", "-qc", "dev", self.base)
+        self.commit({"api/item": "local"})
+        catalog = self.root / ".sangoi/reference/areas/upstream-families.toml"
+        catalog.parent.mkdir(parents=True)
+        data = f"""upstream = "{self.base}"
+fork = "{self.base}"
+assessment = "report"
+[family]
+exact = {{ status = "incorporated", decision = "Check deletion", evidence = "report:1", watch = ["api/item"] }}
+scope = {{ status = "excluded", decision = "Check scope", evidence = "report:2", watch = ["api/", "api/item"] }}
+quiet = {{ status = "pending", decision = "Keep open", evidence = "report:3", watch = ["stable"] }}
+"""
+        catalog.write_text(data)
+        before = self.git("show-ref")
+        changed = self.rows("--catalog", "--changes")
+        self.assertEqual(changed["api/item"]["families"], "exact,scope")
+        self.assertEqual(changed["api/nested/file"]["families"], "scope")
+        self.assertEqual(
+            self.rows("--catalog", "--changes", "unmatched"),
+            {"api-other": changed["api-other"]},
+        )
+        review = self.rows("--catalog", "--families", key="family")
+        self.assertEqual(set(review), {"exact", "scope"})
+        self.assertEqual(review["exact"]["status"], "incorporated")
+        self.assertEqual(
+            (review["scope"]["upstream_hits"], review["scope"]["fork_hits"]), ("2", "1")
+        )
+        self.assertEqual(catalog.read_text(), data)
+        self.assertEqual(self.git("show-ref"), before)
+
+    def test_checkpoint_carries_unresolved_work_without_new_hits(self):
+        self.git("switch", "-qc", "dev", self.base)
+        fork = self.commit({"local": "fork"})
+        (self.root / "catalog.toml").write_text(f"""upstream = "{self.base}"
+fork = "{fork}"
+assessment = "next report"
+[family]
+open = {{ status = "partial", decision = "Check usage", evidence = "report:1", watch = ["local"], revisit = "Need an invocation count" }}
+later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watch = ["stable"] }}
+""")
+        args = ("--catalog", "catalog.toml")
+        self.assertEqual(self.rows(*args, "--changes"), {})
+        self.assertEqual(set(self.rows(*args, "--paths")), {"local"})
+        review = self.rows(*args, "--families", key="family")
+        self.assertEqual(set(review), {"open"})
+        self.assertEqual(review["open"]["revisit"], "Need an invocation count")
+        self.assertEqual(review["open"]["fork_hits"], "0")
+        self.assertEqual(
+            set(self.rows(*args, "--families", "all", key="family")), {"open", "later"}
+        )
+
+    def test_patches_include_shared_changes_and_rename_partners_only(self):
+        area = "codex-rs/kept"
+        shared = f"{area}/src/lib.rs"
+        old = f"{area}/src/old[1].rs"
+        base = self.commit(
+            {f"{area}/Cargo.toml": "manifest", shared: "start", old: "moved"}
+        )
+        self.commit(
+            {
+                old: None,
+                "elsewhere/file": "moved",
+                shared: "upstream",
+                f"{area}/src/tests/nested.rs": "test",
+            }
+        )
+        self.git("switch", "-qc", "dev", base)
+        self.commit({shared: "fork", "excluded": "outside"})
+        args = ("--since", base, base, "--area", area, "--patch")
+        upstream = self.cli(*args, "upstream")
+        self.assertIn("+upstream", upstream)
+        self.assertIn(f"rename from {old}", upstream)
+        self.assertIn("rename to elsewhere/file", upstream)
+        self.assertNotIn("nested.rs", upstream)
+        fork = self.cli(*args, "fork")
+        self.assertIn("+fork", fork)
+        self.assertNotIn("elsewhere", fork)
+        self.assertNotIn("excluded", fork)
+
+    def test_rejects_inconsistent_ancestry_and_invalid_catalog(self):
+        tip = self.commit({"incoming": "only"})
+        self.git("switch", "-qc", "dev", self.base)
+        fork = self.commit({"local": "only"})
+        for pair in ((fork, self.base), (self.base, tip)):
+            with self.subTest(pair=pair):
+                self.assertIn("not an ancestor", self.cli("--since", *pair, fails=True))
+        catalog = self.root / "catalog.toml"
+        for field, error in (
+            ('watch = ["missing"]', "missing at both"),
+            ('watch = ["stable"]\nrevisit = ""', "nonempty revisit"),
+        ):
+            with self.subTest(field=field):
+                catalog.write_text(f"""upstream = "{self.base}"
+fork = "{self.base}"
+assessment = "report"
+[family.example]
+status = "pending"
+decision = "Review the owner"
+evidence = "report:1"
+{field}
+""")
+                self.assertIn(error, self.cli("--catalog", catalog, fails=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

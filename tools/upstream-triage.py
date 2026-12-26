@@ -1,14 +1,20 @@
-"""Inventory upstream endpoint changes against the fork, using local Git objects."""
+"""Compare local upstream and fork trees; revisit recorded decisions without closing them."""
 
 import argparse
 import os
+import re
 import subprocess
 import sys
-from collections import Counter
+import tomllib
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from functools import cache
+from pathlib import Path
+from typing import NamedTuple
 
 
 GIT_ENV = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+CATALOG = Path(".sangoi/reference/areas/upstream-families.toml")
 
 
 def git(*args):
@@ -42,8 +48,30 @@ def tree(oid):
     return entries
 
 
-def delta(left, right):
-    return {p for p in left.keys() | right.keys() if left.get(p) != right.get(p)}
+def change(left, right, path):
+    if left.get(path) == right.get(path):
+        return "-"
+    if path not in left:
+        return "A"
+    if path not in right:
+        return "D"
+    return "M"
+
+
+class Endpoint(NamedTuple):
+    path: str
+    fork_to_upstream: str
+    base_to_upstream: str
+    upstream: str
+    fork: str
+    base_to_fork: str
+    previous_gap: str
+    lane: str
+    area: str
+
+    @property
+    def recent(self):
+        return self.upstream != "-" or self.fork != "-"
 
 
 EXCLUDED = set(
@@ -53,16 +81,12 @@ TEST_NAMES = ("test.rs", "tests.rs", "test_support.rs", "test_utils.rs")
 TEST_SUFFIXES = tuple("_" + name for name in TEST_NAMES)
 
 
-def classify(path, tip, fork, crates):
+def classify(path, fork, crates):
     directory, _, name = path.rpartition("/")
     crate = directory
     while crate and crate not in crates:
         crate = crate.rpartition("/")[0]
     area = crate or directory or "."
-    if fork.get(path) == tip.get(path):
-        return "equal", area
-    if path not in tip:
-        return "removed", area
     folders = directory.split("/")
     if (
         crate
@@ -78,10 +102,8 @@ def classify(path, tip, fork, crates):
     return "related", area
 
 
-def inventory(commits):
-    trees = [tree(oid) for oid in commits]
-    base, tip, fork = trees[:3]
-    previous, old_fork = trees[3:] or (base, fork)
+def inventory(base, tip, fork, previous, old_fork):
+    trees = (base, tip, fork, previous, old_fork)
     crates = {
         path.removesuffix("/Cargo.toml")
         for entries in trees
@@ -90,64 +112,205 @@ def inventory(commits):
         and path.endswith("/Cargo.toml")
         and path != "codex-rs/Cargo.toml"
     }
-    net = delta(base, tip)
-    fresh = net if previous is base else delta(previous, tip)
-    rows = []
-    # A recent reversal can disappear from the net upstream diff.
-    for path in sorted(net | fresh):
-        if path in fresh:
-            reason = "upstream"
-        elif old_fork.get(path) != fork.get(path):
-            reason = "recheck"
-        else:
-            reason = "carry"
-        lane, area = classify(path, tip, fork, crates)
-        rows.append((reason, lane, area, path))
-    return rows, len(net)
-
-
-def summary(rows, net_count, incremental):
-    print(f"{net_count} net upstream paths; {len(rows)} inventory paths.")
-    if incremental:
-        print(
-            "The upstream row counts recent changes since previous_upstream, including reversals."
+    # Recent reversals or convergent edits can disappear from both net comparisons.
+    for path in sorted(set().union(*trees)):
+        gap = change(fork, tip, path)
+        net = change(base, tip, path)
+        upstream = change(previous, tip, path)
+        local = change(old_fork, fork, path)
+        if gap == net == upstream == local == "-":
+            continue
+        if gap == "-":
+            gap = "same" if path in tip else "absent"
+        lane, area = classify(path, fork, crates)
+        yield Endpoint(
+            path,
+            gap,
+            net,
+            upstream,
+            local,
+            change(base, fork, path),
+            change(old_fork, previous, path),
+            lane,
+            area,
         )
-    counts = Counter((reason, lane) for reason, lane, _, _ in rows)
-    lanes = ("equal", "removed", "source", "related")
-    print("reason", *lanes, "total", sep="\t")
-    for reason in ("upstream", "recheck", "carry"):
-        values = [counts[reason, lane] for lane in lanes]
-        print(reason, *values, sum(values), sep="\t")
-    print("First look by source count (upstream + recheck):")
-    areas = Counter(
-        area for reason, lane, area, _ in rows if lane == "source" and reason != "carry"
-    )
-    for area, count in areas.most_common(12):
-        print(f"{count:5}  {area}")
+
+
+def tsv(*fields):
     print(
-        "Areas are navigation hints, not owners. Equal means identical entries or both absent, not behavioral equivalence."
-    )
-    print(
-        "Carry is not closed. Consult older pending work separately. Use --paths for all lanes or --since OLD_UPSTREAM OLD_FORK to compare."
-    )
-    print(
-        "View source changes: --patch upstream [--area EXACT_AREA] or --patch recheck with --since."
+        *(
+            s.replace("\\", "\\\\")
+            .replace("\t", "\\t")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            for s in fields
+        ),
+        sep="\t",
     )
 
 
-def patch(rows, reason, area, start, end):
+@dataclass(frozen=True)
+class Family:
+    status: str
+    decision: str
+    evidence: str
+    watch: list[str]
+    revisit: str = ""
+
+
+STATUSES = {"pending", "partial", "covered", "incorporated", "excluded", "deferred"}
+
+
+def read_catalog(path):
+    with path.open("rb") as stream:
+        document = tomllib.load(stream)
+    if document.keys() != {"upstream", "fork", "assessment", "family"}:
+        raise ValueError(
+            "expected upstream, fork, assessment and [family.<id>] entries"
+        )
+    for key in ("upstream", "fork"):
+        oid = document[key]
+        if not isinstance(oid, str) or not re.fullmatch(
+            "[0-9a-f]{40}|[0-9a-f]{64}", oid
+        ):
+            raise ValueError(f"{key} must be a full commit ID")
+        if resolve(oid) != oid:
+            raise ValueError(f"{key} is not a commit")
+    if (
+        not isinstance(document["assessment"], str)
+        or not document["assessment"].strip()
+    ):
+        raise ValueError("expected an assessment pointer")
+    if not isinstance(document["family"], dict) or not document["family"]:
+        raise ValueError("catalog has no families")
+
+    # Validate at the checkpoint, not at the tip: a newly deleted owner is a hit.
+    pair = document["upstream"], document["fork"]
+    known = tree(pair[0]).keys() | tree(pair[1]).keys()
+    families = {}
+    for name, entry in document["family"].items():
+        if not re.fullmatch("[a-z0-9][a-z0-9-]*", name):
+            raise ValueError(f"invalid family ID: {name!r}")
+        try:
+            family = Family(**entry)
+        except TypeError as error:
+            raise ValueError(f"{name}: {error}") from error
+        if not isinstance(family.status, str) or family.status not in STATUSES:
+            raise ValueError(f"{name}: unknown status {family.status!r}")
+        for key in ("decision", "evidence", "revisit"):
+            if key in entry and (
+                not isinstance(entry[key], str) or not entry[key].strip()
+            ):
+                raise ValueError(f"{name}: expected nonempty {key}")
+        if not isinstance(family.watch, list) or not family.watch:
+            raise ValueError(f"{name}: expected a nonempty watch list")
+        for owner in family.watch:
+            if not isinstance(owner, str) or not owner:
+                raise ValueError(f"{name}: expected a file or directory ending in /")
+            if owner.endswith("/"):
+                found = any(p.startswith(owner) for p in known)
+            else:
+                found = owner in known
+            if not found:
+                raise ValueError(
+                    f"{name}: {owner!r} missing at both checkpoint commits"
+                )
+        families[name] = family
+    return pair, document["assessment"], families
+
+
+def family_matches(rows, families):
+    watches = defaultdict(set)
+    for name, family in families.items():
+        for owner in family.watch:
+            watches[owner].add(name)
+    matches = {}
+    for row in rows:
+        path = row.path
+        names = set(watches.get(path, ()))
+        while "/" in path:
+            path = path.rpartition("/")[0]
+            names.update(watches.get(path + "/", ()))
+        if names:
+            matches[row.path] = sorted(names)
+    return matches
+
+
+def family_counts(rows, matches):
+    counts = defaultdict(Counter)
+    for row in rows:
+        if row.recent:
+            for name in matches.get(row.path, ()):
+                counts[name]["upstream"] += row.upstream != "-"
+                counts[name]["fork"] += row.fork != "-"
+    return counts
+
+
+def summary(rows, incremental, families, matches):
+    gaps = Counter(row.fork_to_upstream for row in rows)
+    print(
+        f"{len(rows)} inventory paths; {gaps['A'] + gaps['D'] + gaps['M']} fork/upstream differences "
+        f"({gaps['A']} upstream only, {gaps['D']} fork only, {gaps['M']} modified)."
+    )
+    if not incremental:
+        print("Full comparison; no previous assessment supplied.")
+        return
+    recent = [row for row in rows if row.recent]
+    both = sum(row.upstream != "-" and row.fork != "-" for row in recent)
+    incoming = sum(row.upstream != "-" for row in recent)
+    print(
+        f"{len(recent)} changed paths: {incoming - both} upstream only, "
+        f"{len(recent) - incoming} fork only, {both} both."
+    )
+    if families:
+        counts = family_counts(recent, matches)
+        hit_ids = [name for name in families if name in counts]
+        unmatched = sum(row.path not in matches for row in recent)
+        print(
+            f"{len(hit_ids)} families touched; {unmatched} changed paths unmatched. "
+            "Watches are leads, not semantic coverage."
+        )
+        for name in hit_ids[:12]:
+            family = families[name]
+            hits = counts[name]
+            print(
+                f"  {name} [{family.status}] upstream={hits['upstream']} fork={hits['fork']}  {family.evidence}"
+            )
+        if len(hit_ids) > 12:
+            print(f"  ... {len(hit_ids) - 12} more in --families")
+        for name, family in families.items():
+            if family.revisit:
+                print(f"  Unresolved {name}: {family.revisit}")
+        standing = Counter(
+            f.status for name, f in families.items() if name not in counts
+        )
+        print(
+            "No path hit (not reassessed):",
+            ", ".join(f"{count} {status}" for status, count in sorted(standing.items()))
+            or "none",
+        )
+        print(
+            "Use --families for touched and unresolved decisions; --families all includes the backlog."
+        )
+        print("Use --changes unmatched for changes outside the recorded watches.")
+    print("Use --changes for every changed endpoint, --paths for the full inventory.")
+
+
+def patch(rows, side, area, start, end):
     paths = {
-        p
-        for r, lane, group, p in rows
-        if r == reason and lane == "source" and (area is None or group == area)
+        row.path
+        for row in rows
+        if row.lane == "source"
+        and (row.upstream if side == "upstream" else row.fork) != "-"
+        and (area is None or row.area == area)
     }
     if not paths:
-        sys.exit(f"No {reason} source paths in the requested scope.")
+        sys.exit(f"No {side} source paths in the requested scope.")
     print(
-        f"{reason}: {len(paths)} source paths only, plus paired rename endpoints. See --paths for all lanes.",
+        f"{side}: {len(paths)} source paths only, plus paired rename endpoints. See --paths for all lanes.",
         file=sys.stderr,
     )
-    diff = ["diff", "--no-ext-diff", "--no-textconv", "-M"]
+    diff = ["diff", "--no-ext-diff", "--no-textconv", "-M", "-l0"]
     # Limiting Git to one endpoint can turn a move into an addition or deletion.
     records = git(
         *diff, "--name-status", "-z", "--diff-filter=R", start, end, "--"
@@ -170,7 +333,7 @@ def main():
         epilog="Uses local refs; they may be stale. Rename endpoints count separately.",
     )
     parser.add_argument(
-        "--base", default="refs/heads/main", help="examined cursor (main)"
+        "--base", help="upstream divergence reference (default: unique merge base)"
     )
     parser.add_argument(
         "--upstream",
@@ -178,60 +341,155 @@ def main():
         help="observed tip (upstream/main)",
     )
     parser.add_argument("--fork", default="refs/heads/dev", help="fork candidate (dev)")
-    parser.add_argument(
+    checkpoint = parser.add_mutually_exclusive_group()
+    checkpoint.add_argument(
         "--since",
         nargs=2,
         metavar=("PREVIOUS_UPSTREAM", "PREVIOUS_FORK"),
-        help="include reversals and separate fork rechecks from carry",
+        help="compare both sides with a previous assessment",
+    )
+    checkpoint.add_argument(
+        "--catalog",
+        type=Path,
+        nargs="?",
+        const=CATALOG,
+        help=f"use a TOML decision catalog (default path: {CATALOG})",
     )
     output = parser.add_mutually_exclusive_group()
     output.add_argument(
         "--paths", action="store_true", help="all paths as TSV; metadata on stderr"
     )
     output.add_argument(
+        "--changes",
+        nargs="?",
+        const="all",
+        choices=("all", "unmatched"),
+        help="changed endpoints as TSV; optionally only those outside catalog watches",
+    )
+    output.add_argument(
+        "--families",
+        nargs="?",
+        const="review",
+        choices=("review", "all"),
+        help="touched or unresolved decisions as TSV; optionally include the entire catalog",
+    )
+    output.add_argument(
         "--patch",
-        choices=("upstream", "recheck"),
-        help="source-only diff for the selected interval",
+        choices=("upstream", "fork"),
+        help="source-only diff for one side, including shared changes",
     )
     parser.add_argument("--area", help="limit --patch to an exact area from --paths")
     args = parser.parse_args()
     if args.area is not None and not args.patch:
         parser.error("--area requires --patch")
-    if args.patch == "recheck" and not args.since:
-        parser.error("--patch recheck requires --since")
-    refs = [args.base, args.upstream, args.fork, *(args.since or [])]
-    commits = [resolve(ref) for ref in refs]
-    stream = sys.stderr if args.paths or args.patch else sys.stdout
-    print("Local refs may be stale; no fetch requested.", file=stream)
-    for label, oid in zip(
-        ("base", "upstream", "fork", "previous_upstream", "previous_fork"), commits
-    ):
-        print(label, oid, file=stream)
-    base, tip, fork = commits[:3]
-    previous, old_fork = commits[3:] or (base, fork)
+    if (args.families or args.changes == "unmatched") and not args.catalog:
+        parser.error("--families and --changes unmatched require --catalog")
+    pair = None
+    families = {}
     if args.since:
-        require_ancestor(base, previous)
+        pair = tuple(map(resolve, args.since))
+    elif args.catalog:
+        try:
+            pair, assessment, families = read_catalog(args.catalog)
+        except (OSError, ValueError) as error:
+            parser.error(f"{args.catalog}: {error}")
+    if (args.patch == "fork" or args.changes) and not pair:
+        parser.error("fork patches and --changes require --since or --catalog")
+
+    tip, fork = resolve(args.upstream), resolve(args.fork)
+    if args.base is not None:
+        base = resolve(args.base)
+        require_ancestor(base, tip)
+    else:
+        bases = git("merge-base", "--all", fork, tip).decode().splitlines()
+        if len(bases) != 1:
+            parser.error("expected a unique merge base; specify --base")
+        base = bases[0]
+    if pair:
+        previous, old_fork = pair
+        require_ancestor(previous, tip)
         require_ancestor(old_fork, fork)
-    require_ancestor(previous, tip)
-    rows, net_count = inventory(commits)
+    else:
+        previous, old_fork = base, fork
+
+    stream = (
+        sys.stderr
+        if args.paths or args.changes or args.families or args.patch
+        else sys.stdout
+    )
+    print("Local refs may be stale; no fetch requested.", file=stream)
+    print(f"B base {base}\nU upstream {tip}\nF fork {fork}", file=stream)
+    if pair:
+        print(
+            f"P previous_upstream {previous}\nQ previous_fork {old_fork}", file=stream
+        )
+    if args.catalog:
+        print(f"Assessment: {assessment}", file=stream)
+    rows = list(inventory(*map(tree, (base, tip, fork, previous, old_fork))))
     if args.patch:
         start, end = (previous, tip) if args.patch == "upstream" else (old_fork, fork)
         patch(rows, args.patch, args.area, start, end)
-    elif args.paths:
-        print("reason\tlane\tarea\tpath")
-        for row in rows:
-            print(
-                *(
-                    s.replace("\\", "\\\\")
-                    .replace("\t", "\\t")
-                    .replace("\r", "\\r")
-                    .replace("\n", "\\n")
-                    for s in row
-                ),
-                sep="\t",
+        return
+
+    matches = family_matches(rows, families) if families else {}
+    if args.families:
+        counts = family_counts(rows, matches)
+        tsv(
+            "family",
+            "status",
+            "upstream_hits",
+            "fork_hits",
+            "revisit",
+            "decision",
+            "evidence",
+        )
+        for name, family in families.items():
+            if args.families == "review" and name not in counts and not family.revisit:
+                continue
+            hits = counts[name]
+            tsv(
+                name,
+                family.status,
+                str(hits["upstream"]),
+                str(hits["fork"]),
+                family.revisit,
+                family.decision,
+                family.evidence,
             )
+    elif args.paths or args.changes:
+        if pair:
+            tsv(
+                "path",
+                "F_to_U",
+                "B_to_U",
+                "P_to_U",
+                "Q_to_F",
+                "B_to_F",
+                "Q_to_P",
+                "lane",
+                "area",
+                "families",
+            )
+        else:
+            tsv("path", "F_to_U", "B_to_U", "B_to_F", "lane", "area")
+        for row in rows:
+            if args.changes and not row.recent:
+                continue
+            if args.changes == "unmatched" and row.path in matches:
+                continue
+            if pair:
+                tsv(*row, ",".join(matches.get(row.path, ())))
+            else:
+                tsv(
+                    row.path,
+                    row.fork_to_upstream,
+                    row.base_to_upstream,
+                    row.base_to_fork,
+                    row.lane,
+                    row.area,
+                )
     else:
-        summary(rows, net_count, args.since)
+        summary(rows, pair is not None, families, matches)
 
 
 if __name__ == "__main__":

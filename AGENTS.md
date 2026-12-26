@@ -33,26 +33,25 @@
 <!-- Merge-safety anchor: semantic integration retains registered resident read-only Recon evidence and direct-follower propagation even without textual conflicts. -->
 <!-- Merge-safety anchor: adoption, merge, and correction tests use clean committed candidates; a real merge checkpoint does not authorize publication. -->
 
-Compare code, not commits. Pin local `dev` and the requested ref as `fork` and `tip`. Start with the two-tree diff: triage alone misses fork-only changes. Trace additions, moves and equivalents through consumers and tests. Use the unique merge base for divergence triage.
-
-For sync, `base` is the last examined `main`; `tip` is observed `upstream/main`. This cursor prioritizes new work, not adoption or tests. It need not be the merge base. An empty interval does not mean parity. Version identifies a build or release. Check ancestry and ref freshness. Triage never fetches or moves refs.
+Compare behavior, not commit counts. Pin local `dev` (F) and the requested upstream tree (U). For a local `main` comparison use `refs/heads/main`. For sync use the observed `refs/remotes/upstream/main`. Check ref freshness separately. The read-only tool never fetches, moves refs or updates decisions. The examined cursor, fork implementation baseline and product version are distinct.
 
 ```bash
-# Local main comparison. For sync, substitute the refs above.
+# From the product root. For sync, use refs/remotes/upstream/main for tip.
 fork=$(git rev-parse --verify 'refs/heads/dev^{commit}')
 tip=$(git rev-parse --verify 'refs/heads/main^{commit}')
-base=$(git merge-base --all "$fork" "$tip")  # verify one common base
-git diff --no-renames --name-status "$fork" "$tip"
-triage=(python3 tools/upstream-triage.py --base "$base" --upstream "$tip" --fork "$fork")
-# Sync only: add --since for a logged pair if base → previous_upstream → tip and previous_fork → fork.
-# triage+=(--since "$previous_upstream" "$previous_fork")
-"${triage[@]}" --paths
-"${triage[@]}" --patch upstream --area codex-rs/tui
-# With --since: "${triage[@]}" --patch recheck --area codex-rs/core
+triage=(python3 tools/upstream-triage.py --fork "$fork" --upstream "$tip" --catalog)
+"${triage[@]}"                     # counts, touched families and unresolved questions
+"${triage[@]}" --families          # full review queue; append all for every recorded decision
+"${triage[@]}" --changes           # union of changes on either side; append unmatched for unassigned paths
+# Only for full accounting: "${triage[@]}" --paths
 ```
 
-- Count rename endpoints separately. `upstream` covers changes since the previous tip or base, including recent reversals. Of the remaining net paths, `recheck` covers changes since the previous fork; `carry` stays open.
-- Triage patches show likely Rust `source` in crates with fork manifests and paired renames, not the two-tree diff. Use an exact TSV area with source rows or omit `--area`. Inspect `related` (including new crates), `removed` and `equal` (possibly absent on both sides). Areas and Git identity do not decide behavior.
+- The [decision catalog](.sangoi/reference/areas/upstream-families.toml) supplies the previous upstream (P) and fork (Q). Require P → U and Q → F ancestry. Without a catalog, replace `--catalog` with `--since "$previous_upstream" "$previous_fork"` for independent windows without family routing, or omit both for a full comparison. If history diverges, investigate and reconcile a new baseline; do not silently reset the pair.
+- `--paths` includes F → U differences, net B → U changes and, with a checkpoint, both P → U and Q → F. B defaults to the unique merge base; use `--base` only for a deliberate upstream reference. A/D/M mean added/deleted/changed in that direction. `-` means unchanged; `same` and `absent` mean identical or missing in both current trees. Count both move endpoints. A reversal or agreement can be new work. TSV escapes backslashes, tabs, CR and LF; metadata goes to stderr.
+- Start with the changed paths, including unmatched ones, and affected decisions. A path can touch several families, including excluded and incorporated ones. A match is not semantic coverage; a miss is not a clearance. Trace moves, new consumers and shared dependencies through tests even outside the watches. Reuse unaffected evidence. An empty window does not imply parity or close older work.
+- Inspect `--patch upstream` (P → U, otherwise B → U) and `--patch fork` (Q → F) for sides with `source` rows, optionally with `--area` and an exact TSV area. These patches select likely Rust production files in crates with a current fork manifest plus paired renames. Inspect `related` paths separately, including new crates and generated files. Use `git --literal-pathspecs diff --no-renames "$fork" "$tip" -- "$path"` to compare a file in the current trees.
+- Maintain the catalog manually in the separate `.sangoi` repository. Use one stable ID per decision, a short `decision`, a dated `evidence` pointer and narrow `watch` entries for owners and dependencies (exact product-root files or subtrees ending in `/`, present on at least one checkpoint tree). Use `pending` for open candidates, `partial` for a remaining gap, `deferred` for conditional work, `covered` for existing behavior, `incorporated` with the destination commit for adopted work, and `excluded` for intentional boundaries. These are assessment outcomes, not authorization.
+- Before replacing both checkpoint OIDs and `assessment`, account for changed paths and refresh affected decisions, evidence and moved watches. Give unresolved hits or new unmatched questions a `revisit` note and a current watch so they stay in `--families` even with no new changes. Retain unchanged entries. Rerun against the assessed pair to verify the remaining queue and `--families all`. Record the evidence and commit the catalog with the assessment; moving local `main` is a separate decision.
 - Apply [RSI](/home/lucas/.codex/.base_instructions/sangoi_base_instructions.md#proactive-maintenance-boundaries) to this sync procedure and `tools/upstream-triage.py`. Implement and validate concrete improvements in the same round. Keep triage read-only. Normal review applies.
 - Split independent components or contracts across parallel read-only `Recon Agent` assignments on the same OIDs. Require registered Recon for semantic integration and uncertain ownership. Related hunks can share one assignment. Have each compare upstream changes with the actual fork, identify changed contracts and direct followers, and report reviewed, blocked and unreviewed surfaces. Reconcile findings across components by current owner and behavioral family. Reopen judgments affected by changed dependencies even outside the inventory. Reconcile older pending families with later adoption and the actual fork; carry unresolved work even without net changes.
 - Account for every endpoint and family separately from semantic coverage (reviewed, blocked, unreviewed). Record immutable (base, tip], the assessed (tip, fork), any `--since` pair, families, coverage, gaps, dispositions (evaluated, incorporated, discarded, pending), destination fork commits and actual validation in the task log and `.sangoi/CHANGELOG.md`. Evaluated means examined to the stated depth, not approved, adopted or shipped. Consult and record individual commits only for intent, dependencies, supersession or disposition; hunks can differ.
@@ -159,7 +158,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 
 ## Cooldex Root Atlas
 
-- [Upstream assessment](#upstream-assessment-and-selective-adoption) — `tools/upstream-triage.py`.
+- [Upstream assessment](#upstream-assessment-and-selective-adoption) — `tools/upstream-triage.py`, `.sangoi/reference/areas/upstream-families.toml` and `tools/test-upstream-triage.py` (guarded `upstream-triage-tests`).
 - [Model requests, retry and remembered choice](docs/cooldex-runtime.md#model-requests-retry-and-remembered-choice) — model metadata, per-turn HTTP reuse, capacity retries and client-owned safety choices.
 - [Tool catalogs and terminal sessions](docs/cooldex-runtime.md#tool-catalogs-and-terminal-sessions) — Code Mode catalog revisions, signatures and incremental declarations, MCP binding and startup, terminal ID ownership and input cancellation.
 - [Interactive replies](docs/cooldex-runtime.md#interactive-replies) — MCP HTTP reply direction, TUI prompt identity, replay, and queued input.

@@ -6873,6 +6873,17 @@ class CargoValidateTests(unittest.TestCase):
             full_plan["warnings"],
         )
 
+    def test_upstream_triage_selects_only_its_git_tests(self) -> None:
+        for path in ("tools/upstream-triage.py", "tools/test-upstream-triage.py"):
+            with self.subTest(path=path):
+                plan = self.plan_json("--file", path, "--mode", "standard")
+                self.assertEqual([], plan["warnings"])
+                self.assertEqual([], plan["selected_packages"])
+                self.assertEqual(
+                    [["python3", "tools/test-upstream-triage.py"]],
+                    self.command_lines(plan),
+                )
+
     def test_upstream_sync_external_inputs_remain_classification_only(self) -> None:
         for file_path in (
             ".codespellignore",
@@ -6977,7 +6988,6 @@ class CargoValidateTests(unittest.TestCase):
             "tools/argument-comment-lint/test-with-clippy-compat.sh",
             "tools/argument-comment-lint/ui/uncommented_literal.stderr",
             "tools/argument-comment-lint/wrapper_common.py",
-            "tools/upstream-triage.py",
             "CHANGELOG.md",
             "README.md",
             "third_party/v8/README.md",
