@@ -108,6 +108,15 @@ class TriageTests(unittest.TestCase):
         raw = self.rows("--paths")
         self.assertEqual(set(raw), {"api/item", "old", "new", "local", r"a\tb\nc"})
         self.assertNotIn("P_to_U", raw["old"])
+        upstream = self.cli(*checkpoint, "--diff", "upstream")
+        self.assertIn("-temporary\n", upstream)
+        self.assertIn("+original\n", upstream)
+        self.assertIn("+same\n", upstream)
+        self.assertNotIn("a/old ", upstream)
+        fork = self.cli(*checkpoint, "--diff", "fork")
+        self.assertIn("-old\n", fork)
+        self.assertIn("+same\n", fork)
+        self.assertNotIn("+original\n", fork)
 
     def test_catalog_routes_both_sides_and_keeps_unmatched_paths(self):
         self.commit({"api/item": None, "api/nested/file": "new", "api-other": "miss"})
@@ -149,10 +158,11 @@ local = {{ status = "pending", decision = "Check fork", evidence = "report:3", w
         self.assertEqual(
             (review["local"]["upstream_hits"], review["local"]["fork_hits"]), ("0", "1")
         )
-        self.assertIn(
-            "6 changed paths: 2 upstream only, 3 fork only, 1 both",
-            self.cli("--catalog"),
-        )
+        summary = self.cli("--catalog")
+        self.assertIn("6 changed paths: 2 upstream only, 3 fork only, 1 both", summary)
+        self.assertIn("api-other", summary)
+        self.assertIn("outside", summary)
+        self.assertIn("+miss", self.cli("--catalog", "--diff", "upstream"))
         self.assertEqual(catalog.read_text(), data)
         self.assertEqual(self.git("show-ref"), before)
 
@@ -168,6 +178,7 @@ later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watc
 """)
         args = ("--catalog", "catalog.toml")
         self.assertEqual(self.rows(*args, "--changes"), {})
+        self.assertEqual(self.cli(*args, "--diff", "fork"), "")
         full = self.rows(*args, "--paths")
         self.assertEqual(set(full), {"local"})
         self.assertEqual(full["local"]["families"], "open")
@@ -220,6 +231,63 @@ later = {{ status = "pending", decision = "Backlog", evidence = "report:2", watc
         self.assertIn("+only-local", fork)
         self.assertNotIn("elsewhere", fork)
         self.assertNotIn("excluded", fork)
+        compact = self.cli("--since", base, base, "--diff", "upstream", "--area", area)
+        self.assertIn(f"--- a/{old}", compact)
+        self.assertIn("+test", compact)
+        self.assertIn("+upstream", compact)
+        self.assertNotIn("elsewhere", compact)
+
+    def test_diff_shows_all_lanes_without_context_and_accepts_one_literal_file(self):
+        area = "codex-rs/kept"
+        manifest = f"{area}/Cargo.toml"
+        source = f"{area}/src/lib.rs"
+        test = f"{area}/tests/case[1].rs"
+        base = self.commit({manifest: "old", source: "before\nold\nafter\n"})
+        self.commit(
+            {
+                manifest: "dependency",
+                source: "before\nnew\nafter\n",
+                test: "mock",
+                f"{area}/tests/case1.rs": "other",
+                "codex-rs/Cargo.lock": "lock",
+            }
+        )
+        self.git("switch", "-qc", "dev", base)
+        args = ("--since", base, base, "--diff", "upstream")
+        lines = self.cli(*args).splitlines()
+        for line in ("+dependency", "+new", "+mock", "+other", "+lock"):
+            self.assertIn(line, lines)
+        self.assertNotIn(" after", lines)
+        single = self.cli(*args, "--file", test)
+        self.assertIn("+mock", single)
+        self.assertEqual(single.count("diff --git "), 1)
+        self.assertIn("No upstream", self.cli(*args, "--file", "stable", fails=True))
+        self.assertIn(
+            "--since or --catalog", self.cli("--diff", "upstream", fails=True)
+        )
+
+    def test_file_and_directory_replacements_respect_the_selected_endpoints(self):
+        area = "codex-rs/kept"
+        inside = f"{area}/src/item"
+        before = self.commit(
+            {"a[1]": "file", f"{area}/Cargo.toml": "manifest", inside: "original"}
+        )
+        self.commit({"a[1]": None, inside: None})
+        directory = self.commit({"a[1]/child": "child", f"{inside}/lib.rs": "module"})
+        self.git("switch", "-qc", "dev", directory)
+        self.commit({"a[1]/child": None})
+        (self.root / "a[1]").rmdir()
+        self.commit({"a[1]": "restored"})
+        args = ("--since", before, directory, "--diff")
+        for side, line in (("upstream", "-file"), ("fork", "+restored")):
+            for scope in (("--file", "a[1]"), ("--area", ".")):
+                with self.subTest(side=side, scope=scope):
+                    diff = self.cli(*args, side, *scope)
+                    self.assertIn(line, diff)
+                    self.assertNotIn("child", diff)
+        area_diff = self.cli(*args, "upstream", "--area", area)
+        self.assertIn("-original", area_diff)
+        self.assertIn("+module", area_diff)
 
     def test_rejects_inconsistent_ancestry_and_invalid_catalog(self):
         tip = self.commit({"incoming": "only"})

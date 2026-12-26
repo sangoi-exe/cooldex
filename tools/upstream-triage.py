@@ -15,6 +15,7 @@ from typing import NamedTuple
 
 GIT_ENV = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
 CATALOG = Path(".sangoi/reference/areas/upstream-families.toml")
+SUMMARY_LIMIT = 12
 
 
 def git(*args):
@@ -103,7 +104,8 @@ def classify(path, fork, crates):
 
 
 def inventory(base, tip, fork, previous, old_fork):
-    trees = (base, tip, fork, previous, old_fork)
+    trees = tuple(map(tree, (base, tip, fork, previous, old_fork)))
+    base, tip, fork, previous, old_fork = trees
     crates = {
         path.removesuffix("/Cargo.toml")
         for entries in trees
@@ -223,6 +225,12 @@ def read_catalog(path):
     return pair, document["assessment"], families
 
 
+def parent_directories(path):
+    while "/" in path:
+        path = path.rpartition("/")[0]
+        yield path
+
+
 def family_matches(rows, families):
     watches = defaultdict(set)
     for name, family in families.items():
@@ -230,11 +238,9 @@ def family_matches(rows, families):
             watches[owner].add(name)
     matches = {}
     for row in rows:
-        path = row.path
-        names = set(watches.get(path, ()))
-        while "/" in path:
-            path = path.rpartition("/")[0]
-            names.update(watches.get(path + "/", ()))
+        names = set(watches.get(row.path, ()))
+        for directory in parent_directories(row.path):
+            names.update(watches.get(directory + "/", ()))
         if names:
             matches[row.path] = sorted(names)
     return matches
@@ -269,19 +275,24 @@ def summary(rows, incremental, families, matches):
     if families:
         counts = family_counts(recent, matches)
         hit_ids = [name for name in families if name in counts]
-        unmatched = sum(row.path not in matches for row in recent)
+        unmatched = [row for row in recent if row.path not in matches]
         print(
-            f"{len(hit_ids)} families touched; {unmatched} changed paths unmatched. "
+            f"{len(hit_ids)} families touched; {len(unmatched)} changed paths unmatched. "
             "Watches are leads, not semantic coverage."
         )
-        for name in hit_ids[:12]:
+        for name in hit_ids[:SUMMARY_LIMIT]:
             family = families[name]
             hits = counts[name]
             print(
                 f"  {name} [{family.status}] upstream={hits['upstream']} fork={hits['fork']}  {family.evidence}"
             )
-        if len(hit_ids) > 12:
-            print(f"  ... {len(hit_ids) - 12} more in --families")
+        if len(hit_ids) > SUMMARY_LIMIT:
+            print(f"  ... {len(hit_ids) - SUMMARY_LIMIT} more in --families")
+        if len(unmatched) <= SUMMARY_LIMIT:
+            for row in unmatched:
+                tsv(f"  Unmatched upstream={row.upstream} fork={row.fork}", row.path)
+        else:
+            print("Use --changes unmatched for changes outside the recorded watches.")
         for name, family in families.items():
             if family.revisit:
                 print(f"  Unresolved {name}: {family.revisit}")
@@ -296,25 +307,14 @@ def summary(rows, incremental, families, matches):
         print(
             "Use --families for touched and unresolved decisions; --families all includes the backlog."
         )
-        print("Use --changes unmatched for changes outside the recorded watches.")
     print("Use --changes for every changed endpoint, --paths for the full inventory.")
+    if recent:
+        print(
+            "Use --diff upstream or --diff fork for changed lines in all lanes; narrow with --area or --file."
+        )
 
 
-def patch(rows, side, area, start, end):
-    paths = {
-        row.path
-        for row in rows
-        if row.lane == "source"
-        and (row.upstream if side == "upstream" else row.fork) != "-"
-        and (area is None or row.area == area)
-    }
-    if not paths:
-        sys.exit(f"No {side} source paths in the requested scope.")
-    print(
-        f"{side}: {len(paths)} source paths only, plus paired rename endpoints. See --paths for all lanes.",
-        file=sys.stderr,
-    )
-    diff = ["diff", "--no-ext-diff", "--no-textconv", "-M", "-l0"]
+def include_rename_partners(paths, diff, start, end):
     # Limiting Git to one endpoint can turn a move into an addition or deletion.
     records = git(
         *diff, "--name-status", "-z", "--diff-filter=R", start, end, "--"
@@ -323,9 +323,48 @@ def patch(rows, side, area, start, end):
         origin, destination = os.fsdecode(old), os.fsdecode(new)
         if origin in paths or destination in paths:
             paths.update((origin, destination))
+
+
+def show_diff(rows, side, start, end, *, source_only, area, file):
+    # An unrestricted diff needs neither the full inventory nor a path per argument.
+    changed = []
+    paths = set()
+    if source_only or area is not None or file is not None:
+        changed = [
+            row
+            for row in rows
+            if (row.upstream if side == "upstream" else row.fork) != "-"
+        ]
+        paths = {
+            row.path
+            for row in changed
+            if (not source_only or row.lane == "source")
+            and (area is None or row.area == area)
+            and (file is None or row.path == file)
+        }
+        if not paths:
+            kind = "source" if source_only else "changed"
+            sys.exit(f"No {side} {kind} paths in the requested scope.")
+
+    diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+    if source_only:
+        print(
+            f"{side}: {len(paths)} source paths only, plus paired rename endpoints. See --paths for all lanes.",
+            file=sys.stderr,
+        )
+        diff.extend(["-M", "-l0"])
+        include_rename_partners(paths, diff, start, end)
+        diff.append("-U3")
+    else:
+        diff.extend(["--no-renames", "-U0"])
     specs = [f":(top,literal){p}" for p in sorted(paths)]
+    # A literal file path still matches a directory at the other end of the diff.
+    # Exclude only unselected children: an area or a paired move can include both.
+    for row in changed:
+        if row.path not in paths and not paths.isdisjoint(parent_directories(row.path)):
+            specs.append(f":(top,literal,exclude){row.path}")
     subprocess.run(
-        ["git", "--no-pager", *diff, "--no-color", "-U3", start, end, "--", *specs],
+        ["git", "--no-pager", *diff, start, end, "--", *specs],
         env=GIT_ENV,
         check=True,
     )
@@ -378,14 +417,28 @@ def main():
         help="touched or unresolved decisions as TSV; optionally include the entire catalog",
     )
     output.add_argument(
+        "--diff",
+        choices=("upstream", "fork"),
+        help="zero-context changes since the checkpoint, all lanes, moves shown as delete/add",
+    )
+    output.add_argument(
         "--patch",
         choices=("upstream", "fork"),
-        help="source-only diff for one side, including shared changes",
+        help="contextual source-only diff, including shared changes and paired moves",
     )
-    parser.add_argument("--area", help="limit --patch to an exact area from --paths")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--area", help="limit --diff or --patch to an exact inventory area"
+    )
+    scope.add_argument(
+        "--file", help="limit --diff to one literal repository-relative path"
+    )
     args = parser.parse_args()
-    if args.area is not None and not args.patch:
-        parser.error("--area requires --patch")
+    side = args.diff or args.patch
+    if args.area is not None and not side:
+        parser.error("--area requires --diff or --patch")
+    if args.file is not None and not args.diff:
+        parser.error("--file requires --diff")
     if (args.families or args.changes == "unmatched") and not args.catalog:
         parser.error("--families and --changes unmatched require --catalog")
     pair = None
@@ -397,8 +450,8 @@ def main():
             pair, assessment, families = read_catalog(args.catalog)
         except (OSError, ValueError) as error:
             parser.error(f"{args.catalog}: {error}")
-    if (args.patch == "fork" or args.changes) and not pair:
-        parser.error("fork patches and --changes require --since or --catalog")
+    if (args.patch == "fork" or args.changes or args.diff) and not pair:
+        parser.error("--patch fork, --changes and --diff require --since or --catalog")
 
     tip, fork = resolve(args.upstream), resolve(args.fork)
     if args.base is not None:
@@ -423,7 +476,7 @@ def main():
 
     stream = (
         sys.stderr
-        if args.paths or args.changes or args.families or args.patch
+        if args.paths or args.changes or args.families or side
         else sys.stdout
     )
     print("Local refs may be stale; no fetch requested.", file=stream)
@@ -434,12 +487,21 @@ def main():
         )
     if args.catalog:
         print(f"Assessment: {assessment}", file=stream)
-    rows = list(inventory(*map(tree, (base, tip, fork, previous, old_fork))))
-    if args.patch:
-        start, end = (previous, tip) if args.patch == "upstream" else (old_fork, fork)
-        patch(rows, args.patch, args.area, start, end)
+    endpoints = inventory(base, tip, fork, previous, old_fork)
+    if side:
+        start, end = (previous, tip) if side == "upstream" else (old_fork, fork)
+        show_diff(
+            endpoints,
+            side,
+            start,
+            end,
+            source_only=bool(args.patch),
+            area=args.area,
+            file=args.file,
+        )
         return
 
+    rows = list(endpoints)
     matches = family_matches(rows, families) if families else {}
     if args.families:
         counts = family_counts(rows, matches)
