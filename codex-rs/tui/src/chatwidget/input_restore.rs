@@ -61,6 +61,9 @@ impl ChatWidget {
             || !startup_message.local_images.is_empty()
             || !startup_message.remote_image_urls.is_empty()
             || !draft.pending_pastes.is_empty();
+        let startup_undo = (startup_has_content && !self.local_settings.tui.vim_mode_default)
+            .then(|| self.bottom_pane.startup_undo_draft())
+            .flatten();
 
         let cursor = if existing_has_content && startup_has_content {
             let mut used_paste_placeholders = HashSet::new();
@@ -108,6 +111,9 @@ impl ChatWidget {
             );
             draft.cursor
         };
+        if let Some(destination) = startup_undo {
+            self.bottom_pane.record_startup_undo(destination);
+        }
         self.bottom_pane.set_composer_cursor(cursor);
         self.bottom_pane.restore_startup_composer_state(
             draft.last_composer_activity_at,
@@ -529,6 +535,7 @@ impl ChatWidget {
             return None;
         }
 
+        self.bottom_pane.flush_pending_composer_input();
         let composer = self.bottom_pane.composer_draft_snapshot();
         let composer_pending_pastes = composer.pending_pastes;
         let existing_message = UserMessage {
@@ -753,7 +760,7 @@ impl ChatWidget {
         let restored_task_running =
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
         if let Some(input_state) = input_state {
-            self.bottom_pane.restore_questions(input_state.questions);
+            self.restore_question_state(input_state.questions);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.picker_input_release = input_state.picker_input_release;
             self.input_queue.startup_submission = input_state.startup_submission;

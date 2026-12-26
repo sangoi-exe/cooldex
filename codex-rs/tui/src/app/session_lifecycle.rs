@@ -728,7 +728,8 @@ impl App {
         self.recap.seed_from_progress(recap_progress, now);
         self.schedule_recap_check(thread_id, now);
 
-        self.render_thread_snapshot(tui, app_server, thread_id, snapshot, !is_replay_only)?;
+        let resume_queue = !is_replay_only && !self.navigation.intermediate_parent(thread_id);
+        self.render_thread_snapshot(tui, app_server, thread_id, snapshot, resume_queue)?;
         if is_replay_only
             && self
                 .thread_event_channels
@@ -848,8 +849,27 @@ impl App {
                 false
             }
         });
-        self.thread_event_channels
-            .retain(|id, _| Some(*id) == voice_owner || self.side_threads.contains_key(id));
+        // Merge-safety anchor: replacing a widget must not discard its answers or retain a second prompt queue.
+        let retained =
+            |id: &ThreadId| Some(*id) == voice_owner || self.side_threads.contains_key(id);
+        for (id, channel) in &self.thread_event_channels {
+            if retained(id) || self.agents_overview.removed_threads.contains(id) {
+                continue;
+            }
+            let mut store = channel.store.lock().await;
+            if let Some(input) = &mut store.input_state {
+                if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
+                    saved.questions = input.questions.take();
+                } else if let Some(drafts) = input
+                    .questions
+                    .take()
+                    .and_then(crate::bottom_pane::QuestionState::into_drafts)
+                {
+                    self.agents_overview.detached_answers.insert(*id, drafts);
+                }
+            }
+        }
+        self.thread_event_channels.retain(|id, _| retained(id));
         self.pending_realtime_speech_replay.clear();
         self.pending_realtime_transcript_replay.clear();
         self.realtime_replay_order.clear();

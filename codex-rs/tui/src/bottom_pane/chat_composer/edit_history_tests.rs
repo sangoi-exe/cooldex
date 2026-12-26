@@ -66,7 +66,7 @@ fn undo_and_redo_group_complete_vim_edits() {
         }
         escape(&mut composer);
         assert_eq!(composer.current_text(), edited);
-        assert_eq!(composer.vim_history.undo.len(), 1);
+        assert_eq!(composer.edit_history.undo.len(), 1);
 
         keys(&mut composer, "u");
         assert_eq!(
@@ -76,116 +76,6 @@ fn undo_and_redo_group_complete_vim_edits() {
         ctrl_r(&mut composer);
         assert_eq!(composer.current_text(), edited);
     }
-}
-
-#[test]
-fn recovered_answers_undo_as_one_vim_edit() {
-    for answer in [
-        "answer".to_owned(),
-        "x".repeat(LARGE_PASTE_CHAR_THRESHOLD + 1),
-    ] {
-        let mut composer = vim_composer("abc");
-        keys(&mut composer, "iX");
-        escape(&mut composer);
-        let before = composer.draft_snapshot();
-        composer.append_recovered_drafts(&answer);
-        keys(&mut composer, "u");
-        assert_eq!(composer.draft_snapshot(), before);
-        keys(&mut composer, ".");
-        assert_eq!(composer.current_text(), "XXabc");
-
-        for (command, mode, edited) in [("iX", "Insert", "Xabc"), ("RX", "Replace", "Xbc")] {
-            let mut composer = vim_composer("abc");
-            let before = composer.draft_snapshot();
-            keys(&mut composer, command);
-            composer.append_recovered_drafts(&answer);
-            assert_eq!(
-                (
-                    composer.current_text_with_pending(),
-                    composer.draft.textarea.vim_mode_label(),
-                ),
-                (format!("{edited}\n\n{answer}"), Some(mode))
-            );
-            escape(&mut composer);
-            let after = composer.draft_snapshot();
-            keys(&mut composer, "u");
-            assert_eq!(composer.draft_snapshot(), before);
-            ctrl_r(&mut composer);
-            assert_eq!(composer.draft_snapshot(), after);
-            keys(&mut composer, "u");
-            keys(&mut composer, ".");
-            assert_eq!(composer.current_text(), edited);
-        }
-        for command in ["", "d", "/draft", "?draft", "d/draft", "c?draft", "y/draft"] {
-            let mut composer = vim_composer("existing draft");
-            let before = composer.draft_snapshot();
-            keys(&mut composer, command);
-            composer.append_recovered_drafts(&answer);
-            assert_eq!(
-                (
-                    composer.current_text_with_pending(),
-                    composer.draft.textarea.vim_query().is_some(),
-                    composer.draft.textarea.is_vim_operator_pending(),
-                ),
-                (format!("existing draft\n\n{answer}"), false, false)
-            );
-            let after = composer.draft_snapshot();
-            keys(&mut composer, "u");
-            assert_eq!(composer.draft_snapshot(), before);
-            ctrl_r(&mut composer);
-            assert_eq!(composer.draft_snapshot(), after);
-        }
-
-        let mut composer = vim_composer("abc");
-        composer
-            .history
-            .record_local_submission(HistoryEntry::new("archived prompt".into()));
-        keys(&mut composer, "x");
-        let before = composer.draft_snapshot();
-        keys(&mut composer, "d");
-        ctrl_r(&mut composer);
-        keys(&mut composer, "archive");
-        composer.edit_stored_draft(|composer| composer.append_recovered_drafts(&answer));
-        assert_eq!(composer.current_text(), "archived prompt");
-        assert!(composer.history_search_active());
-        escape(&mut composer);
-        assert_eq!(
-            composer.current_text_with_pending(),
-            format!("bc\n\n{answer}")
-        );
-        let after = composer.draft_snapshot();
-        keys(&mut composer, "u");
-        assert_eq!(composer.draft_snapshot(), before);
-        ctrl_r(&mut composer);
-        assert_eq!(composer.draft_snapshot(), after);
-    }
-    for command in ["!echo", "/diff"] {
-        let mut composer = vim_composer(command);
-        let before = composer.draft_snapshot();
-        composer.append_recovered_drafts("answer");
-        assert_eq!(composer.current_text(), format!("\\{command}\n\nanswer"));
-        keys(&mut composer, "u");
-        assert_eq!(composer.draft_snapshot(), before);
-    }
-    let mut composer = vim_composer("echo");
-    composer.draft.is_bash_mode = true;
-    let before = composer.draft_snapshot();
-    composer.append_recovered_drafts("answer");
-    assert_eq!(composer.current_text(), "\\!echo\n\nanswer");
-    keys(&mut composer, "u");
-    assert_eq!(composer.draft_snapshot(), before);
-    snapshot_composer_state_with_width(
-        "recovered_answer_cancels_vim_search",
-        /*width*/ 40,
-        /*enhanced_keys_supported*/ false,
-        |composer| {
-            composer.set_disable_paste_burst(/*disabled*/ true);
-            composer.set_text_content("existing draft".into(), Vec::new(), Vec::new());
-            composer.set_vim_enabled(/*enabled*/ true);
-            keys(composer, "d/draft");
-            composer.append_recovered_drafts("answer");
-        },
-    );
 }
 
 #[test]
@@ -253,7 +143,7 @@ fn normal_mode_explicit_paste_is_its_own_edit_and_replaces_stale_redo() {
 
     composer.handle_paste("Z".to_owned());
     assert_eq!(composer.current_text(), "Zabc");
-    assert!(composer.vim_history.redo.is_empty());
+    assert!(composer.edit_history.redo.is_empty());
     ctrl_r(&mut composer);
     assert_eq!(composer.current_text(), "Zabc");
     assert!(!composer.history_search_active());
@@ -269,7 +159,7 @@ fn normal_mode_direct_insert_and_image_attachment_are_undoable() {
     keys(&mut composer, "xu");
     composer.insert_str("Z");
     assert_eq!(composer.current_text(), "Zabc");
-    assert!(composer.vim_history.redo.is_empty());
+    assert!(composer.edit_history.redo.is_empty());
     keys(&mut composer, "u");
     assert_eq!(composer.current_text(), "abc");
     ctrl_r(&mut composer);
@@ -280,7 +170,7 @@ fn normal_mode_direct_insert_and_image_attachment_are_undoable() {
     composer.attach_image(path.clone());
     let with_image = composer.draft_snapshot();
     assert_eq!(composer.local_image_paths(), vec![path]);
-    assert!(composer.vim_history.redo.is_empty());
+    assert!(composer.edit_history.redo.is_empty());
     keys(&mut composer, "u");
     assert_eq!(composer.current_text(), "abc");
     assert!(composer.local_image_paths().is_empty());
@@ -302,12 +192,12 @@ fn deleting_a_selected_remote_image_is_one_undoable_vim_edit() {
         let url = "https://example.com/remote.png".to_owned();
         composer.set_remote_image_urls(vec![url.clone()]);
         keys(&mut composer, "xu");
-        assert_eq!(composer.vim_history.redo.len(), 1);
+        assert_eq!(composer.edit_history.redo.len(), 1);
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert!(composer.vim_history.pending.is_none());
+        assert!(composer.edit_history.pending.is_none());
         let _ = composer.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
         assert!(composer.remote_image_urls().is_empty());
-        assert!(composer.vim_history.redo.is_empty());
+        assert!(composer.edit_history.redo.is_empty());
         keys(&mut composer, "u");
         assert_eq!(composer.remote_image_urls(), vec![url]);
         assert_eq!(composer.current_text(), "abc");
@@ -326,7 +216,7 @@ fn direct_edits_join_the_active_vim_insert_transaction() {
     keys(&mut composer, "D");
     escape(&mut composer);
     let edited = composer.draft_snapshot();
-    assert_eq!(composer.vim_history.undo.len(), 1);
+    assert_eq!(composer.edit_history.undo.len(), 1);
     keys(&mut composer, "u");
     assert_eq!(composer.current_text(), "abc");
     assert!(composer.local_image_paths().is_empty());
@@ -344,7 +234,7 @@ fn vim_search_query_paste_does_not_invalidate_draft_redo() {
         composer.draft.textarea.vim_query().unwrap().editor.text(),
         "beta"
     );
-    assert!(composer.vim_history.pending.is_none());
+    assert!(composer.edit_history.pending.is_none());
 
     escape(&mut composer);
     ctrl_r(&mut composer);
@@ -375,13 +265,13 @@ fn vim_redo_keeps_its_binding_when_history_is_empty() {
         |target| *target = composer,
     );
 
-    let original = "a".repeat(super::MAX_VIM_UNDO_BYTES / 2 + 1);
+    let original = "a".repeat(super::MAX_UNDO_BYTES / 2 + 1);
     let mut composer = vim_composer(&original);
     keys(&mut composer, "xu");
     for command in ["d", "i"] {
         keys(&mut composer, command);
         escape(&mut composer);
-        assert_eq!(composer.vim_history.redo.len(), 1);
+        assert_eq!(composer.edit_history.redo.len(), 1);
     }
     ctrl_r(&mut composer);
     assert_eq!(composer.current_text(), original[1..]);
@@ -389,9 +279,9 @@ fn vim_redo_keeps_its_binding_when_history_is_empty() {
 
     keys(&mut composer, "uiZ");
     escape(&mut composer);
-    assert!(composer.vim_history.redo.is_empty());
+    assert!(composer.edit_history.redo.is_empty());
     keys(&mut composer, "x");
-    assert_eq!(composer.vim_history.undo.len(), 1);
+    assert_eq!(composer.edit_history.undo.len(), 1);
     keys(&mut composer, "u");
     assert_eq!(composer.current_text(), format!("Z{original}"));
 }
@@ -628,7 +518,7 @@ fn find_jump_and_search_navigation_never_snapshot_the_draft() {
     for key in ['f', 'F', 'G', '/', '?', 'n', 'N'] {
         composer.begin_vim_edit(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
         assert!(
-            composer.vim_history.pending.is_none(),
+            composer.edit_history.pending.is_none(),
             "navigation binding {key:?} snapshotted the draft"
         );
     }
@@ -639,7 +529,7 @@ fn find_jump_and_search_navigation_never_snapshot_the_draft() {
         .expect("native jump-top chord")
         .parts();
     composer.begin_vim_edit(KeyEvent::new(code, modifiers));
-    assert!(composer.vim_history.pending.is_none());
+    assert!(composer.edit_history.pending.is_none());
 
     for command in ["llwbh0$", "fb", "Fa", "G", "/beta\nnN", "?alpha\n"] {
         let text = "alpha beta\nalpha gamma";
@@ -647,10 +537,10 @@ fn find_jump_and_search_navigation_never_snapshot_the_draft() {
         for key in command.chars() {
             keys(&mut composer, &key.to_string());
             assert!(
-                composer.vim_history.pending.is_none(),
+                composer.edit_history.pending.is_none(),
                 "navigation command {command:?} snapshotted the draft"
             );
-            assert!(composer.vim_history.undo.is_empty());
+            assert!(composer.edit_history.undo.is_empty());
         }
         assert_eq!(composer.current_text(), text);
     }
@@ -663,8 +553,8 @@ fn find_jump_and_search_navigation_never_snapshot_the_draft() {
     ctrl_r(&mut composer);
     keys(&mut composer, "alpha");
     assert_eq!(composer.current_text(), "alpha archived");
-    assert!(composer.vim_history.pending.is_none());
-    assert!(composer.vim_history.undo.is_empty());
+    assert!(composer.edit_history.pending.is_none());
+    assert!(composer.edit_history.undo.is_empty());
     escape(&mut composer);
     assert_eq!(composer.current_text(), "alpha beta\nalpha gamma");
 }
@@ -865,4 +755,195 @@ fn editor_actions_insert_shell_prefixes() {
             (expected.to_owned(), true)
         );
     }
+}
+
+#[test]
+fn ordinary_composer_undo_redo_restores_grouped_typing_and_paste() {
+    snapshot_composer_state_with_width(
+        "ordinary_composer_undo",
+        /*width*/ 60,
+        /*enhanced_keys_supported*/ true,
+        |composer| {
+            let undo = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+            let redo = KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT);
+            for ch in ['d', 'r'] {
+                composer.handle_key_event(KeyCode::Char(ch).into());
+                composer.handle_paste_burst_flush(
+                    std::time::Instant::now() + PasteBurst::recommended_active_flush_delay(),
+                );
+            }
+            composer.set_disable_paste_burst(/*disabled*/ true);
+            keys(composer, "aft");
+            composer.handle_key_event(KeyCode::Backspace.into());
+            composer.handle_key_event(undo);
+            assert_eq!(composer.current_text(), "draft");
+            composer.handle_paste("x".repeat(LARGE_PASTE_CHAR_THRESHOLD + 1));
+            composer.handle_key_event(undo);
+            composer.handle_key_event(undo);
+            assert_eq!(composer.current_text(), "");
+            composer.handle_key_event(redo);
+            composer.handle_key_event(redo);
+            composer.clear_for_ctrl_c();
+            composer.handle_key_event(undo);
+            composer.handle_key_event(undo);
+            composer.set_vim_enabled(/*enabled*/ true);
+            keys(composer, "u");
+            assert_eq!(composer.current_text(), "");
+            ctrl_r(composer);
+            composer.set_vim_enabled(/*enabled*/ false);
+        },
+    );
+    let (mut composer, _) = new_test_composer();
+    composer.set_disable_paste_burst(/*disabled*/ true);
+    let original = "a".repeat(70);
+    composer.set_text_content(original.clone(), Vec::new(), Vec::new());
+    composer.set_current_cursor(original.len());
+    for _ in 0..65 {
+        composer.handle_key_event(KeyCode::Backspace.into());
+    }
+    keys(&mut composer, "x");
+    let undo = KeyEvent::from(KeyCode::F(7));
+    let redo = KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT);
+    composer.handle_key_event(undo);
+    assert_eq!(composer.current_text(), "aaaaa");
+    composer.handle_key_event(undo);
+    assert_eq!(composer.current_text(), original);
+    composer.handle_key_event(redo);
+    assert_eq!(composer.current_text(), "aaaaa");
+}
+
+#[test]
+fn detected_paste_is_separate_from_preceding_typing() {
+    for (input, pasted) in [
+        (vec![KeyCode::Char('X'), KeyCode::Char('Y')], "XY"),
+        (
+            vec![KeyCode::Char('X'), KeyCode::Enter, KeyCode::Char('Y')],
+            "X\nY",
+        ),
+        (
+            vec![KeyCode::Char('X'), KeyCode::Tab, KeyCode::Char('Y')],
+            "X\tY",
+        ),
+    ] {
+        let (mut composer, _receiver) = new_test_composer();
+        composer.handle_key_event(KeyCode::Char('a').into());
+        composer.handle_paste_burst_flush(
+            std::time::Instant::now() + PasteBurst::recommended_active_flush_delay(),
+        );
+        for key in input {
+            composer.handle_key_event(key.into());
+        }
+        composer.handle_key_event(KeyEvent::from(KeyCode::F(7)));
+        assert_eq!(composer.current_text(), "a");
+        composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert_eq!(composer.current_text(), format!("a{pasted}"));
+    }
+}
+
+#[test]
+fn ordinary_submission_discards_the_consumed_draft_and_empty_history_keys_are_handled() {
+    let (mut composer, _) = new_test_composer();
+    composer.handle_paste("draft".into());
+    composer.handle_paste(" sent".into());
+    assert!(matches!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::Submitted { text, .. } if text == "draft sent"
+    ));
+    for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+        assert_eq!(
+            composer.handle_key_event(KeyEvent::new(KeyCode::F(7), modifiers)),
+            (InputResult::None, true)
+        );
+        assert!(composer.is_empty());
+    }
+}
+
+#[test]
+fn deferred_command_preserves_undo_until_consumed() {
+    let (mut composer, _) = new_test_composer();
+    composer.handle_paste("/fork".to_string());
+    assert!(matches!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::Command(SlashCommand::Fork)
+    ));
+    assert_eq!(composer.current_text(), "/fork");
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert_eq!(composer.current_text(), "");
+    composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+    assert_eq!(composer.current_text(), "/fork");
+    composer.set_text_content(String::new(), Vec::new(), Vec::new());
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert!(composer.is_empty());
+}
+
+#[test]
+fn ordinary_undo_restores_complete_shell_draft_and_mention_targets() {
+    let (mut composer, _) = new_test_composer();
+    composer.set_text_content("!echo ".into(), Vec::new(), Vec::new());
+    composer.insert_selected_mention(5..5, "$tool", Some("skill://alpha"));
+    composer.set_remote_image_urls(vec!["https://example.test/image".into()]);
+    composer.attach_image(PathBuf::from("local.png"));
+    composer.handle_paste("x".repeat(LARGE_PASTE_CHAR_THRESHOLD + 1));
+    composer.set_current_cursor(2);
+    let draft = composer.snapshot_draft();
+    assert!(draft.is_bash_mode);
+    assert_eq!(draft.mention_bindings[0].path, "skill://alpha");
+    assert_eq!(draft.mention_ranges, vec![5..10]);
+    assert_eq!(draft.pending_pastes.len(), 1);
+    assert_eq!(draft.local_image_paths.len(), 1);
+    assert_eq!(draft.remote_image_urls.len(), 1);
+    composer.clear_for_ctrl_c();
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert_eq!(composer.snapshot_draft(), draft);
+    composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+    assert!(composer.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn undo_keeps_displayed_lines_and_paste_continuation_together() {
+    let (mut composer, _) = new_test_composer();
+    composer.handle_paste("prefix ".into());
+    keys(&mut composer, "日\u{3000}語");
+    tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+    assert!(composer.flush_paste_burst_if_due());
+    composer.handle_key_event(KeyCode::Enter.into());
+    composer.handle_key_event(KeyCode::Tab.into());
+    keys(&mut composer, "next");
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert_eq!(composer.current_text(), "prefix ");
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert!(composer.is_empty());
+    let redo = KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT);
+    composer.handle_key_event(redo);
+    composer.handle_key_event(redo);
+    assert_eq!(composer.current_text(), "prefix 日\u{3000}語\n\tnext");
+}
+
+#[test]
+fn disabling_ordinary_undo_discards_vim_redo_on_mode_change() {
+    let mut composer = vim_composer("abc");
+    composer.config.undo_enabled = false;
+    keys(&mut composer, "x");
+    keys(&mut composer, "u");
+    composer.set_vim_enabled(/*enabled*/ false);
+    keys(&mut composer, "z");
+    let answer = composer.current_text();
+    composer.set_vim_enabled(/*enabled*/ true);
+    ctrl_r(&mut composer);
+    assert_eq!(composer.current_text(), answer);
+}
+
+#[cfg(windows)]
+#[test]
+fn altgr_delete_word_is_an_undoable_deletion() {
+    let (mut composer, _) = new_test_composer();
+    composer.set_disable_paste_burst(/*disabled*/ true);
+    keys(&mut composer, "hello world");
+    composer.handle_key_event(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ));
+    assert_eq!(composer.current_text(), "hello ");
+    composer.handle_key_event(KeyCode::F(7).into());
+    assert_eq!(composer.current_text(), "hello world");
 }

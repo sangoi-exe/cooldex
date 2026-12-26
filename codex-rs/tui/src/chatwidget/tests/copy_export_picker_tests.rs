@@ -92,17 +92,19 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
             event,
-            AppEvent::ExportTranscript { .. } | AppEvent::OpenTranscriptExportFilePrompt
+            AppEvent::ExportTranscript { .. } | AppEvent::OpenTranscriptExportFilePrompt { .. }
         ))
     );
     chat.show_transcript_export_popup();
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     chat.handle_key_event(KeyEvent::from(KeyCode::F(/*n*/ 3)));
     assert!(
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|event| matches!(event, AppEvent::OpenTranscriptExportFilePrompt))
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::OpenTranscriptExportFilePrompt { loaded_only: false }
+        ))
     );
-    chat.show_transcript_export_file_prompt();
+    chat.show_transcript_export_file_prompt(/*loaded_only*/ false);
     chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
     assert!(chat.no_modal_or_popup_active());
     assert_eq!(chat.bottom_pane.composer_text(), "Keep this draft");
@@ -111,7 +113,7 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
             .all(|event| !matches!(event, AppEvent::ExportTranscript { .. }))
     );
 
-    chat.show_transcript_export_file_prompt();
+    chat.show_transcript_export_file_prompt(/*loaded_only*/ false);
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
     let filename = "reviews/日本語 - result.md";
@@ -120,6 +122,7 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
     let exported = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(path),
+            loaded_only: false,
         } => Some(path),
         _ => None,
     });

@@ -2373,6 +2373,76 @@ async fn slash_copy_reports_when_no_agent_response_exists() {
 }
 
 #[tokio::test]
+async fn slash_export_during_turn_offers_a_snapshot() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    chat.insert_str("/export");
+    chat.handle_key_event(KeyCode::Enter.into());
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(popup.contains("loaded messages only"), "{popup}");
+    assert!(chat.is_agent_turn_running());
+    complete_turn_with_message(&mut chat, "turn-1", /*message*/ None);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::ExportTranscript {
+                destination: crate::app_event::TranscriptExportDestination::Clipboard,
+                loaded_only: true,
+            }
+        ))
+    );
+}
+
+#[tokio::test]
+async fn pending_export_keeps_loaded_only_through_filename_prompt() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.input_queue.user_turn_pending_start = true;
+    chat.dispatch_command(SlashCommand::Export);
+    chat.input_queue.user_turn_pending_start = false;
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    let loaded_only = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::OpenTranscriptExportFilePrompt { loaded_only } => Some(loaded_only),
+            _ => None,
+        })
+        .expect("filename prompt");
+    assert!(loaded_only);
+    chat.show_transcript_export_file_prompt(loaded_only);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::ExportTranscript {
+                destination: crate::app_event::TranscriptExportDestination::File(_),
+                loaded_only: true,
+            }
+        ))
+    );
+}
+
+#[tokio::test]
+async fn slash_export_direct_filename_during_turn_requests_loaded_only() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    chat.insert_str("/export notes.md");
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::ExportTranscript {
+                destination: crate::app_event::TranscriptExportDestination::File(path),
+                loaded_only: true,
+            } if path == std::path::Path::new("notes.md")
+        ))
+    );
+}
+
+#[tokio::test]
 async fn slash_export_opens_destination_picker() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
@@ -2385,7 +2455,7 @@ async fn slash_export_opens_destination_picker() {
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("slash_export_destination_picker", popup);
-    chat.show_transcript_export_file_prompt();
+    chat.show_transcript_export_file_prompt(/*loaded_only*/ false);
     let popup = render_bottom_popup(&chat, /*width*/ 100);
     assert_chatwidget_snapshot!("slash_export_filename_prompt", popup);
 

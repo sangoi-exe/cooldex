@@ -340,6 +340,29 @@ fn rejects_windows_altgr_prefixes_outside_vim() {
 }
 
 #[test]
+fn composer_undo_defaults_yield_without_shadowing_vim_redo() {
+    let mut config = TuiKeymap::default();
+    config.global.leader = Some(binding("f7"));
+    config.composer.history_search_previous = Some(binding("alt-h"));
+    config.composer.redo = Some(binding("ctrl-r f6"));
+    let runtime = RuntimeKeymap::from_config(&config).unwrap();
+    let undo = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    let redo = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(!runtime.composer.undo.is_pressed(undo));
+    assert!(runtime.vim_normal.redo.is_pressed(redo));
+}
+
+#[test]
+fn popup_editor_enables_only_composer_edits_and_keeps_editor_actions() {
+    let contexts = KeymapContextSet::new(KeymapContext::Editor).with_composer_edits();
+    let undo = keymap_action_id("composer", "undo").unwrap();
+    assert!(contexts.contains_action(undo));
+    assert!(contexts.contains_action(keymap_action_id("editor", "yank").unwrap()));
+    assert!(!contexts.contains_action(keymap_action_id("composer", "submit").unwrap()));
+    assert!(!contexts.without_composer_edits().contains_action(undo));
+}
+
+#[test]
 fn dispatch_tokens_are_unique_and_cover_the_action_inventory() {
     let mut tokens = HashSet::new();
     let actions = keymap_action_ids().collect::<Vec<_>>();

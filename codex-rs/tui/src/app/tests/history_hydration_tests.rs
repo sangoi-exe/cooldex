@@ -38,6 +38,7 @@ use tokio::net::TcpListener;
 // Merge-safety anchor: a persisted export must finish paging without substituting the visible excerpt or a legacy read.
 #[derive(Clone, Copy)]
 enum ExportPages {
+    TurnStarted,
     ItemCycle,
     RepeatedTurn,
     Orphan,
@@ -79,6 +80,7 @@ async fn export_with_pages(pages: ExportPages, path: PathBuf) -> Result<Result<(
             json!({"turnId": turn_id, "item": item, "startedAtMs": null, "completedAtMs": null})
         };
         serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+            assert!(!matches!(pages, ExportPages::TurnStarted), "a stale complete export must not request history");
             let params = request.params.unwrap_or_default();
             assert!(params["historyWindow"].is_null());
             let response = match (request.method.as_str(), params["cursor"].as_str()) {
@@ -125,16 +127,35 @@ async fn export_with_pages(pages: ExportPages, path: PathBuf) -> Result<Result<(
         crate::app_server_session::ThreadParamsMode::Remote,
     );
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    if matches!(pages, ExportPages::TurnStarted) {
+        app.chat_widget.handle_server_notification(
+            turn_started_notification(id, "new"),
+            /*replay_kind*/ None,
+        );
+    }
     let result = app
         .export_transcript(
             &mut tui,
             &mut session,
             TranscriptExportDestination::File(path),
+            /*loaded_only*/ false,
         )
         .await;
     session.shutdown().await?;
     server.await??;
     Ok(result)
+}
+
+#[tokio::test]
+async fn complete_export_refuses_a_new_turn_before_hydration() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("conversation.md");
+    let error = export_with_pages(ExportPages::TurnStarted, path.clone())
+        .await?
+        .unwrap_err();
+    assert!(error.contains("A turn started"), "{error}");
+    assert!(!path.try_exists()?);
+    Ok(())
 }
 
 #[tokio::test]

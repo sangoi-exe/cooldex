@@ -1551,6 +1551,16 @@ impl App {
         if let Some(explicit_reviewer) = self.selected_server_reviewer() {
             self.adopt_server_reviewer(explicit_reviewer);
         }
+        // Restore before replay so a committed reply or a terminal turn can settle the original question.
+        let questions = self
+            .agents_overview
+            .input_states
+            .get_mut(&thread_id)
+            .and_then(|input| input.questions.take())
+            .or_else(|| self.agents_overview.detached_answers.remove(&thread_id));
+        if questions.is_some() {
+            self.chat_widget.restore_question_state(questions);
+        }
         let should_buffer_initial_replay = !turns.is_empty();
         let replayed_final_items = realtime_delivery::completed_agent_items_from_turns(&turns);
         let replayed_voice_texts = realtime_delivery::replayed_voice_texts_from_turns(&turns);
@@ -1833,12 +1843,16 @@ impl App {
             .is_some_and(|session| session.collaboration_mode.is_some());
         // Merge-safety anchor: replay restores the retained session without retired Plan reasoning settings.
         if let Some(session) = snapshot.session {
+            let thread_id = session.thread_id;
             if self.side_threads.contains_key(&session.thread_id) {
                 self.chat_widget.handle_side_thread_session(session);
             } else if suppress_replay_notices {
                 self.chat_widget.handle_thread_session_quiet(session);
             } else {
                 self.chat_widget.handle_thread_session(session);
+            }
+            if let Some(drafts) = self.agents_overview.detached_answers.remove(&thread_id) {
+                self.chat_widget.restore_question_state(Some(drafts));
             }
         }
         let retained_assistant_captions =
@@ -1873,7 +1887,7 @@ impl App {
                 }
             })
             .collect::<Vec<_>>();
-        let recovered_input = snapshot
+        let mut recovered_input = snapshot
             .input_state
             .as_ref()
             .is_some_and(|input| {
@@ -1881,6 +1895,11 @@ impl App {
             })
             .then(|| snapshot.input_state.take())
             .flatten();
+        // Only the queue waits for delivery reconciliation. Buffered turn ends and remote replies must see their question drafts.
+        if let Some(input) = &mut recovered_input {
+            self.chat_widget
+                .restore_question_state(input.questions.take());
+        }
         self.chat_widget.restore_thread_input_state(
             snapshot.input_state,
             ThreadInputStateRestoreMode {

@@ -1082,6 +1082,7 @@ See the Codex keymap documentation for supported actions and examples."
             enhanced_keys_supported,
             keymap: runtime_keymap,
             key_chord_matcher: KeyChordMatcher::default(),
+            navigation: Default::default(),
             routed_key_activation: None,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
@@ -1384,6 +1385,15 @@ See the Codex keymap documentation for supported actions and examples."
             loop {
                 let displayed_session = backends.displayed;
                 let displayed_owner = backends.displayed_owner();
+                // Merge-safety anchor: inline history follows the selected backend, not a picker or overlay.
+                app.record_conversation(displayed_owner);
+                if let Some(direction) = app.navigation.pending.take() {
+                    match Box::pin(app.navigate_views(tui, &mut backends, direction)).await {
+                        Ok(AppRunControl::Continue) => continue,
+                        Ok(AppRunControl::Exit(reason)) => break Ok(reason),
+                        Err(error) => break Err(error),
+                    }
+                }
                 let multi_backend = app.config.features.enabled(Feature::TuiMultiBackend);
                 let next_backend = if multi_backend && app.can_cycle_conversation_backend() {
                     backends.next_listening_backend(displayed_owner)

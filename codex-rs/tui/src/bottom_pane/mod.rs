@@ -896,15 +896,17 @@ impl BottomPane {
         }
         let records_composer_activity =
             matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                && !key_hint::has_ctrl_or_alt(key_event.modifiers)
-                && matches!(
-                    key_event.code,
-                    KeyCode::Char(_)
-                        | KeyCode::Backspace
-                        | KeyCode::Delete
-                        | KeyCode::Enter
-                        | KeyCode::Tab
-                );
+                && (self.keymap.composer.undo.is_pressed(key_event)
+                    || self.keymap.composer.redo.is_pressed(key_event)
+                    || (!key_hint::has_ctrl_or_alt(key_event.modifiers)
+                        && matches!(
+                            key_event.code,
+                            KeyCode::Char(_)
+                                | KeyCode::Backspace
+                                | KeyCode::Delete
+                                | KeyCode::Enter
+                                | KeyCode::Tab
+                        )));
         if self.warnings_active() {
             if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 self.record_composer_activity_at(Instant::now());
@@ -1875,9 +1877,7 @@ impl BottomPane {
     }
 
     pub(crate) fn terminal_title_requires_action(&self) -> bool {
-        self.questions
-            .as_ref()
-            .is_some_and(|q| q.unanswered_count() > 0)
+        self.questions.as_ref().is_some_and(|q| q.live_count() > 0)
             || self
                 .active_view()
                 .is_some_and(bottom_pane_view::BottomPaneView::terminal_title_requires_action)
@@ -1901,7 +1901,7 @@ impl BottomPane {
                     && self
                         .questions
                         .as_ref()
-                        .is_some_and(|questions| questions.unanswered_count() > 0))
+                        .is_some_and(|questions| questions.live_count() > 0))
                 .then_some(ProgramStatusKind::Question)
             })
     }
@@ -2703,6 +2703,19 @@ mod tests {
 
     pub(super) fn test_pane(app_event_tx: AppEventSender) -> BottomPane {
         test_pane_with_disable_paste_burst(app_event_tx, /*disable_paste_burst*/ false)
+    }
+
+    #[test]
+    fn clipboard_image_undo_preserves_buffered_typing() {
+        let (tx, _) = unbounded_channel();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        pane.composer.handle_key_event(KeyCode::Char('a').into());
+        pane.prepare_composer_clipboard_paste();
+        pane.attach_image(std::path::PathBuf::from("example.png"));
+        pane.handle_key_event(KeyCode::F(7).into());
+        assert_eq!(pane.composer.current_text(), "a");
+        assert!(pane.composer.local_image_paths().is_empty());
+        assert!(pane.last_composer_activity_at.is_some());
     }
 
     fn test_pane_with_disable_paste_burst(

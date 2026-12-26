@@ -54,10 +54,30 @@ const TRANSCRIPT_ACTIONS: u32 = 1 << 20;
 const BACKEND_CYCLING: u32 = 1 << 21;
 const OPEN_AGENTS_DISABLED: u32 = 1 << 24;
 const ACTIVITY_DISABLED: u32 = 1 << 25;
+const COMPOSER_EDITS: u32 = 1 << 26;
+const COMPOSER_EDITS_DISABLED: u32 = 1 << 27;
+const VIEW_NAVIGATION: u32 = 1 << 28;
 
 const TRANSCRIPT_BROWSING: u32 = 1 << 14;
 
 impl KeymapContextSet {
+    // Merge-safety anchor: popup editors can accept draft edits without enabling submission or history.
+    pub(crate) const fn with_composer_edits(self) -> Self {
+        Self((self.0 & !COMPOSER_EDITS_DISABLED) | COMPOSER_EDITS)
+    }
+
+    pub(crate) const fn without_composer_edits(self) -> Self {
+        Self((self.0 & !COMPOSER_EDITS) | COMPOSER_EDITS_DISABLED)
+    }
+
+    pub(crate) const fn with_view_navigation(self) -> Self {
+        Self(self.0 | VIEW_NAVIGATION)
+    }
+
+    pub(crate) const fn allows_view_navigation(self) -> bool {
+        self.0 & VIEW_NAVIGATION != 0
+    }
+
     pub(crate) const fn new(context: KeymapContext) -> Self {
         Self(context_bit(context))
     }
@@ -156,6 +176,15 @@ impl KeymapContextSet {
 
     /// Whether this input path can dispatch the action, including focus-specific exclusions.
     pub(crate) fn contains_action(self, action: KeymapActionId) -> bool {
+        if action.is_view_navigation() {
+            return self.allows_view_navigation();
+        }
+        if action.is_composer_edit() {
+            return self.0 & COMPOSER_EDITS != 0
+                || self.0 & COMPOSER_EDITS_DISABLED == 0
+                    && self.contains(KeymapContext::Composer)
+                    && self.contains(KeymapContext::Editor);
+        }
         if self.0 & ACTIVITY_DISABLED != 0
             && action.context == KeymapContext::Global
             && action.action == "focus_activity"

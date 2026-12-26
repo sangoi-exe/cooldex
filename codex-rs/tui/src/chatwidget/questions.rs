@@ -6,23 +6,51 @@ use crate::bottom_pane::QuestionSubmission;
 use codex_protocol::items::AsyncUserInputQuestion;
 
 impl ChatWidget {
-    pub(super) fn take_question_drafts(&mut self) -> Option<Vec<String>> {
+    pub(crate) fn restore_question_state(
+        &mut self,
+        questions: Option<crate::bottom_pane::QuestionState>,
+    ) {
+        if !self.has_misalignment_policy_violation() {
+            self.bottom_pane.restore_questions(questions);
+            self.clear_resolved_question_notification();
+        }
+    }
+
+    pub(super) fn retire_questions(&mut self, turn_id: Option<&str>) {
+        if let Some(questions) = &mut self.bottom_pane.questions
+            && questions.retire(turn_id)
+        {
+            self.clear_resolved_question_notification();
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn clear_resolved_question_notification(&mut self) {
         if matches!(
             self.pending_notification,
             Some(Notification::AsyncQuestion { .. })
-        ) {
+        ) && self
+            .bottom_pane
+            .questions
+            .as_ref()
+            .is_none_or(|q| q.live_count() == 0)
+        {
             self.pending_notification = None;
         }
-        self.bottom_pane.take_question_drafts()
     }
 
     pub(super) fn add_async_questions(
         &mut self,
+        turn_id: &str,
         message_id: &str,
         questions: &[AsyncUserInputQuestion],
     ) {
+        if self.has_misalignment_policy_violation() {
+            return;
+        }
         let previous_count = self.bottom_pane.question_editor().unanswered_count();
-        self.bottom_pane.push_async_questions(message_id, questions);
+        self.bottom_pane
+            .push_async_questions(turn_id, message_id, questions);
         let added_count = self.bottom_pane.question_editor().unanswered_count() - previous_count;
         if added_count > 0 {
             let title = match questions {
@@ -171,6 +199,7 @@ impl ChatWidget {
                 }
             }
         }
+        self.clear_resolved_question_notification();
         self.request_redraw();
         true
     }

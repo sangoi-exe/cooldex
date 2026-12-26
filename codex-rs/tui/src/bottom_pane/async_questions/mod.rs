@@ -1,6 +1,6 @@
 //! Inline editing for asynchronous questions. Legacy request_user_input keeps its own overlay.
 //! Local submissions and committed desktop replies remove questions; arrival never steals focus.
-//! Live turn completion recovers unsent typed drafts before removing pending questions.
+//! When a request ends, its typed answer stays editable without blocking the thread.
 
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::CancellationEvent;
@@ -39,6 +39,8 @@ pub(super) const DESIRED_SPACERS_BETWEEN_SECTIONS: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 struct PendingQuestion {
+    // None marks a retained answer, not a request for attention.
+    turn_id: Option<String>,
     message_id: String,
     question_id: String,
     question: AsyncUserInputQuestion,
@@ -126,7 +128,11 @@ impl AsyncQuestions {
     pub(super) fn progress_prefix_text(&self) -> String {
         let current = self.state.current_idx + 1;
         let total = self.unanswered_count();
-        format!("{current} of {total}")
+        if self.showing_retained_draft() {
+            format!("Draft · {current} of {total}")
+        } else {
+            format!("{current} of {total}")
+        }
     }
 
     fn options(&self) -> &[String] {
@@ -257,6 +263,22 @@ impl AsyncQuestions {
             "Type your answer"
         };
         self.composer.set_placeholder_text(text.to_string());
+    }
+
+    fn showing_retained_draft(&self) -> bool {
+        self.current_answer().is_some_and(|q| q.turn_id.is_none())
+    }
+
+    fn show_progress(&self) -> bool {
+        self.unanswered_count() > 1 || self.showing_retained_draft()
+    }
+
+    pub(crate) fn live_count(&self) -> usize {
+        self.state
+            .pending
+            .iter()
+            .filter(|q| q.turn_id.is_some())
+            .count()
     }
 
     pub(crate) fn unanswered_count(&self) -> usize {

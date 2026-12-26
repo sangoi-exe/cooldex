@@ -11,7 +11,7 @@ fn questions_flush_buffered_typing_and_record_activity() {
         title: "Which way?".into(),
         options: None,
     }];
-    pane.push_async_questions("message", &questions);
+    pane.push_async_questions("turn", "message", &questions);
     pane.questions
         .as_mut()
         .unwrap()
@@ -33,7 +33,7 @@ fn questions_flush_buffered_typing_and_record_activity() {
         .as_mut()
         .unwrap()
         .set_expanded(/*expanded*/ false);
-    pane.push_async_questions("next", &questions);
+    pane.push_async_questions("turn", "next", &questions);
     let now = Instant::now() + Duration::from_secs(15);
     insta::assert_snapshot!(
         "question_collapsed_countdown",
@@ -47,6 +47,6 @@ fn questions_flush_buffered_typing_and_record_activity() {
     let editor = pane.questions.as_mut().unwrap();
     assert!(editor.countdown(now + Duration::from_secs(30)).is_none());
     editor.set_expanded(/*expanded*/ true);
-    editor.append("while-open", &questions);
+    editor.append("turn", "while-open", &questions);
     assert!(editor.countdown(now).is_none());
 }

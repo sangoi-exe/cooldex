@@ -927,6 +927,12 @@ impl ChatWidget {
 }
 
 impl ThreadInputState {
+    // Merge-safety anchor: fork handoffs can carry local prompt input, never the original thread's question identities.
+    pub(crate) fn for_fork(mut self) -> Self {
+        self.questions = None;
+        self
+    }
+
     pub(crate) fn hold_picker_input(&mut self, origin: PickerInputOrigin, release_initial: bool) {
         self.picker_input_release = hold_picker_input(
             origin,

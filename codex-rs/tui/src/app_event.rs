@@ -524,7 +524,9 @@ pub(crate) enum AppEvent {
     },
 
     /// Open the filename prompt for an on-demand Markdown transcript export.
-    OpenTranscriptExportFilePrompt,
+    OpenTranscriptExportFilePrompt {
+        loaded_only: bool,
+    },
     /// Open retained warnings without changing the draft or transcript position.
     OpenWarnings,
     /// Copy a diagnostic and acknowledge in the footer, without appending history.
@@ -536,9 +538,10 @@ pub(crate) enum AppEvent {
         kept: Vec<crate::history_cell::WarningEntry>,
     },
 
-    /// Export all current-thread history to the selected destination.
+    /// Keep the scope chosen at dispatch even if the turn changes before selection.
     ExportTranscript {
         destination: TranscriptExportDestination,
+        loaded_only: bool,
     },
 
     /// Copy text through the session clipboard worker.

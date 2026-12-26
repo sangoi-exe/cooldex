@@ -42,6 +42,9 @@ impl ChatComposer {
         self.attachments.clear_remote_image_selection();
         self.popups.active = ActivePopup::None;
         self.set_disable_paste_burst(/*disabled*/ true);
+        let history_handled = !matches!(key.code, KeyCode::Enter | KeyCode::Tab)
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            && self.handle_edit_history_key(key);
         // Expand in reverse order so remaining ranges stay valid. Textarea replacement
         // preserves the cursor and other elements, including images and mentions.
         let pending_pastes = std::mem::take(&mut self.draft.pending_pastes);
@@ -55,6 +58,10 @@ impl ChatComposer {
                         .replace_range(element.byte_range.start..element.byte_range.end, text);
                 }
             }
+        }
+        if history_handled {
+            self.popups.active = ActivePopup::None;
+            return InputResult::None;
         }
         if pending_pastes.is_empty()
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -70,10 +77,12 @@ impl ChatComposer {
                 if matches!(command, SlashCommand::Warnings | SlashCommand::Config | SlashCommand::Quit | SlashCommand::Exit)
                     || mode == RestrictedInputMode::UnavailableThread && command.available_when_thread_unavailable())
             {
-                return self
+                let result = self
                     .try_dispatch_bare_slash_command()
                     .or_else(|| self.try_dispatch_slash_command_with_args())
                     .unwrap_or(InputResult::None);
+                self.finish_dispatched_edit(&result);
+                return result;
             }
         }
 
@@ -88,7 +97,11 @@ impl ChatComposer {
             } else {
                 self.before_sparkle_editor_key(key)
             };
+            self.begin_composer_key_edit(key);
             let (result, _) = self.handle_input_basic(key);
+            if !self.draft.textarea.is_vim_enabled() {
+                self.finish_edit();
+            }
             self.after_sparkle_key(before, &result);
         }
         InputResult::None

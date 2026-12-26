@@ -5,10 +5,12 @@ use super::*;
 impl BottomPane {
     pub(crate) fn push_async_questions(
         &mut self,
+        turn_id: &str,
         message_id: &str,
         questions: &[codex_protocol::items::AsyncUserInputQuestion],
     ) {
-        self.question_editor().append(message_id, questions);
+        self.question_editor()
+            .append(turn_id, message_id, questions);
         self.schedule_active_view_frame();
         self.request_redraw();
     }
@@ -41,51 +43,40 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    /// Capture answers and settle the main draft before turn finalization can restore input.
-    pub(crate) fn take_question_drafts(&mut self) -> Option<Vec<String>> {
-        let questions = self.questions.as_mut()?;
-        // The question editor closes at turn end; recover its typed answer, not a history preview.
-        questions.composer.cancel_history_search();
-        let drafts = questions.take_pending_drafts();
-        if !drafts.is_empty() && !self.composer.history_search_active() {
-            self.composer.flush_pending_input();
-        }
-        Some(drafts)
-    }
-
-    /// Append recovered answers after turn finalization, retaining existing composer elements.
-    pub(crate) fn append_question_drafts(&mut self, drafts: &[String]) {
-        if drafts.is_empty() {
-            return;
-        }
-        self.composer
-            .edit_stored_draft(|composer| composer.append_recovered_drafts(&drafts.join("\n\n")));
-        self.request_redraw();
-    }
-
     pub(super) fn question_summary(&self, now: Instant) -> Option<Vec<Line<'static>>> {
         let questions = self
             .questions
             .as_ref()
             .filter(|q| !q.expanded && q.unanswered_count() > 0)?;
-        let count = questions.unanswered_count();
+        let count = questions.live_count();
+        let drafts = questions.unanswered_count() - count;
+        let mut labels = Vec::new();
+        if count > 0 {
+            labels.push(format!(
+                "{count} question{}",
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        if drafts > 0 {
+            labels.push(format!(
+                "{drafts} answer draft{}",
+                if drafts == 1 { "" } else { "s" }
+            ));
+        }
         let countdown = questions
             .countdown(now)
             .map(|text| format!(" · {text}"))
             .unwrap_or_default();
         let mut lines = vec![Line::from(vec![
             "  ? ".dim(),
-            Span::styled(
-                format!("{count} question{}", if count == 1 { "" } else { "s" }),
-                crate::style::accent_style(),
-            )
-            .bold(),
+            Span::styled(labels.join(" · "), crate::style::accent_style()).bold(),
             countdown.dim(),
         ])];
         if let Some(binding) = self.pending_input_preview.edit_binding {
             let mut hint = Line::from("    ");
             hint.spans.extend(binding.spans());
-            hint.spans.push(" to answer".dim());
+            hint.spans
+                .push(if count == 0 { " to edit" } else { " to answer" }.dim());
             lines.push(hint);
         }
         Some(lines)

@@ -7,6 +7,86 @@ use serde_json::Value;
 use serde_json::json;
 
 #[test]
+fn view_navigation_respects_direct_transcript_jumps() {
+    for (action, key) in [("back", "ctrl-home"), ("forward", "alt->")] {
+        let config = serde_json::from_value(json!({"global": {action: key}})).unwrap();
+        let error = RuntimeKeymap::from_config(&config).unwrap_err();
+        assert!(
+            error.contains(&format!("tui.keymap.global.{action}")),
+            "{error}"
+        );
+        assert!(error.contains("reserved for transcript jumps"), "{error}");
+    }
+}
+
+#[test]
+fn view_navigation_yields_to_existing_keys_and_chord_prefixes() {
+    use crate::key_hint;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
+    let right = key_hint::KeyBinding::new(KeyCode::Right, KeyModifiers::ALT | KeyModifiers::SHIFT);
+    for (context, action) in [
+        ("global", "copy"),
+        ("editor", "move_line_start"),
+        ("agents", "search"),
+        ("list", "move_down"),
+    ] {
+        let config =
+            serde_json::from_value(json!({context: {action: ["alt-shift-left", "alt-l x"]}}))
+                .unwrap();
+        let runtime = RuntimeKeymap::from_config(&config).unwrap();
+        assert_eq!(runtime.app.back, vec![key_hint::alt(KeyCode::Char('h'))]);
+        assert_eq!(runtime.app.forward, [right]);
+    }
+}
+
+#[test]
+fn composer_edit_defaults_yield_per_key_and_respect_unbinding() {
+    use crate::key_hint;
+    use crossterm::event::KeyCode;
+
+    let shortcut = if cfg!(windows) { "ctrl-z" } else { "alt-z" };
+    let config = serde_json::from_value(json!({
+        "global": {"copy": format!("{shortcut} x")},
+        "composer": {"redo": []}
+    }))
+    .unwrap();
+    let runtime = RuntimeKeymap::from_config(&config).unwrap();
+    assert!(
+        runtime
+            .composer
+            .undo
+            .contains(&key_hint::plain(KeyCode::F(7)))
+    );
+    assert!(
+        !runtime
+            .composer
+            .undo
+            .contains(&super::parse_keybinding(shortcut).unwrap())
+    );
+    assert!(runtime.composer.redo.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn navigation_and_composer_edits_reserve_suspend() {
+    for (context, action) in [
+        ("global", "back"),
+        ("global", "forward"),
+        ("composer", "undo"),
+        ("composer", "redo"),
+    ] {
+        let config = serde_json::from_value(json!({context: {action: "ctrl-z"}})).unwrap();
+        let error = RuntimeKeymap::from_config(&config).unwrap_err();
+        assert_eq!(
+            error,
+            format!("tui.keymap.{context}.{action}: ctrl-z is reserved for suspend")
+        );
+    }
+}
+
+#[test]
 fn conflicting_contexts_report_the_first_conflict_in_validation_order() {
     let contexts = [
         ("editor", "insert_newline", "yank"),

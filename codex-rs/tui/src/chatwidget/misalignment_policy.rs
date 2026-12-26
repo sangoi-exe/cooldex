@@ -107,6 +107,8 @@ impl ChatWidget {
             retired_voice,
         });
         self.input_queue.clear();
+        self.bottom_pane.clear_pending_questions();
+        self.clear_resolved_question_notification();
         self.finalize_turn();
         self.refresh_pending_input_preview();
         self.bottom_pane.drain_pending_submission_state();

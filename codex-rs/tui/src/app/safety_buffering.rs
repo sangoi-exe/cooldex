@@ -223,6 +223,7 @@ impl App {
             }
         };
         let retry_thread_id = started.session.thread_id;
+        let input_state = input_state.map(ThreadInputState::for_fork);
         *approval_policy = started.session.approval_policy;
         *approvals_reviewer = Some(started.session.approvals_reviewer);
         *active_permission_profile = started.session.active_permission_profile.clone();

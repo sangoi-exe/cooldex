@@ -1160,6 +1160,35 @@ async fn legacy_terminal_preserves_default_and_configured_editor_alt_bindings() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn legacy_vim_recovers_implicit_navigation_but_not_explicit_back() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    let id = ThreadId::new();
+    app.primary_thread_id = Some(id);
+    app.active_thread_id = Some(id);
+    app.chat_widget.toggle_vim_mode_and_notify();
+    app.chat_widget.insert_str("abc");
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('i').into()).await?;
+    let back = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+    let forward = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
+    assert!(app.should_recover_vim_insert_escape(back));
+    assert!(app.should_recover_vim_insert_escape(forward));
+    let config: TuiKeymap = toml::from_str("[global]\nback = 'alt-h'")?;
+    app.keymap = RuntimeKeymap::from_config(&config).expect("explicit back");
+    app.local_settings.tui.keymap = config.clone();
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    assert!(!app.should_recover_vim_insert_escape(back));
+    assert!(app.should_recover_vim_insert_escape(forward));
+    press(&mut app, &mut tui, &mut server, back).await?;
+    assert_eq!(
+        app.navigation.pending,
+        Some(crate::app::view_navigation::Direction::Back)
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn legacy_terminal_preserves_active_global_alt_shortcuts() -> Result<()> {
     let (mut app, mut tui, mut app_server) = chord_app().await?;
     app.chat_widget.toggle_vim_mode_and_notify();

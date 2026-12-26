@@ -524,11 +524,11 @@ impl App {
                 let result = tui.copy_transcript_selection(&text, crate::clipboard_copy::CopyFormat::PlainText);
                 self.chat_widget.show_selection_copy_result(result);
             }
-            AppEvent::OpenTranscriptExportFilePrompt => {
-                self.chat_widget.show_transcript_export_file_prompt();
+            AppEvent::OpenTranscriptExportFilePrompt { loaded_only } => {
+                self.chat_widget.show_transcript_export_file_prompt(loaded_only);
             }
-            AppEvent::ExportTranscript { destination } => {
-                if let Err(error) = self.export_transcript(tui, app_server, destination).await {
+            AppEvent::ExportTranscript { destination, loaded_only } => {
+                if let Err(error) = self.export_transcript(tui, app_server, destination, loaded_only).await {
                     self.chat_widget
                         .add_error_message(format!("Export failed: {error}"));
                 }
@@ -649,7 +649,8 @@ impl App {
                             let trust_cwd = forked.session.cwd.to_path_buf();
                             let retained_input = from_locked_thread
                                 .then(|| self.chat_widget.capture_thread_input_state())
-                                .flatten();
+                                .flatten()
+                                .map(ThreadInputState::for_fork);
                             let name_error = if let Some(name) = name {
                                 match app_server
                                     .thread_set_name(forked.session.thread_id, name.clone())

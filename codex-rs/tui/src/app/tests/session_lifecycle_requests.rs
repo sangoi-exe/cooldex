@@ -3090,6 +3090,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
         &mut app_server,
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(export_path.clone()),
+            loaded_only: false,
         },
     ))
     .await?;
@@ -3245,6 +3246,7 @@ async fn persisted_export_keeps_task_link_markdown_while_display_decodes_it() ->
         &mut server,
         AppEvent::ExportTranscript {
             destination: TranscriptExportDestination::File(export_path.clone()),
+            loaded_only: false,
         },
     ))
     .await?;

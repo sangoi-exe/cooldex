@@ -237,6 +237,7 @@ mod misalignment_policy;
 mod model_defaults;
 mod new_session;
 mod quick_dials;
+mod view_navigation;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod viewers;
 #[cfg(target_os = "linux")]
@@ -556,6 +557,7 @@ pub(crate) struct App {
     pub(crate) enhanced_keys_supported: bool,
     pub(crate) keymap: RuntimeKeymap,
     pub(crate) key_chord_matcher: KeyChordMatcher,
+    navigation: view_navigation::Navigation,
     routed_key_activation: Option<KeyBinding>,
 
     /// The foreground loop owns stream pacing; stopped animations have no timer.
@@ -941,6 +943,9 @@ impl App {
         }
 
         let event = if let TuiEvent::Key(mut key_event) = event {
+            if self.navigation.consume_activation(key_event) {
+                return Ok(AppRunControl::Continue);
+            }
             let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
             if self.should_recover_vim_insert_escape(key_event) {
                 // Restore both strokes before chords or global shortcuts can consume them.

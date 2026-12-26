@@ -850,6 +850,7 @@ impl ChatWidget {
             SlashCommand::Export => {
                 self.set_queue_autosend_suppressed(/*suppressed*/ true);
                 self.app_event_tx.send(AppEvent::ExportTranscript {
+                    loaded_only: self.is_user_turn_pending_or_running(),
                     destination: crate::app_event::TranscriptExportDestination::File(
                         PathBuf::from(trimmed),
                     ),

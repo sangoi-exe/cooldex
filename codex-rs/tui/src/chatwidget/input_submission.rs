@@ -236,7 +236,7 @@ impl ChatWidget {
                 .insert(queue_index, history_record);
             self.refresh_pending_input_preview();
             if model_prompt {
-                self.bottom_pane.clear_pending_questions();
+                self.retire_questions(/*turn_id*/ None);
             }
             return (true, None);
         }
@@ -260,7 +260,7 @@ impl ChatWidget {
                 .push_front(history_record);
             self.refresh_pending_input_preview();
             if model_prompt {
-                self.bottom_pane.clear_pending_questions();
+                self.retire_questions(/*turn_id*/ None);
             }
             return (true, None);
         }
@@ -597,7 +597,7 @@ impl ChatWidget {
             }
         }
         if source != UserMessageSource::QuestionAnswer {
-            self.bottom_pane.clear_pending_questions();
+            self.retire_questions(/*turn_id*/ None);
         }
         self.dismiss_backend_banner_for_new_turn();
         self.note_realtime_typed_input(&submitted_message.text);

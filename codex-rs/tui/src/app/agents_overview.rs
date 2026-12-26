@@ -75,6 +75,8 @@ pub(super) struct AgentsOverviewState {
     /// Keep new tasks subscribed and reusable until a first turn makes them resumable.
     pub(super) blank_sessions: HashMap<ThreadId, crate::app_server_session::AppServerStartedThread>,
     pub(super) input_states: HashMap<ThreadId, ThreadInputState>,
+    /// A discarded channel without a saved input record can still own typed answers.
+    pub(super) detached_answers: HashMap<ThreadId, crate::bottom_pane::QuestionState>,
     pub(super) new_session_draft: Option<Box<StartupDraftPump>>,
     pub(super) dispatched_requests: HashMap<ThreadId, Vec<BufferedServerRequest>>,
 }
@@ -429,6 +431,8 @@ impl App {
         }
         let is_new_session = started.is_some();
         if self.current_displayed_thread_id() == Some(root_thread_id)
+            // Merge-safety anchor: history can reopen a focused child as a standalone task.
+            && !self.navigation.reopening_root(root_thread_id)
             && (!self.thread_unavailable(root_thread_id)
                 || self.chat_widget.is_external_writer_view())
         {
@@ -955,7 +959,7 @@ impl App {
             self.chat_widget
                 .set_queue_autosend_suppressed(/*suppressed*/ true);
         }
-        if !preserve_in_flight_turn {
+        if !preserve_in_flight_turn && !self.navigation.intermediate_parent(thread_id) {
             self.chat_widget.maybe_send_next_queued_input();
         }
     }

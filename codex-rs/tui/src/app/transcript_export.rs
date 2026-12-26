@@ -1,4 +1,4 @@
-//! Complete, Markdown-preserving conversation exports.
+//! Markdown exports of complete conversations or explicitly loaded-only snapshots.
 
 use std::io::Write;
 use std::path::Path;
@@ -32,6 +32,7 @@ impl App {
         tui: &mut crate::tui::Tui,
         app_server: &mut AppServerSession,
         destination: TranscriptExportDestination,
+        loaded_only: bool,
     ) -> Result<(), String> {
         let thread_id = self
             .chat_widget
@@ -42,14 +43,24 @@ impl App {
         } else {
             RawReasoningVisibility::Hidden
         };
-        let cells = load_export_transcript(
-            app_server,
-            thread_id,
-            visibility,
-            Some(&self.config),
-            self.transcript_cells.clone(),
-        )
-        .await?;
+        if !loaded_only && self.chat_widget.is_user_turn_pending_or_running() {
+            return Err(
+                "A turn started. Wait for it to finish to export the full conversation.".into(),
+            );
+        }
+        let cells = if loaded_only {
+            self.chat_widget
+                .live_export_snapshot(&self.transcript_cells)
+        } else {
+            load_export_transcript(
+                app_server,
+                thread_id,
+                visibility,
+                Some(&self.config),
+                self.transcript_cells.clone(),
+            )
+            .await?
+        };
         let markdown = render_markdown_transcript(&cells)?;
         match destination {
             TranscriptExportDestination::Clipboard => {
@@ -57,7 +68,11 @@ impl App {
                     &markdown,
                     crate::clipboard_copy::CopyFormat::PlainText,
                 );
-                self.chat_widget.show_copy_result("conversation", result);
+                if loaded_only {
+                    self.chat_widget.show_selection_copy_result(result);
+                } else {
+                    self.chat_widget.show_copy_result("conversation", result);
+                }
             }
             TranscriptExportDestination::File(path) => {
                 let cwd = if self.app_server_target.uses_remote_workspace() {
@@ -66,8 +81,13 @@ impl App {
                     self.chat_widget.config_ref().cwd.as_path()
                 };
                 let path = write_transcript(cwd, &path, &markdown)?;
+                let what = if loaded_only {
+                    "loaded messages only"
+                } else {
+                    "conversation"
+                };
                 self.chat_widget.add_info_message(
-                    format!("Saved conversation to {}", path.display()),
+                    format!("Saved {what} to {}", path.display()),
                     /*hint*/ None,
                 );
             }
@@ -254,6 +274,7 @@ fn render_markdown_transcript(cells: &[Arc<dyn HistoryCell>]) -> Result<String, 
                     let text = line.to_string();
                     [
                         "• Saved conversation to ",
+                        "• Saved loaded messages only to ",
                         "• Copied conversation to clipboard",
                         "• Copy unconfirmed; /export saves chat",
                         "■ Export failed: ",

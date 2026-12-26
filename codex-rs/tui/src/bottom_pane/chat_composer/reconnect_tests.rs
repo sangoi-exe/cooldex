@@ -248,6 +248,19 @@ fn restricted_input_preserves_blocked_drafts_and_attachments() {
 }
 
 #[test]
+fn disconnected_edit_invalidates_ordinary_redo() {
+    let (mut composer, _) = new_test_composer();
+    composer.set_disable_paste_burst(/*disabled*/ true);
+    composer.handle_key_event(KeyCode::Char('a').into());
+    let undo = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    composer.handle_restricted_key(undo, RestrictedInputMode::Disconnected);
+    assert_eq!(composer.current_text(), "");
+    composer.handle_restricted_key(KeyCode::Char('b').into(), RestrictedInputMode::Disconnected);
+    composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+    assert_eq!(composer.current_text(), "b");
+}
+
+#[test]
 fn unavailable_thread_expands_pasted_commands_without_dispatching() {
     let (mut composer, _) = new_test_composer();
     let text = format!("/clear {}", "x".repeat(LARGE_PASTE_CHAR_THRESHOLD + 1));

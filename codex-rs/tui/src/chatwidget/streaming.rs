@@ -335,7 +335,7 @@ impl ChatWidget {
         from_replay: bool,
     ) {
         if !from_replay && let Some(questions) = &item.questions {
-            self.add_async_questions(&item.id, questions);
+            self.add_async_questions(turn_id, &item.id, questions);
         }
         self.transcript.last_completed_agent_message = Some((turn_id.to_string(), item.id.clone()));
         let mut message = String::new();

@@ -45,15 +45,15 @@ impl ChatComposer {
         if !text.is_empty() && self.sparkle.draft.get() == sparkle::SparkleDraft::Untouched {
             self.dismiss_sparkle();
         }
-        let started_vim_edit = self.begin_direct_vim_edit();
+        let started_edit = self.begin_direct_edit();
         let inserts_shell_prefix = target.start() == 0 && text.starts_with('!');
         self.draft.textarea.insert_str_at_target(target, text);
         if inserts_shell_prefix {
             self.sync_bash_mode_from_text();
         }
         self.sync_popups();
-        if started_vim_edit {
-            self.finish_vim_edit();
+        if started_edit {
+            self.finish_edit();
         }
     }
 
@@ -93,6 +93,9 @@ impl ChatComposer {
         } else {
             self.draft.paste_burst.clear_after_explicit_paste();
         }
+        if !self.draft.textarea.is_vim_enabled() {
+            self.finish_edit();
+        }
     }
 
     pub(in crate::bottom_pane) fn paste_deadline(&self) -> Option<Instant> {
@@ -115,6 +118,7 @@ impl ChatComposer {
         for separator in separators.chars() {
             burst.append_control_char_if_active(separator, now);
         }
+        self.begin_promoted_paste_edit();
     }
 
     /// Enable or disable paste-burst handling.
@@ -167,11 +171,15 @@ impl ChatComposer {
     fn display_paste_burst(&mut self, flush: FlushResult) -> bool {
         match flush {
             FlushResult::Paste(pasted) => {
+                // Merge-safety anchor: timed display retains the pending edit for a trailing pasted newline and indentation.
                 self.insert_paste(pasted);
                 true
             }
             FlushResult::Typed(ch) => {
                 self.insert_str(ch.to_string().as_str());
+                if !self.draft.textarea.is_vim_enabled() {
+                    self.finish_edit();
+                }
                 true
             }
             FlushResult::None => false,
@@ -214,7 +222,7 @@ impl ChatComposer {
             query.editor.insert_str(&pasted);
             return true;
         }
-        let started_vim_edit = self.begin_direct_vim_edit();
+        let started_edit = self.begin_direct_edit();
         let elements_before = self.draft.textarea.element_payloads();
         let target = self.draft.textarea.edit_target();
         let before_cursor = &self.draft.textarea.text()[..target.start()];
@@ -254,8 +262,8 @@ impl ChatComposer {
         }
         self.reconcile_deleted_elements(elements_before);
         self.sync_popups();
-        if started_vim_edit {
-            self.finish_vim_edit();
+        if started_edit {
+            self.finish_edit();
         }
         true
     }
@@ -289,7 +297,11 @@ impl ChatComposer {
             }
             burst.begin_with_retro_grabbed(String::new(), now);
         }
-        burst.append_control_char_if_active(separator, now)
+        if !burst.append_control_char_if_active(separator, now) {
+            return false;
+        }
+        self.begin_promoted_paste_edit();
+        true
     }
 }
 

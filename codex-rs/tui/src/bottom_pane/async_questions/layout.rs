@@ -31,13 +31,13 @@ impl AsyncQuestions {
             && question_lines.len()
                 + usize::from(full_options_height)
                 + usize::from(footer_pref)
-                + usize::from(self.unanswered_count() > 1)
+                + usize::from(self.show_progress())
                 + usize::from(DESIRED_SPACERS_BETWEEN_SECTIONS)
                 > usize::from(area.height)
         {
             footer_pref = self.footer_lines(area.width, Some(self.option_tip())).len() as u16;
         }
-        let progress_pref = u16::from(self.unanswered_count() > 1);
+        let progress_pref = u16::from(self.show_progress());
         let min_notes = u16::from(!has_options).min(area.height);
         let available = area.height.saturating_sub(min_notes);
         let question_height = question_lines.len().min(usize::from(
@@ -88,7 +88,7 @@ impl AsyncQuestions {
             spacer_after_input = u16::from(remaining > 0);
             remaining -= spacer_after_input;
             // Drop padding before input or prompt content in a constrained viewport.
-            spacer_before_question = u16::from(remaining >= 2 && self.unanswered_count() > 1);
+            spacer_before_question = u16::from(remaining >= 2 && self.show_progress());
             spacer_after_question = u16::from(remaining >= 1);
             notes_height = min_notes + preferred_notes + remaining
                 - spacer_before_question

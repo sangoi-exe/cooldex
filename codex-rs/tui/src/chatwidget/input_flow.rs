@@ -305,7 +305,7 @@ impl ChatWidget {
                 .push_back(UserMessageHistoryRecord::UserMessageText);
             self.refresh_pending_input_preview();
             if model_prompt && !should_run_now {
-                self.bottom_pane.clear_pending_questions();
+                self.retire_questions(/*turn_id*/ None);
             }
             if should_run_now {
                 self.maybe_send_next_queued_input();

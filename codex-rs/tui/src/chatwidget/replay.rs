@@ -126,6 +126,7 @@ impl ChatWidget {
                 && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
                 && turn.items.is_empty()
             {
+                self.retire_questions(Some(&turn.id));
                 continue;
             }
             let Turn {
@@ -275,6 +276,7 @@ impl ChatWidget {
                     if displayed_answer_changed && !self.bottom_pane.has_active_view() {
                         self.bottom_pane.key_chord_reset_requested = true;
                     }
+                    self.clear_resolved_question_notification();
                     self.refresh_pending_input_preview();
                     self.request_redraw();
                 }

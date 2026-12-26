@@ -1,17 +1,56 @@
-//! Pending async questions retain drafts until handled locally, answered by another client, or a live turn ends.
+//! Keep typed answers in the thread's question editor until sent, skipped, or resolved remotely.
 //! Message IDs survive removal so replay cannot reopen an answered or skipped question.
 
 use super::*;
-use crate::history_cell::sanitize_user_text;
 use codex_context_fragments::AnsweredQuestion;
 use codex_context_fragments::ContextualUserFragment;
-use codex_utils_string::take_bytes_at_char_boundary;
 
-// Match the model-authored title budget used by AnsweredQuestion.
-const MAX_RECOVERED_QUESTION_TITLE_BYTES: usize = 512;
+impl PendingQuestion {
+    fn live_for(&self, turn_id: Option<&str>) -> bool {
+        self.turn_id
+            .as_deref()
+            .is_some_and(|owner| turn_id.is_none_or(|id| owner == id))
+    }
+}
+
+impl QuestionState {
+    /// A detached editor keeps only typed answers, never an unattended countdown.
+    pub(crate) fn into_drafts(mut self) -> Option<Self> {
+        self.retire(/*turn_id*/ None);
+        self.expanded = false;
+        (!self.pending.is_empty()).then_some(self)
+    }
+
+    fn retire(&mut self, turn_id: Option<&str>) {
+        let keep = |q: &PendingQuestion| !q.live_for(turn_id) || !q.draft.text.trim().is_empty();
+        let retained_before_current = self
+            .pending
+            .iter()
+            .take(self.current_idx)
+            .filter(|q| keep(q))
+            .count();
+        self.pending.retain(keep);
+        for question in self.pending.iter_mut().filter(|q| q.live_for(turn_id)) {
+            question.turn_id = None;
+            question.expires_at = None;
+            // Reopen directly on the typed answer, not a previously highlighted suggestion.
+            if let Some(options) = &question.question.options
+                && !options.is_empty()
+            {
+                question.options_state.selected_idx = Some(options.len());
+            }
+        }
+        self.current_idx = retained_before_current.min(self.pending.len().saturating_sub(1));
+    }
+}
 
 impl AsyncQuestions {
-    pub(crate) fn append(&mut self, message_id: &str, questions: &[AsyncUserInputQuestion]) {
+    pub(crate) fn append(
+        &mut self,
+        turn_id: &str,
+        message_id: &str,
+        questions: &[AsyncUserInputQuestion],
+    ) {
         if questions.is_empty() || !self.state.seen_ids.insert(message_id.to_string()) {
             return;
         }
@@ -44,6 +83,7 @@ impl AsyncQuestions {
             let mut options_state = ScrollState::new();
             options_state.selected_idx = has_options.then_some(0);
             self.state.pending.push(PendingQuestion {
+                turn_id: Some(turn_id.into()),
                 message_id: message_id.into(),
                 question_id,
                 question,
@@ -59,6 +99,7 @@ impl AsyncQuestions {
     }
 
     pub(crate) fn set_expanded(&mut self, expanded: bool) {
+        self.visible_options.set((0, 0));
         self.save_current_draft();
         self.expanded = expanded && !self.state.pending.is_empty();
         if self.expanded {
@@ -165,6 +206,7 @@ impl AsyncQuestions {
         let current_answered = self.current_answer().is_some_and(answered);
         let displayed_answer_changed = self.expanded && current_answered;
         if current_answered {
+            self.composer.cancel_history_search();
             self.composer.flush_pending_input();
         }
         let current_idx = self
@@ -195,7 +237,8 @@ impl AsyncQuestions {
         }
         self.composer.flush_pending_input();
         self.visible_options.set((0, 0));
-        self.state.pending.remove(self.state.current_idx);
+        let handled = self.state.pending.remove(self.state.current_idx);
+        self.state.answered_ids.insert(handled.question_id);
         if self.state.current_idx >= self.state.pending.len() {
             self.state.current_idx = 0;
         }
@@ -206,6 +249,8 @@ impl AsyncQuestions {
 
     pub(crate) fn clear_pending(&mut self) {
         // Keep seen_ids so replay cannot restore questions from the previous prompt.
+        self.composer.cancel_history_search();
+        self.composer.flush_pending_input();
         self.state.pending.clear();
         self.state.current_idx = 0;
         self.expanded = false;
@@ -215,17 +260,25 @@ impl AsyncQuestions {
         self.composer.reset_vim_mode();
     }
 
-    /// Recover unsent typed answers with their quoted questions before clearing pending questions.
-    pub(crate) fn take_pending_drafts(&mut self) -> Vec<String> {
-        self.save_current_draft();
-        let drafts = self
-            .state
-            .pending
-            .iter()
-            .filter_map(PendingQuestion::recovered_draft)
-            .collect();
-        self.clear_pending();
-        drafts
+    // Merge-safety anchor: even failed and superseded turns keep unsent answers here, never in the main prompt or its queue.
+    pub(crate) fn retire(&mut self, turn_id: Option<&str>) -> bool {
+        if !self.state.pending.iter().any(|q| q.live_for(turn_id)) {
+            return false;
+        }
+        let current_retired = self.current_answer().is_some_and(|q| q.live_for(turn_id));
+        if current_retired {
+            self.composer.cancel_history_search();
+            self.save_current_draft();
+            self.expanded = false;
+            self.submission = None;
+            self.visible_options.set((0, 0));
+        }
+        self.state.retire(turn_id);
+        if current_retired {
+            self.restore_current_draft();
+            self.composer.reset_vim_mode();
+        }
+        true
     }
 
     pub(crate) fn capture(&mut self) -> QuestionState {
@@ -253,30 +306,5 @@ impl AsyncQuestions {
         }
         self.restore_current_draft();
         self.resolve_answers(&answered_ids.into_iter().collect::<Vec<_>>());
-    }
-}
-
-impl PendingQuestion {
-    fn recovered_draft(&self) -> Option<String> {
-        let answer = self.draft.text_with_pending();
-        let answer = answer.trim();
-        if answer.is_empty() {
-            return None;
-        }
-
-        let title = &self.question.title;
-        let prefix = take_bytes_at_char_boundary(title, MAX_RECOVERED_QUESTION_TITLE_BYTES);
-        let sanitized = sanitize_user_text(prefix.into());
-        let mut quoted = textwrap::indent(&sanitized, "> ");
-        if quoted.ends_with('\n') {
-            quoted.pop();
-        }
-        if quoted.is_empty() {
-            quoted.push_str("> ");
-        }
-        if prefix.len() < title.len() {
-            quoted.push('…');
-        }
-        Some(format!("{quoted}\n\n{answer}"))
     }
 }

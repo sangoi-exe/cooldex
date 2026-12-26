@@ -103,6 +103,8 @@ pub(crate) struct RuntimeKeymap {
 pub(crate) struct AppKeymap {
     /// Change where a new conversation runs.
     pub(crate) change_host: Vec<KeyBinding>,
+    pub(crate) back: Vec<KeyBinding>,
+    pub(crate) forward: Vec<KeyBinding>,
     /// Open the agent command center.
     pub(crate) open_agents: Vec<KeyBinding>,
     /// Open transcript overlay.
@@ -189,6 +191,8 @@ pub(crate) struct ComposerKeymap {
     pub(crate) history_search_previous: Vec<KeyBinding>,
     /// Move to the next match in reverse history search.
     pub(crate) history_search_next: Vec<KeyBinding>,
+    pub(crate) undo: Vec<KeyBinding>,
+    pub(crate) redo: Vec<KeyBinding>,
 }
 
 /// Editor-specific keybindings used by the composer textarea.
@@ -748,6 +752,16 @@ impl RuntimeKeymap {
                 &defaults.app.change_host,
                 "tui.keymap.global.change_host",
             )?,
+            back: resolve_bindings(
+                keymap.global.back.as_ref(),
+                &defaults.app.back,
+                "tui.keymap.global.back",
+            )?,
+            forward: resolve_bindings(
+                keymap.global.forward.as_ref(),
+                &defaults.app.forward,
+                "tui.keymap.global.forward",
+            )?,
             open_agents: resolve_bindings(
                 keymap.global.open_agents.as_ref(),
                 &defaults.app.open_agents,
@@ -887,6 +901,8 @@ impl RuntimeKeymap {
                 history_search_previous
             ),
             history_search_next: resolve_local!(keymap, defaults, composer, history_search_next),
+            undo: resolve_local!(keymap, defaults, composer, undo),
+            redo: resolve_local!(keymap, defaults, composer, redo),
         };
 
         let editor = Arc::new(EditorKeymap {
@@ -1489,6 +1505,8 @@ impl RuntimeKeymap {
         let list_accept = resolve_local!(keymap, defaults, list, accept);
         let list_cancel = resolve_local!(keymap, defaults, list, cancel);
         let configured_bindings_to_preserve = configured_bindings_to_preserve([
+            (keymap.global.back.as_ref(), app.back.as_slice()),
+            (keymap.global.forward.as_ref(), app.forward.as_slice()),
             (
                 keymap.global.open_agents.as_ref(),
                 app.open_agents.as_slice(),
@@ -1661,9 +1679,13 @@ impl RuntimeKeymap {
             approval,
         };
 
+        let vim_undo = KeymapActionId {
+            context: KeymapContext::VimNormal,
+            action: "undo",
+        };
         let configured: Vec<_> = runtime_action_bindings(&resolved)
             .filter(|action| {
-                action.id.context.overlaps(KeymapContext::VimNormal)
+                action.id.overlaps(vim_undo)
                     && bindings::configured_binding_for_action(keymap, action.id)
                         .is_some_and(Option::is_some)
             })
@@ -1689,13 +1711,12 @@ impl RuntimeKeymap {
                     let event = KeyEvent::new(code, modifiers);
                     !configured.is_pressed(event)
                         && !resolved.chords.bindings.iter().any(|chord| {
-                            chord.action.context.overlaps(KeymapContext::VimNormal)
-                                && chord.chord.prefix.is_press(event)
+                            chord.action.overlaps(vim_undo) && chord.chord.prefix.is_press(event)
                         })
                 });
             }
         }
-        resolved.configure_search(keymap)?;
+        resolved.configure_fallback_bindings(keymap)?;
         chords::leader_defaults::register(keymap, &mut resolved);
         resolved.validate_conflicts()?;
         chords::validate_chord_conflicts(&resolved)?;
@@ -1720,9 +1741,40 @@ impl RuntimeKeymap {
     /// both `?` and `shift-?`) because terminals disagree on whether SHIFT is
     /// preserved for certain printable/control chords.
     fn built_in_defaults() -> Self {
+        let undo_modifier = if cfg!(windows) {
+            KeyModifiers::CONTROL
+        } else {
+            KeyModifiers::ALT
+        };
+        let mut undo = vec![KeyBinding::new(KeyCode::Char('z'), undo_modifier)];
+        if cfg!(target_os = "macos") {
+            undo.push(KeyBinding::new(KeyCode::Char('z'), KeyModifiers::SUPER));
+        }
+        undo.push(key_hint::plain(KeyCode::F(7)));
+        let redo = undo
+            .iter()
+            .map(|binding| {
+                let (code, modifiers) = binding.parts();
+                KeyBinding::new(code, modifiers | KeyModifiers::SHIFT)
+            })
+            .collect();
         Self {
             app: AppKeymap {
                 change_host: Vec::new(),
+                back: default_bindings![
+                    raw(KeyBinding::new(
+                        KeyCode::Left,
+                        KeyModifiers::ALT | KeyModifiers::SHIFT
+                    )),
+                    alt(KeyCode::Char('h'))
+                ],
+                forward: default_bindings![
+                    raw(KeyBinding::new(
+                        KeyCode::Right,
+                        KeyModifiers::ALT | KeyModifiers::SHIFT
+                    )),
+                    alt(KeyCode::Char('l'))
+                ],
                 open_agents: default_bindings![],
                 open_transcript: default_bindings![ctrl(KeyCode::Char('t'))],
                 find_transcript: default_bindings![plain(KeyCode::F(3))],
@@ -1767,6 +1819,8 @@ impl RuntimeKeymap {
                 ],
                 history_search_previous: default_bindings![ctrl(KeyCode::Char('r'))],
                 history_search_next: default_bindings![ctrl(KeyCode::Char('s'))],
+                undo,
+                redo,
             },
             editor: Arc::new(EditorKeymap {
                 insert_newline: default_bindings![
@@ -2049,6 +2103,10 @@ impl RuntimeKeymap {
     ///    backtracking, intentionally stay outside this configurable keymap.
     fn validate_conflicts(&self) -> Result<(), String> {
         for (action, bindings) in [
+            ("global.back", &self.app.back),
+            ("global.forward", &self.app.forward),
+            ("composer.undo", &self.composer.undo),
+            ("composer.redo", &self.composer.redo),
             ("global.change_host", &self.app.change_host),
             ("chat.open_presets", &self.chat.open_presets),
             ("chat.toggle_voice", &self.chat.toggle_voice),
@@ -2072,6 +2130,10 @@ impl RuntimeKeymap {
         }
         #[cfg(unix)]
         for (action, bindings) in [
+            ("global.back", &self.app.back),
+            ("global.forward", &self.app.forward),
+            ("composer.undo", &self.composer.undo),
+            ("composer.redo", &self.composer.redo),
             ("global.change_host", &self.app.change_host),
             ("global.open_agents", &self.app.open_agents),
             ("chat.open_presets", &self.chat.open_presets),
@@ -2165,12 +2227,33 @@ impl RuntimeKeymap {
                 "composer.history_search_next",
                 self.composer.history_search_next.as_slice(),
             ),
+            ("composer.undo", self.composer.undo.as_slice()),
+            ("composer.redo", self.composer.redo.as_slice()),
         ];
-        validate_unique("app", main_bindings)?;
+        let navigation = [
+            ("global.back", self.app.back.as_slice()),
+            ("global.forward", self.app.forward.as_slice()),
+        ];
+        // An idle transcript gives chords a chance before jumping, but always
+        // owns a direct jump key before Back or Forward can use it.
+        for (action, bindings) in navigation {
+            for binding in bindings {
+                let (code, modifiers) = binding.parts();
+                if crate::transcript_view::JumpTarget::from_key(KeyEvent::new(code, modifiers))
+                    .is_some()
+                {
+                    let key = binding.display_label();
+                    return Err(format!(
+                        "tui.keymap.{action}: {key} is reserved for transcript jumps"
+                    ));
+                }
+            }
+        }
+        validate_unique("app", main_bindings.into_iter().chain(navigation))?;
 
         validate_no_reserved(
             "main",
-            main_bindings,
+            main_bindings.into_iter().chain(navigation),
             MAIN_RESERVED_BINDINGS,
             [(
                 "chat.interrupt_turn",
@@ -2312,6 +2395,8 @@ impl RuntimeKeymap {
                 ),
                 ("chat.skip_question", self.chat.skip_question.as_slice()),
                 ("composer.submit", self.composer.submit.as_slice()),
+                ("composer.undo", self.composer.undo.as_slice()),
+                ("composer.redo", self.composer.redo.as_slice()),
                 ("toggle_vim_mode", self.app.toggle_vim_mode.as_slice()),
                 ("toggle_fast_mode", self.app.toggle_fast_mode.as_slice()),
                 ("toggle_raw_output", self.app.toggle_raw_output.as_slice()),
@@ -2388,7 +2473,10 @@ impl RuntimeKeymap {
             KeymapContext::VimOperator,
             KeymapContext::VimTextObject,
         ] {
-            validate_unique(context.config_name(), context_bindings(context))?;
+            validate_unique(
+                context.config_name(),
+                context_bindings(context).chain(navigation),
+            )?;
         }
 
         validate_unique("pager", context_bindings(KeymapContext::Pager))?;
@@ -2424,7 +2512,10 @@ impl RuntimeKeymap {
             [],
         )?;
 
-        validate_unique("list", context_bindings(KeymapContext::List))?;
+        validate_unique(
+            "list",
+            context_bindings(KeymapContext::List).chain(navigation),
+        )?;
         validate_unique(
             "activity",
             context_bindings(KeymapContext::List).chain([
@@ -2440,7 +2531,10 @@ impl RuntimeKeymap {
             ]),
         )?;
 
-        validate_unique("agents", context_bindings(KeymapContext::Agents))?;
+        validate_unique(
+            "agents",
+            context_bindings(KeymapContext::Agents).chain(navigation),
+        )?;
         validate_no_reserved(
             "agents",
             context_bindings(KeymapContext::Agents),

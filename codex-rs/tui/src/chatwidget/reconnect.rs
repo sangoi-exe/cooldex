@@ -209,6 +209,14 @@ impl ChatWidget {
         if self.external_writer_view {
             return;
         }
+        let composer = &self.bottom_pane.keymap().composer;
+        if (composer.undo.is_pressed(key) || composer.redo.is_pressed(key))
+            && (self.startup_submission_has_protected_input()
+                || self.blocks_direct_input
+                || !self.bottom_pane.composer_input_enabled())
+        {
+            return;
+        }
         let startup_key_handled = self.input_queue.startup_submission.is_some()
             && !self.startup_submission_has_protected_input()
             && (key.code == KeyCode::Null || self.handle_startup_submission_key(key));

@@ -104,6 +104,12 @@ impl ChatWidget {
                         MisalignmentTurnSource::ServerNotification,
                     );
                 }
+                if !from_replay
+                    && let Some(previous) = self.turn_lifecycle.last_turn_id.clone()
+                    && previous != notification.turn.id
+                {
+                    self.retire_questions(Some(&previous));
+                }
                 self.turn_lifecycle.last_turn_id = Some(notification.turn.id);
                 self.last_non_retry_error = None;
                 if !matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages)) {
@@ -231,6 +237,7 @@ impl ChatWidget {
                         );
                     } else {
                         self.handle_non_retry_error(
+                            &notification.turn_id,
                             notification.error.message,
                             notification.error.codex_error_info,
                         );
@@ -437,7 +444,6 @@ impl ChatWidget {
         // this TUI already rendered locally. Once that turn ends, another
         // client can submit the same text and it still needs its own user cell.
         self.last_rendered_user_message_display = None;
-        let mut question_drafts = None;
         let live_turn =
             replay_kind.is_none() && self.last_turn_id() == Some(notification.turn.id.as_str());
         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
@@ -485,9 +491,7 @@ impl ChatWidget {
                 {
                     self.speak_completed_realtime_delegation(&notification.turn.id, item);
                 }
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
+                self.retire_questions(Some(&notification.turn.id));
                 self.last_non_retry_error = None;
                 let completion = self.completion_cell(&notification.turn, replay_kind);
                 self.on_task_complete(
@@ -497,9 +501,7 @@ impl ChatWidget {
                 );
             }
             TurnStatus::Interrupted => {
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
+                self.retire_questions(Some(&notification.turn.id));
                 self.last_non_retry_error = None;
                 let reason = if self
                     .turn_lifecycle
@@ -512,9 +514,7 @@ impl ChatWidget {
                 self.on_interrupted_turn(reason);
             }
             TurnStatus::Failed => {
-                if replay_kind.is_none() {
-                    question_drafts = self.take_question_drafts();
-                }
+                self.retire_questions(Some(&notification.turn.id));
                 let error = notification
                     .turn
                     .error
@@ -542,7 +542,11 @@ impl ChatWidget {
                             self.maybe_send_next_queued_input();
                         }
                     } else {
-                        self.handle_non_retry_error(error.message, error.codex_error_info);
+                        self.handle_non_retry_error(
+                            &notification.turn.id,
+                            error.message,
+                            error.codex_error_info,
+                        );
                     }
                 } else {
                     self.last_non_retry_error = None;
@@ -552,14 +556,6 @@ impl ChatWidget {
                 }
             }
             TurnStatus::InProgress => {}
-        }
-        if let Some(drafts) = question_drafts
-            && !self.has_misalignment_policy_violation()
-        {
-            // Interruption can restore queued input into the composer during finalization.
-            self.bottom_pane.append_question_drafts(&drafts);
-            self.refresh_pending_input_preview();
-            self.request_redraw();
         }
         if replay_kind.is_none() {
             self.finish_realtime_turn(&notification.turn.id);
@@ -684,7 +680,7 @@ impl ChatWidget {
                 ..
             } = &notification.item.payload
         {
-            self.add_async_questions(id, questions);
+            self.add_async_questions(&notification.turn_id, id, questions);
         }
         if replay_kind.is_none()
             && let ThreadItemPayload::Reasoning { id, .. } = &notification.item.payload

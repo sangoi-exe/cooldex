@@ -252,7 +252,6 @@ impl SlashCommand {
             | SlashCommand::Init
             | SlashCommand::Compact
             | SlashCommand::Recap
-            | SlashCommand::Export
             | SlashCommand::Keymap
             | SlashCommand::Vim
             | SlashCommand::ElevateSandbox
@@ -271,6 +270,7 @@ impl SlashCommand {
             | SlashCommand::Daybreak
             | SlashCommand::Permissions
             | SlashCommand::Copy
+            | SlashCommand::Export
             | SlashCommand::Raw
             | SlashCommand::Rename
             | SlashCommand::Mention

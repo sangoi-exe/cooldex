@@ -183,8 +183,36 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
         vec!["Retained queued prompt".to_string()]
     );
     app.chat_widget.insert_str("Retained draft");
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ItemCompleted(
+            codex_app_server_protocol::ItemCompletedNotification::new(
+                thread_id.to_string(),
+                "source-turn".into(),
+                ThreadItemPayload::AgentMessage {
+                    id: "source-question".into(),
+                    text: String::new(),
+                    phase: None,
+                    memory_citation: None,
+                    delivery: None,
+                    questions: Some(vec![codex_protocol::items::AsyncUserInputQuestion {
+                        title: "Which environment?".into(),
+                        options: None,
+                    }]),
+                },
+                /*started_at_ms*/ None,
+                /*completed_at_ms*/ 0,
+            ),
+        ),
+        /*replay_kind*/ None,
+    );
+    let open_answer = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    app.chat_widget.handle_key_event(open_answer);
+    app.chat_widget.handle_paste("Original answer".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     app.chat_widget.show_external_writer_thread();
-    let retained_input = app.chat_widget.capture_thread_input_state();
+    let mut retained_input = app.chat_widget.capture_thread_input_state().unwrap();
+    assert!(retained_input.questions.take().is_some());
     while events.try_recv().is_ok() {}
     requests.lock().expect("request recorder lock").clear();
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -199,7 +227,10 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
     assert!(matches!(event, AppEvent::ForkCurrentSession { name: None }));
     Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
 
-    assert_eq!(app.chat_widget.capture_thread_input_state(), retained_input);
+    assert_eq!(
+        app.chat_widget.capture_thread_input_state(),
+        Some(retained_input)
+    );
     assert_ne!(app.chat_widget.thread_id(), Some(thread_id));
     assert!(!app.chat_widget.is_external_writer_view());
     assert!(!app.chat_widget.fork_in_progress);
@@ -244,6 +275,25 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
         .expect_err("source still has its original writer");
     assert!(crate::app_server_session::is_active_writer_error(&error));
     owner.shutdown().await?;
+    let original = server
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            thread_id,
+            app.resume_model_settings(),
+        )
+        .await?;
+    Box::pin(app.replace_chat_widget_with_app_server_thread(
+        &mut tui,
+        original,
+        crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
+        /*initial_user_message*/ None,
+    ))
+    .await?;
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(app.chat_widget.composer_text_with_pending().is_empty());
+    app.chat_widget.handle_key_event(open_answer);
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("Original answer"));
     server.shutdown().await?;
     proxy.await??;
     Ok(())

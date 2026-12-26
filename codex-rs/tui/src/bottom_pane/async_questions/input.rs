@@ -266,7 +266,7 @@ impl BottomPaneView for AsyncQuestions {
     }
 
     fn terminal_title_requires_action(&self) -> bool {
-        !self.is_complete()
+        self.live_count() > 0
     }
     fn is_complete(&self) -> bool {
         self.unanswered_count() == 0

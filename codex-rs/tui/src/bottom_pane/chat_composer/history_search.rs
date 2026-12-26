@@ -19,7 +19,7 @@
 //! updates since search started. Buffered keys are integrated before that snapshot without reclassifying them as
 //! an explicit paste. Only accepting a nonempty preview dismisses any unused Astra sparkle opportunity.
 //! Background draft updates stay hidden during search. Cancellation restores those updates;
-//! accepting a match replaces the saved draft, including any recovered answers.
+//! accepting a match replaces the saved draft, including background updates.
 //! Explicit fresh draft replacements discard the saved draft and end search.
 
 #[path = "history_search_draft.rs"]
@@ -45,7 +45,7 @@ use super::ActivePopup;
 use super::ChatComposer;
 use super::ComposerDraft;
 use super::InputResult;
-use super::vim_history::VimHistory;
+use super::edit_history::EditHistory;
 use crate::app_event::AppEvent;
 use crate::key_hint;
 use crate::key_hint::KeyBinding;
@@ -64,8 +64,8 @@ pub(super) struct HistorySearchSession {
     original_draft: ComposerDraft,
     /// Freeze the fallback only when background edits diverge from the saved draft.
     preview_draft: Option<ComposerDraft>,
-    /// Same-draft Vim edits to restore when a temporary preview is canceled.
-    original_vim_history: VimHistory,
+    /// Same-draft edits to restore when a temporary preview is canceled.
+    original_edit_history: EditHistory,
     /// Active and completed Vim commands suspended during temporary draft replacement.
     original_vim_state: VimPersistentState,
     /// Footer-owned query text typed or pasted while Ctrl+R search is active.
@@ -100,6 +100,7 @@ enum HistorySearchStatus {
 }
 
 impl ChatComposer {
+    #[cfg(test)]
     pub(in crate::bottom_pane) fn history_search_active(&self) -> bool {
         self.history_search.is_some()
     }
@@ -126,10 +127,7 @@ impl ChatComposer {
     /// footer query becomes non-empty, which keeps Ctrl+R from replacing an empty composer with
     /// the latest prompt before the user has searched for anything.
     pub(super) fn begin_history_search(&mut self) -> (InputResult, bool) {
-        if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
-            self.apply_paste(pasted);
-        }
-        self.draft.paste_burst.clear_window_after_non_char();
+        self.flush_pending_paste_burst();
 
         if self.popups.current_file_query.is_some() {
             self.app_event_tx
@@ -139,7 +137,7 @@ impl ChatComposer {
         self.popups.active = ActivePopup::None;
         self.attachments.clear_remote_image_selection();
         let original_draft = self.snapshot_draft();
-        let original_vim_history = std::mem::take(&mut self.vim_history);
+        let original_edit_history = std::mem::take(&mut self.edit_history);
         let mut original_vim_state = VimPersistentState::default();
         self.draft
             .textarea
@@ -147,7 +145,7 @@ impl ChatComposer {
         self.history_search = Some(HistorySearchSession {
             preview_draft: None,
             original_draft,
-            original_vim_history,
+            original_edit_history,
             original_vim_state,
             query: String::new(),
             status: HistorySearchStatus::Idle,
@@ -326,7 +324,7 @@ impl ChatComposer {
         self.history.reset_navigation();
         self.footer.mode = reset_mode_after_activity(self.footer.mode);
         self.with_sparkle_history_preview(|composer| composer.restore_draft(search.original_draft));
-        self.vim_history = search.original_vim_history;
+        self.edit_history = search.original_edit_history;
         self.draft
             .textarea
             .swap_vim_persistent_state(&mut search.original_vim_state);

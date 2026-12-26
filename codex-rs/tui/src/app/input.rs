@@ -30,8 +30,12 @@ impl App {
             self.chat_widget.no_modal_or_popup_active()
                 && self.chat_widget.should_handle_vim_insert_escape(escape)
         };
-        // Legacy terminals encode Alt+character and Escape+character identically. Active
-        // bindings and either stroke of a chord win; inactive bindings do not consume input.
+        let global = &self.local_settings.tui.keymap.global;
+        let implicit_navigation = active_contexts.allows_view_navigation()
+            && ((global.back.is_none() && self.keymap.app.back.is_pressed(key_event))
+                || (global.forward.is_none() && self.keymap.app.forward.is_pressed(key_event)));
+        // Legacy terminals encode Alt+character and Escape+character identically.
+        // Keep Esc h/l as Vim motions unless the user explicitly binds them.
         cfg!(unix)
             && !self.enhanced_keys_supported
             && self.overlay.is_none()
@@ -49,12 +53,12 @@ impl App {
                 && self.chat_widget.composer_text_with_pending().is_empty()
                 && (previous_agent_shortcut_matches(key_event, /*allow_word_motion_fallback*/ true)
                     || next_agent_shortcut_matches(key_event, /*allow_word_motion_fallback*/ true)))
-            && !keymap_action_ids()
+            && (implicit_navigation || !keymap_action_ids()
                 .filter(|action| active_contexts.contains_action(*action))
                 .any(|action| {
                     bindings_for_action(&self.keymap, action.context.config_name(), action.action)
                         .is_some_and(|bindings| bindings.is_pressed(key_event))
-                })
+                }))
             && !matches!(
                 self.key_chord_matcher.clone().advance(
                     key_event,
@@ -256,6 +260,17 @@ impl App {
             let contexts = contexts
                 .with(KeymapContext::Global)
                 .with(KeymapContext::Chat);
+            let contexts = if !self.reconnect.offline
+                && !self.chat_widget.fork_in_progress
+                && !self.chat_widget.shortcut_overlay_visible()
+                && self
+                    .current_displayed_thread_id()
+                    .is_some_and(|id| !self.thread_unavailable(id))
+            {
+                contexts.with_view_navigation()
+            } else {
+                contexts
+            };
             if voice_available {
                 contexts.with(KeymapContext::Voice)
             } else {
@@ -571,6 +586,10 @@ impl App {
         }
 
         let app_keymap_shortcuts_available = self.app_keymap_shortcuts_available();
+        if app_keymap_shortcuts_available && self.request_view_navigation(key_event, activation_key)
+        {
+            return;
+        }
         if app_keymap_shortcuts_available
             && self
                 .handle_shared_app_keymap_action(tui, app_server, key_event)

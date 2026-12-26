@@ -103,11 +103,34 @@ pub(crate) struct KeymapActionId {
 }
 
 impl KeymapActionId {
+    pub(super) fn is_view_navigation(self) -> bool {
+        self.context == KeymapContext::Global && matches!(self.action, "back" | "forward")
+    }
+
+    pub(super) fn is_composer_edit(self) -> bool {
+        self.context == KeymapContext::Composer && matches!(self.action, "undo" | "redo")
+    }
+
     /// Whether two actions can be active together, including list-specific exceptions.
     pub(super) fn overlaps(self, other: Self) -> bool {
         use KeymapContext::Chat;
         use KeymapContext::Global;
         use KeymapContext::List;
+
+        if self.is_view_navigation() || other.is_view_navigation() {
+            let action = if self.is_view_navigation() {
+                other
+            } else {
+                self
+            };
+            return Global.overlaps(action.context)
+                || matches!(action.context, List | KeymapContext::Agents);
+        }
+        if self.is_composer_edit() && other.context.allows_plain_chord_prefix()
+            || other.is_composer_edit() && self.context.allows_plain_chord_prefix()
+        {
+            return false;
+        }
 
         match (self.context, other.context) {
             // Presets cannot open while a list owns input.
@@ -286,6 +309,8 @@ define_runtime_action_bindings! {
     "global" => Global, app, global [
         change_host,
         open_agents,
+        back,
+        forward,
         open_transcript,
         find_transcript,
         select_transcript,
@@ -318,6 +343,8 @@ define_runtime_action_bindings! {
         toggle_shortcuts,
         history_search_previous,
         history_search_next,
+        undo,
+        redo,
     ],
     "editor" => Editor, editor, editor [
         insert_newline,

@@ -663,8 +663,8 @@ impl StreamController {
         self.core.has_tail()
     }
 
-    /// Include an unterminated final line when checking for reference definitions.
-    fn source_snapshot(&self) -> String {
+    /// Include the unterminated line without advancing the stream.
+    pub(crate) fn source_snapshot(&self) -> String {
         let collector = &self.core.state.collector;
         format!(
             "{}{}",
