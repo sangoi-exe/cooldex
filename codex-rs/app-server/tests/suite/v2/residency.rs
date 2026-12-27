@@ -1,7 +1,6 @@
 use anyhow::Context;
 use anyhow::Result;
 use app_test_support::TestAppServer;
-use app_test_support::write_models_cache;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::TurnStartParams;
@@ -119,7 +118,7 @@ enum ModelTransport {
     Websocket,
 }
 
-async fn write_provider_config(
+fn write_provider_config(
     codex_home: &Path,
     model_base_url: &str,
     transport: ModelTransport,
@@ -152,7 +151,6 @@ supports_websockets = {supports_websockets}
 "#
     );
     std::fs::write(codex_home.join("config.toml"), config)?;
-    write_models_cache(codex_home).await?;
     Ok(())
 }
 
@@ -190,7 +188,7 @@ async fn managed_residency_overrides_provider_headers(transport: ModelTransport)
     };
 
     let codex_home = TempDir::new()?;
-    write_provider_config(codex_home.path(), &model_base_url, transport).await?;
+    write_provider_config(codex_home.path(), &model_base_url, transport)?;
     std::fs::write(
         codex_home.path().join("requirements.toml"),
         "enforce_residency = \"us\"\n",
@@ -198,9 +196,11 @@ async fn managed_residency_overrides_provider_headers(transport: ModelTransport)
 
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_env_overrides(&[
             ("OPENAI_API_KEY", Some("sk-test")),
-            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_APP_SERVER_DISABLE_MANAGED_CONFIG", None),
+            ("CODEX_SQLITE_HOME", None),
             (PROVIDER_RESIDENCY_ENV_VAR, Some("eu-environment")),
         ])
         .build_initialized_with_timeout(READ_TIMEOUT)

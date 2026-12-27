@@ -258,15 +258,42 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
 }
 
 #[cfg(unix)]
+#[serial_test::serial(auth_env)]
 #[tokio::test]
 async fn local_callback_reports_authorization_before_account_verification() -> Result<()> {
     skip_if_no_network!(Ok(()));
+    // Merge-safety anchor: an inherited credential selector must not decide the Auto-store check.
+    let selectors = [
+        codex_login::CODEX_ACCESS_TOKEN_ENV_VAR,
+        codex_login::CODEX_API_KEY_ENV_VAR,
+        codex_login::OPENAI_API_KEY_ENV_VAR,
+        codex_login::CLIENT_ID_OVERRIDE_ENV_VAR,
+        codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+        codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+        codex_protocol::shell_environment::OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR,
+    ];
+    if selectors.iter().any(|key| std::env::var_os(key).is_some()) {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child.arg("--exact").arg("suite::login_server_e2e::local_callback_reports_authorization_before_account_verification");
+        for key in selectors {
+            child.env_remove(key);
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "isolated callback test failed or did not run: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
     let (issuer, _issuer_handle) = start_mock_issuer(WORKSPACE_ID_ALLOWED);
     let client = HttpClientBuilder::new().build_direct()?;
     for streamlined in [false, true] {
         let home = tempdir()?;
         // Merge-safety anchor: a fallback save can complete OAuth while the preferred store is unreadable.
-        std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
+        let preferred = home.path().join("secrets/codex_auth.age");
+        std::fs::create_dir_all(&preferred)?;
         let auth = codex_login::AuthConfig {
             codex_home: home.path().to_path_buf(),
             auth_credentials_store_mode: AuthCredentialsStoreMode::Auto,
@@ -298,12 +325,34 @@ async fn local_callback_reports_authorization_before_account_verification() -> R
         let response = client.get(callback).send().await?;
         assert!(response.status().is_success());
         let body = response.text().await?;
-        assert!(body.contains("Browser authorization complete"));
-        assert!(body.contains("Return to Codex to check your sign-in status."));
+        let heading = if streamlined {
+            "<h1>Browser authorization complete</h1>"
+        } else {
+            r#"<h1 class="title">Browser authorization complete</h1>"#
+        };
+        assert!(body.contains(heading));
+        assert!(
+            body.contains("Return to Codex to check your sign-in status. You can close this tab.")
+        );
         assert_eq!(body.contains("id=\"open-codex\""), streamlined);
         let saved = server.block_until_done().await?;
         assert!(home.path().join("auth.json").is_file());
+        let codex_login::SavedLogin::Chatgpt {
+            login_owner_id,
+            account_id,
+            user_id,
+        } = &saved
+        else {
+            panic!("expected a managed login");
+        };
+        let same_login = codex_login::SavedLogin::Chatgpt {
+            login_owner_id: login_owner_id.clone(),
+            account_id: account_id.clone(),
+            user_id: user_id.clone(),
+        };
         assert!(auth.verify_login(saved).await.is_err());
+        std::fs::remove_dir(preferred)?;
+        auth.verify_login(same_login).await?;
     }
     Ok(())
 }

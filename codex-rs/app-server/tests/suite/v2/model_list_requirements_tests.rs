@@ -10,6 +10,7 @@ use codex_app_server_protocol::ModelListResponse;
 use codex_app_server_protocol::ModelProviderConfigWriteResponse;
 use codex_app_server_protocol::RequestId;
 use codex_config::types::AuthCredentialsStoreMode;
+use codex_login::default_client::RESIDENCY_HEADER_NAME;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelsResponse;
 use pretty_assertions::assert_eq;
@@ -23,6 +24,8 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
+
+use super::account::ISOLATED_AUTH_ENV;
 
 fn catalog(slug: &str) -> Result<ModelsResponse> {
     Ok(ModelsResponse {
@@ -356,17 +359,70 @@ async fn model_list_reuses_catalog_until_account_change() -> Result<()> {
     Ok(())
 }
 
+async fn start_with_invalid_config(home: &TempDir, backend: &MockServer) -> Result<TestAppServer> {
+    std::fs::write(home.path().join("config.toml"), "model = [")?;
+    TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_args(&[
+            "-c",
+            &format!("chatgpt_base_url = '{}/backend-api'", backend.uri()),
+            "-c",
+            &format!("openai_base_url = '{}/v1'", backend.uri()),
+        ])
+        .with_env_overrides(ISOLATED_AUTH_ENV)
+        .with_env_overrides(&[
+            ("CODEX_APP_SERVER_DISABLE_MANAGED_CONFIG", None),
+            ("CODEX_SQLITE_HOME", None),
+        ])
+        .build_initialized_with_timeout(Duration::from_secs(/*secs*/ 60))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_list_sends_managed_residency_after_invalid_startup_config() -> Result<()> {
+    let gateway = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex("^/v1/models$"))
+        .and(header("authorization", "Bearer sk-startup-test"))
+        .and(header(RESIDENCY_HEADER_NAME, "us"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(catalog("startup-model")?))
+        .expect(1..)
+        .mount(&gateway)
+        .await;
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        format!(
+            r#"enforce_residency = "us"
+model_provider = "gateway"
+[model_providers.gateway]
+name = "Gateway"
+base_url = "{0}/v1"
+model_catalog_url = "{0}/v1/models"
+requires_openai_auth = true
+"#,
+            gateway.uri(),
+        ),
+    )?;
+    codex_login::login_with_api_key(
+        home.path(),
+        "sk-startup-test",
+        AuthCredentialsStoreMode::File,
+        codex_login::AuthKeyringBackendKind::default(),
+    )?;
+    let mut server = start_with_invalid_config(&home, &gateway).await?;
+    let models = list_models(&mut server).await?;
+    assert_eq!(models.data.len(), 1);
+    assert_eq!(models.data[0].id, "startup-model");
+    Ok(())
+}
+
 /// Account transitions preserve the non-strict startup fallback for malformed user config.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_list_preserves_invalid_startup_config_fallback() -> Result<()> {
     let home = TempDir::new()?;
-    std::fs::write(home.path().join("config.toml"), "model = [")?;
-    let mut server = TestAppServer::builder()
-        .with_mock_chatgpt_backend()
-        .with_codex_home(home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
-        .build_initialized_with_timeout(Duration::from_secs(/*secs*/ 60))
-        .await?;
+    let backend = MockServer::start().await;
+    let mut server = start_with_invalid_config(&home, &backend).await?;
     let initial = list_models(&mut server).await?;
     assert!(!initial.data.is_empty());
     sign_in(&mut server).await?;

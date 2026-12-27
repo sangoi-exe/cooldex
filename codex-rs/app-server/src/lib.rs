@@ -670,6 +670,10 @@ pub async fn run_main_with_transport_options(
             .await
             .map_err(std::io::Error::other)?;
     config_manager.update_managed_config_loader(auth_manager.clone(), &config);
+    // Merge-safety anchor: a failed full reload must not drop managed residency retained by the accepted startup fallback.
+    codex_login::default_client::set_default_client_residency_requirement(
+        config.enforce_residency.value(),
+    );
     config_manager
         .sync_default_client_residency_requirement()
         .await;

@@ -88,6 +88,7 @@ pub(super) const ISOLATED_AUTH_ENV: &[(&str, Option<&str>)] = &[
     ("OPENAI_FEDERATION_RULE_ID", None),
     ("OPENAI_IDENTITY_TOKEN_FILE", None),
     ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+    (CLIENT_ID_OVERRIDE_ENV_VAR, None),
 ];
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -488,7 +489,6 @@ async fn unreadable_auto_store_rejects_login_completion_and_logout_of_fallback()
         AuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::Secrets,
     )?;
-    write_models_cache(home.path()).await?;
     mock_device_code_usercode(&server, /*interval_seconds*/ 0).await;
     mock_device_code_token_success(&server).await;
     let id_token = encode_id_token(
@@ -2364,7 +2364,7 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
             ..Default::default()
         },
     )?;
-    write_models_cache(codex_home.path()).await?;
+    // Merge-safety anchor: device fixtures must not load parent credentials to seed a pre-login catalog.
     mock_device_code_usercode_failure(&mock_server, /*status*/ 404).await;
 
     let issuer = mock_server.uri();
@@ -2419,7 +2419,6 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
             ..Default::default()
         },
     )?;
-    write_models_cache(codex_home.path()).await?;
     let collector = super::auth_storage_originator::configure_collector(codex_home.path()).await?;
 
     mock_device_code_usercode(&mock_server, /*interval_seconds*/ 0).await;
@@ -2563,7 +2562,6 @@ async fn login_survives_same_owner_token_refresh(
             ..Default::default()
         },
     )?;
-    write_models_cache(codex_home.path()).await?;
     mock_device_code_usercode(&backend, /*interval_seconds*/ 0).await;
     mock_device_code_token_success(&backend).await;
     let id_token = encode_id_token(
@@ -2765,8 +2763,6 @@ async fn login_account_chatgpt_device_code_failure_notifies_without_account_upda
             ..Default::default()
         },
     )?;
-    write_models_cache(codex_home.path()).await?;
-
     mock_device_code_usercode(&mock_server, /*interval_seconds*/ 0).await;
     mock_device_code_token_failure(&mock_server, /*status*/ 500).await;
 
@@ -2835,8 +2831,6 @@ async fn login_account_chatgpt_device_code_can_be_cancelled() -> Result<()> {
             ..Default::default()
         },
     )?;
-    write_models_cache(codex_home.path()).await?;
-
     mock_device_code_usercode(&mock_server, /*interval_seconds*/ 1).await;
     mock_device_code_token_failure(&mock_server, /*status*/ 404).await;
 
