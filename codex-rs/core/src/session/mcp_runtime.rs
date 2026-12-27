@@ -28,7 +28,6 @@ pub(super) struct McpDesiredState {
     pub(super) originator: String,
     pub(super) session_source: SessionSource,
     pub(super) environments: TurnEnvironmentSnapshot,
-    pub(super) local_process_cwd: PathBuf,
     pub(super) disabled_plugin_ids: Vec<String>,
 }
 
@@ -82,7 +81,6 @@ impl Session {
         };
         let config =
             self.build_per_turn_config(&session_configuration, environments.local_selection());
-        let local_process_cwd = config.cwd.to_path_buf();
 
         McpDesiredState {
             config: Arc::new(config),
@@ -91,7 +89,6 @@ impl Session {
             originator: session_configuration.originator,
             session_source: session_configuration.session_source,
             environments,
-            local_process_cwd,
             disabled_plugin_ids,
         }
     }
@@ -107,7 +104,6 @@ impl Session {
             session_configuration,
             resolved_environments.local_selection(),
         );
-        let local_process_cwd = config.cwd.to_path_buf();
         let desired = McpDesiredState {
             config: Arc::new(config),
             auth,
@@ -115,7 +111,6 @@ impl Session {
             originator: session_configuration.originator.clone(),
             session_source: session_configuration.session_source.clone(),
             environments: resolved_environments.clone(),
-            local_process_cwd,
             disabled_plugin_ids: session_configuration.disabled_plugin_ids.clone(),
         };
         self.publish_mcp_runtime(
@@ -377,8 +372,7 @@ impl Session {
             auth.as_ref(),
         );
         let mcp_config = Arc::new(config);
-        let runtime_context =
-            self.mcp_runtime_context(&desired.environments, &desired.local_process_cwd);
+        let runtime_context = self.mcp_runtime_context(&desired.environments, &mcp_config.host_cwd);
         McpRuntimeInput {
             network_policy_metadata: None,
             startup_policy: if matches!(desired.session_source, SessionSource::SubAgent(_)) {

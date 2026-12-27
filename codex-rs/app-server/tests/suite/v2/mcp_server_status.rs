@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use axum::Json;
 use axum::Router;
@@ -32,6 +33,9 @@ use codex_app_server_protocol::PluginInstallResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::TurnStartParams;
+use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::UserInput;
 use codex_core::config::set_project_trust_level;
 use codex_features::Feature;
 use codex_http_client::HttpClientBuilder;
@@ -218,6 +222,86 @@ async fn mcp_server_status_discovers_thread_inventory(
                 assert_eq!(template.uri_template, "ui://widgets/{id}");
             }
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_status_reuses_connected_peer_after_fallback_cwd_change() -> Result<()> {
+    let (server, _) = recording_widget_server().await;
+    let responses = create_mock_responses_server_repeating_assistant("done").await;
+    let codex_home = TempDir::new()?;
+    let initial = TempDir::new()?;
+    let updated = TempDir::new()?;
+    MockResponsesConfig::new(&responses.uri())
+        .with_extra_config(&format!(
+            r#"[mcp_servers.widget]
+url = "{}/mcp"
+http_headers = {{ Authorization = "Bearer fixed-test-token" }}"#,
+            server.uri()
+        ))
+        .write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build_initialized()
+        .await?;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            cwd: Some(initial.path().to_string_lossy().into_owned()),
+            environments: Some(vec![]),
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "hello".to_owned(),
+                text_elements: vec![],
+            }],
+            cwd: Some(updated.path().to_path_buf()),
+            environments: Some(vec![]),
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+
+    // Merge-safety anchor: the turn may replace the initial peer. Measure bulk discovery against the published peer, not startup.
+    let mut baseline = None;
+    for server_name in [Some("widget".to_owned()), None, None] {
+        let response: ListMcpServerStatusResponse = app
+            .request(|request_id| ClientRequest::McpServerStatusList {
+                request_id,
+                params: ListMcpServerStatusParams {
+                    thread_id: Some(thread.id.clone()),
+                    server_name,
+                    detail: Some(McpServerStatusDetail::ToolsAndAuthOnly),
+                    cursor: None,
+                    limit: None,
+                },
+            })
+            .await?;
+        let [row] = response.data.as_slice() else {
+            anyhow::bail!("expected the widget server");
+        };
+        assert_eq!(
+            row.runtime_status,
+            Some(McpServerConnectionStatus::Connected)
+        );
+        assert!(row.tools.contains_key("open_widget"));
+        let requests = server.received_requests().await.expect("recorded requests");
+        let counts = ["initialize", "tools/list"].map(|method| {
+            let matcher = body_partial_json(json!({ "method": method }));
+            requests
+                .iter()
+                .filter(|request| matcher.matches(request))
+                .count()
+        });
+        assert_eq!(counts, *baseline.get_or_insert(counts));
     }
     Ok(())
 }

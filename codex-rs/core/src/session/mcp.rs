@@ -101,9 +101,6 @@ impl Session {
         let (mut mcp_config, context) = self
             .project_mcp_config_and_context(config, &environments)
             .await;
-        mcp_config.host_cwd = environments
-            .local_environment_cwd()
-            .unwrap_or_else(|| config.cwd.clone());
         let servers =
             Self::bind_mcp_server_environments(&mut mcp_config, config, &environments, auth);
         (mcp_config, context, servers)
@@ -164,32 +161,35 @@ impl Session {
                     executor_capability_discovery_v2.as_deref(),
                 )
                 .await;
-        let mcp_config = self
+        let mut mcp_config = self
             .project_selected_environment_mcp_servers(config, environments, mcp_projection)
             .await
             .config;
-        let runtime_context = self.mcp_runtime_context(environments, &host_fallback_cwd);
+        // Merge-safety anchor: current registrations can come from the original config, but the host process follows the session's latest cwd.
+        mcp_config.host_cwd = environments
+            .local_environment_cwd()
+            .unwrap_or(host_fallback_cwd);
+        let runtime_context = self.mcp_runtime_context(environments, &mcp_config.host_cwd);
         (mcp_config, runtime_context)
     }
 
     pub(crate) async fn current_mcp_runtime_context(&self) -> McpRuntimeContext {
         let host_fallback_cwd = self.state.lock().await.session_configuration.cwd().clone();
         let environments = self.services.turn_environments.snapshot().await;
-        self.mcp_runtime_context(&environments, &host_fallback_cwd)
+        let host_cwd = environments
+            .local_environment_cwd()
+            .unwrap_or(host_fallback_cwd);
+        self.mcp_runtime_context(&environments, &host_cwd)
     }
 
     pub(super) fn mcp_runtime_context(
         &self,
         environments: &TurnEnvironmentSnapshot,
-        host_fallback_cwd: &std::path::Path,
+        host_cwd: &std::path::Path,
     ) -> McpRuntimeContext {
-        let local_process_cwd = environments
-            .local_environment_cwd()
-            .map(|cwd| cwd.to_path_buf())
-            .unwrap_or_else(|| host_fallback_cwd.to_path_buf());
         McpRuntimeContext::new(
             self.services.turn_environments.environment_manager(),
-            local_process_cwd,
+            host_cwd.to_path_buf(),
         )
         .with_connection_pool(self.services.mcp_manager.connection_pool())
         .with_selected_environments(
