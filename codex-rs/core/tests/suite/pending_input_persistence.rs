@@ -627,22 +627,16 @@ if json.load(sys.stdin)["prompt"].startswith("late steer"):
                 .iter()
                 .any(|text| text == "next prompt")
         );
-        assert!(
-            requests[1]
-                .input()
-                .iter()
-                .all(|item| item["type"] != "agent_message")
-        );
+        assert!(requests[1].inputs_of_type("agent_message").is_empty());
+        let messages = requests[2].inputs_of_type("agent_message");
+        let [message] = messages.as_slice() else {
+            panic!("expected one deferred message, got {messages:?}");
+        };
+        assert_eq!(message["author"], "/root/worker");
+        assert_eq!(message["recipient"], "/root");
         assert_eq!(
-            requests[2]
-                .input()
-                .into_iter()
-                .filter(|item| item["type"] == "agent_message")
-                .collect::<Vec<_>>(),
-            [json!({
-                "type": "agent_message", "author": "/root/worker", "recipient": "/root",
-                "content": [{"type": "input_text", "text": "deferred update"}],
-            })]
+            message["content"],
+            json!([{"type": "input_text", "text": "deferred update"}])
         );
         assert!(
             !requests[2]
