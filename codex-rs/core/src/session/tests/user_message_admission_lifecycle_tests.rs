@@ -5,6 +5,7 @@ use crate::user_message_admission::UserMessageAdmission;
 use crate::user_message_admission::UserMessageAdmissionError;
 use crate::user_message_admission::UserMessageAttachment;
 use codex_protocol::openai_models::InputModality;
+use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn recording_checks_the_receiving_environment_including_read_denies() {
@@ -42,10 +43,14 @@ async fn recording_checks_the_receiving_environment_including_read_denies() {
             .await
             .unwrap();
         let next = session.thread_config_snapshot().await;
+        assert_eq!(
+            turn.initial_environments.local_environment_cwd().as_ref(),
+            Some(next.cwd())
+        );
         assert!(
             next.permission_profile
                 .file_system_sandbox_policy()
-                .can_read_local_path_with_cwd(&path, turn.cwd.as_path())
+                .can_read_local_path_with_cwd(&path, next.cwd().as_path())
         );
         let input = UserInput::Text {
             text: format!("Attached document: {}", path.display()),

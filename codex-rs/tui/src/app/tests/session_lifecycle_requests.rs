@@ -673,7 +673,7 @@ async fn refreshed_snapshot_replays_only_unsettled_questions() {
 #[tokio::test]
 async fn offscreen_commits_and_archive_settle_parked_answers() -> Result<()> {
     let (mut app, _events, mut operations) = make_test_app_with_channels().await;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let id = ThreadId::new();
     app.chat_widget.insert_str("Keep the main draft");
     type_question_answer(&mut app, id);
