@@ -11,6 +11,7 @@ use chrono::DateTime;
 use codex_app_server_protocol::DesktopOnboardingEntrypoint;
 use codex_app_server_protocol::GetAccountRateLimitsParams;
 use codex_login::LoginOnboardingEntrypoint;
+use codex_login::SavedLogin;
 use codex_login::login_with_bedrock_access_keys;
 use codex_mcp::ema_auth_scope;
 use codex_model_provider::is_supported_amazon_bedrock_region;
@@ -490,10 +491,10 @@ impl AccountRequestProcessor {
             self.config.cli_auth_credentials_store_mode,
             self.config.auth_keyring_backend_kind(),
         ) {
-            Ok(()) => {
+            Ok(saved) => {
                 self.config_manager.clear_chatgpt_config_loader();
                 self.auth_manager
-                    .activate_login()
+                    .activate_login(saved)
                     .await
                     .map_err(|_| internal_error("could not verify updated credentials"))?;
                 Ok(())
@@ -568,7 +569,9 @@ impl AccountRequestProcessor {
                 .await
                 .map_err(map_config_error)?;
 
-            match credentials {
+            // Merge-safety anchor: the committed provider changes the model catalog even when credential activation fails.
+            self.model_catalog.invalidate().await;
+            let saved = match credentials {
                 BedrockLoginCredentials::ApiKey(api_key) => login_with_bedrock_api_key(
                     &self.config.codex_home,
                     api_key.trim(),
@@ -598,16 +601,13 @@ impl AccountRequestProcessor {
             .map_err(|err| internal_error(format!("failed to save Amazon Bedrock auth: {err}")))?;
             self.config_manager.clear_chatgpt_config_loader();
             self.auth_manager
-                .activate_login()
+                .activate_login(saved)
                 .await
                 .map_err(|_| internal_error("could not verify updated credentials"))?;
             Ok(LoginAccountResponse::AmazonBedrock {})
         }
         .await;
         let logged_in = result.is_ok();
-        if logged_in {
-            self.model_catalog.invalidate().await;
-        }
         self.outgoing.send_result(request_id, result).await;
 
         if logged_in {
@@ -729,35 +729,29 @@ impl AccountRequestProcessor {
         let task = async move {
             // Workspace credentials may change in the callback. Resume turns after caches and clients are updated.
             let _pause = pause;
-            let (success, error_msg, onboarding_entrypoint) = match tokio::time::timeout(
+            let (login, onboarding_entrypoint) = match tokio::time::timeout(
                 LOGIN_CHATGPT_TIMEOUT,
                 server.block_until_done_with_callback_result(),
             )
             .await
             {
-                Ok(Ok(result)) => (
-                    true,
-                    None,
+                Ok(Ok((result, saved))) => (
+                    Ok(saved),
                     result
                         .onboarding_entrypoint
                         .map(|LoginOnboardingEntrypoint::LifeSciences| {
                             DesktopOnboardingEntrypoint::LifeSciences
                         }),
                 ),
-                Ok(Err(err)) => (false, Some(format!("Login server error: {err}")), None),
+                Ok(Err(err)) => (Err(format!("Login server error: {err}")), None),
                 Err(_elapsed) => {
                     shutdown_handle.shutdown();
-                    (false, Some("Login timed out".to_string()), None)
+                    (Err("Login timed out".to_string()), None)
                 }
             };
 
             processor
-                .send_chatgpt_login_completion_notifications(AccountLoginCompletedNotification {
-                    login_id: Some(login_id.to_string()),
-                    success,
-                    error: error_msg,
-                    onboarding_entrypoint,
-                })
+                .send_chatgpt_login_completion_notifications(login_id, login, onboarding_entrypoint)
                 .await;
 
             // Clear the active login if it matches this attempt. It may have been replaced or cancelled.
@@ -808,25 +802,15 @@ impl AccountRequestProcessor {
         let processor = self.clone();
         let active_login = self.active_login.clone();
         let task = async move {
-            let (success, error_msg) = tokio::select! {
-                _ = cancel.cancelled() => {
-                    (false, Some("Login was not completed".to_string()))
-                }
-                r = complete_device_code_login(opts, device_code) => {
-                    match r {
-                        Ok(()) => (true, None),
-                        Err(err) => (false, Some(err.to_string())),
-                    }
-                }
+            let login = tokio::select! {
+                _ = cancel.cancelled() => Err("Login was not completed".to_string()),
+                result = complete_device_code_login(opts, device_code) => result.map_err(|err| err.to_string()),
             };
 
             processor
-                .send_chatgpt_login_completion_notifications(AccountLoginCompletedNotification {
-                    login_id: Some(login_id.to_string()),
-                    success,
-                    error: error_msg,
-                    onboarding_entrypoint: None,
-                })
+                .send_chatgpt_login_completion_notifications(
+                    login_id, login, /*onboarding_entrypoint*/ None,
+                )
                 .await;
 
             let mut guard = active_login.lock().await;
@@ -1009,17 +993,24 @@ impl AccountRequestProcessor {
 
     async fn send_chatgpt_login_completion_notifications(
         &self,
-        mut payload_v2: AccountLoginCompletedNotification,
+        login_id: Uuid,
+        login: Result<SavedLogin, String>,
+        onboarding_entrypoint: Option<DesktopOnboardingEntrypoint>,
     ) {
-        if payload_v2.success {
-            // Merge-safety anchor: a persisted login is not a successful activation until readback succeeds.
-            if self.auth_manager.activate_login().await.is_err() {
-                self.config_manager.clear_chatgpt_config_loader();
-                payload_v2.success = false;
-                payload_v2.error = Some("could not verify updated credentials".into());
-                self.send_account_login_notifications(payload_v2).await;
-                return;
-            }
+        // Merge-safety anchor: a persisted login is not a successful activation until readback confirms the saved login.
+        let mut error = match login {
+            Ok(saved) => self
+                .auth_manager
+                .activate_login(saved)
+                .await
+                .err()
+                .map(|_| {
+                    self.config_manager.clear_chatgpt_config_loader();
+                    "could not verify updated credentials".to_string()
+                }),
+            Err(error) => Some(error),
+        };
+        if error.is_none() {
             let auth_changes = self.auth_manager.auth_change_state_receiver();
             let owner_generation = auth_changes.borrow().owner_generation;
             self.thread_manager.invalidate_mcp_runtimes().await;
@@ -1029,14 +1020,18 @@ impl AccountRequestProcessor {
                 .sync_default_client_residency_requirement()
                 .await;
             if auth_changes.borrow().owner_generation != owner_generation {
-                payload_v2.success = false;
-                payload_v2.error = Some("account changed before sign-in completed".into());
+                error = Some("account changed before sign-in completed".into());
+            } else {
+                self.model_catalog.invalidate().await;
             }
         }
-        if payload_v2.success {
-            self.model_catalog.invalidate().await;
-        }
-        self.send_account_login_notifications(payload_v2).await;
+        self.send_account_login_notifications(AccountLoginCompletedNotification {
+            login_id: Some(login_id.to_string()),
+            success: error.is_none(),
+            error,
+            onboarding_entrypoint,
+        })
+        .await;
     }
 
     async fn logout_common(&self) -> std::result::Result<Option<AuthMode>, JSONRPCErrorError> {

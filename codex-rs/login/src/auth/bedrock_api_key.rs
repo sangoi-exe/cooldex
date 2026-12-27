@@ -5,6 +5,7 @@ use codex_config::types::AuthCredentialsStoreMode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::manager::SavedLogin;
 use super::manager::save_auth;
 use super::storage::AuthDotJson;
 use super::storage::AuthKeyringBackendKind;
@@ -33,7 +34,12 @@ pub fn login_with_bedrock_api_key(
     region: &str,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
-) -> std::io::Result<()> {
+) -> std::io::Result<SavedLogin> {
+    // Merge-safety anchor: the saved Bedrock login is bound to both the API key and the region.
+    let saved = BedrockApiKeyAuth {
+        api_key: api_key.to_string(),
+        region: region.to_string(),
+    };
     let auth_dot_json = AuthDotJson {
         auth_mode: Some(AuthMode::BedrockApiKey),
         openai_api_key: None,
@@ -41,10 +47,7 @@ pub fn login_with_bedrock_api_key(
         last_refresh: None,
         agent_identity: None,
         personal_access_token: None,
-        bedrock_api_key: Some(BedrockApiKeyAuth {
-            api_key: api_key.to_string(),
-            region: region.to_string(),
-        }),
+        bedrock_api_key: Some(saved.clone()),
         bedrock_access_keys: None,
     };
     save_auth(
@@ -52,7 +55,8 @@ pub fn login_with_bedrock_api_key(
         &auth_dot_json,
         auth_credentials_store_mode,
         keyring_backend_kind,
-    )
+    )?;
+    Ok(SavedLogin::BedrockApiKey(saved))
 }
 
 #[cfg(test)]

@@ -72,6 +72,7 @@ async fn session(server: &MockServer) -> anyhow::Result<(TempDir, AuthManager, A
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_switch_preserves_login_and_survives_reload() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     let (home, manager, snapshot) = session(&server).await?;
     let access_token = token("business", "user-1", "business");
@@ -142,6 +143,7 @@ async fn workspace_switch_preserves_login_and_survives_reload() -> anyhow::Resul
 #[serial(codex_auth_env)]
 async fn workspace_switch_rejects_stale_agent_identity_and_rolls_back_conditionally()
 -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     let (_home, manager, snapshot) = session(&server).await?;
     let original_auth = manager.auth_cached().unwrap();
@@ -203,7 +205,57 @@ async fn workspace_switch_rejects_stale_agent_identity_and_rolls_back_conditiona
 
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn refused_workspace_rollback_publishes_the_competing_login() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
+    let server = MockServer::start().await;
+    let (home, manager, _) = session(&server).await?;
+    Mock::given(method("POST"))
+        .and(body_json(json!({"workspace_id": "business"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": token("business", "user-1", "business")
+        })))
+        .mount(&server)
+        .await;
+    let switched = manager.switch_workspace("login-1", "business").await?;
+    let path = home.path().to_path_buf();
+    Mock::given(method("POST"))
+        .and(body_json(json!({"workspace_id": "personal"})))
+        .respond_with(move |_: &wiremock::Request| {
+            login_with_api_key(
+                &path,
+                "winner",
+                AuthCredentialsStoreMode::File,
+                AuthKeyringBackendKind::default(),
+            )
+            .unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": token("personal", "user-1", "plus")
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = manager
+        .rollback_workspace_switch(switched)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(manager.auth_cached().unwrap().api_key(), Some("winner"));
+    let stored = create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    )
+    .load_account_grant()?
+    .unwrap();
+    assert_eq!(stored.openai_api_key.as_deref(), Some("winner"));
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn workspace_mutation_readback_failure_clears_superseded_authority() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     for (workspace, plan) in [("business", "business"), ("personal", "plus")] {
         Mock::given(method("POST"))
@@ -266,6 +318,7 @@ async fn workspace_mutation_readback_failure_clears_superseded_authority() -> an
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_switch_rejection_preserves_current_login() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     for (status, response) in [
         (
             403,
@@ -305,6 +358,7 @@ async fn workspace_switch_rejection_preserves_current_login() -> anyhow::Result<
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_switch_obeys_workspace_policy() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     let (_home, manager, snapshot) = session(&server).await?;
     manager.set_forced_chatgpt_workspace_id(Some(vec!["personal".into()]));
@@ -327,6 +381,7 @@ async fn workspace_switch_obeys_workspace_policy() -> anyhow::Result<()> {
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_switch_does_not_restore_a_logged_out_session() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     let (home, manager, _) = session(&server).await?;
     let received = Arc::new(tokio::sync::Notify::new());
@@ -364,6 +419,7 @@ async fn workspace_switch_does_not_restore_a_logged_out_session() -> anyhow::Res
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_switch_rejects_a_session_from_a_previous_login() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let server = MockServer::start().await;
     let (home, manager, mut snapshot) = session(&server).await?;
     let session_id = manager
@@ -402,6 +458,7 @@ async fn workspace_switch_rejects_a_session_from_a_previous_login() -> anyhow::R
 #[tokio::test]
 #[serial(codex_auth_env)]
 async fn workspace_sso_only_commits_for_the_requesting_login_and_workspace() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
     let backend = MockServer::start().await;
     let (_home, manager, original) = session(&backend).await?;
     let login = manager.auth_cached().unwrap().workspace_login(
@@ -421,10 +478,27 @@ async fn workspace_sso_only_commits_for_the_requesting_login_and_workspace() -> 
     assert!(login.save(result("team", "different-user")?).is_err());
     assert!(login.save(result("other-workspace", "user-1")?).is_err());
     assert_eq!(login.storage.load_account_grant()?, Some(original.clone()));
-    login.save(result("team", "user-1")?)?;
-    let selected = login.storage.load_account_grant()?.unwrap().tokens.unwrap();
+    let saved = login.save(result("team", "user-1")?)?;
+    let mut refreshed = login.storage.load_account_grant()?.unwrap();
+    let selected = refreshed.tokens.as_mut().unwrap();
     assert_eq!(selected.account_id.as_deref(), Some("team"));
     assert_eq!(selected.login_owner_id.as_deref(), Some("login-1"));
+    selected.refresh_token = "rotated-token".into();
+    login.storage.save(&refreshed)?;
+    manager.activate_login(saved).await?;
+    assert_eq!(
+        manager.auth_cached().unwrap().get_current_auth_json(),
+        Some(refreshed.clone())
+    );
+
+    let saved = SavedLogin::chatgpt(refreshed.tokens.as_ref().unwrap());
+    refreshed.tokens.as_mut().unwrap().login_owner_id = Some("competitor".into());
+    login.storage.save(&refreshed)?;
+    assert!(manager.activate_login(saved).await.is_err());
+    assert_eq!(
+        manager.auth_cached().unwrap().get_current_auth_json(),
+        Some(refreshed)
+    );
     manager.logout().await?;
     assert!(login.save(result("team", "user-1")?).is_err());
     assert!(login.storage.load_account_grant()?.is_none());

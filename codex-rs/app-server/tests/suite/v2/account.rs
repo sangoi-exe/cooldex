@@ -386,6 +386,81 @@ async fn logout_account_removes_auth_and_notifies(enterprise_cleanup_failure: bo
     Ok(())
 }
 
+fn enable_auto_secret_storage(home: &Path) -> Result<()> {
+    let mut config = read_config_toml(home)?;
+    config
+        .as_table_mut()
+        .unwrap()
+        .insert("cli_auth_credentials_store".into(), "auto".into());
+    config["features"]
+        .as_table_mut()
+        .unwrap()
+        .insert("secret_auth_storage".into(), true.into());
+    std::fs::write(home.join("config.toml"), toml::to_string(&config)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bedrock_provider_commit_invalidates_warm_catalog_when_activation_fails() -> Result<()> {
+    let home = TempDir::new()?;
+    create_config_toml(home.path(), CreateConfigTomlParams::default())?;
+    enable_auto_secret_storage(home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .with_env_overrides(&[("OPENAI_API_KEY", None), ("CODEX_ACCESS_TOKEN", None)])
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let params = codex_app_server_protocol::ModelListParams {
+        cursor: None,
+        limit: Some(100),
+        include_hidden: Some(true),
+    };
+    let request = mcp.send_list_models_request(params.clone()).await?;
+    let initial: codex_app_server_protocol::ModelListResponse = mcp.read_response(request).await?;
+    assert!(
+        !initial
+            .data
+            .iter()
+            .any(|model| model.model == "openai.gpt-6-astra")
+    );
+
+    std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
+    let request = mcp
+        .send_login_account_request(json!({
+            "type": "amazonBedrock",
+            "apiKey": "synthetic-bedrock-key",
+            "region": "us-west-2",
+        }))
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request)),
+    )
+    .await??;
+    assert_eq!(error.error.message, "could not verify updated credentials");
+    assert_eq!(
+        read_config_toml(home.path())?["model_provider"].as_str(),
+        Some("amazon-bedrock")
+    );
+    assert!(
+        load_file_auth(home.path())?
+            .unwrap()
+            .bedrock_api_key
+            .is_some()
+    );
+
+    let request = mcp.send_list_models_request(params).await?;
+    let current: codex_app_server_protocol::ModelListResponse = mcp.read_response(request).await?;
+    assert!(
+        current
+            .data
+            .iter()
+            .any(|model| model.model == "openai.gpt-6-astra")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn unreadable_auto_store_rejects_login_completion_and_logout_of_fallback() -> Result<()> {
     let home = TempDir::new()?;
@@ -398,16 +473,7 @@ async fn unreadable_auto_store_rejects_login_completion_and_logout_of_fallback()
             ..Default::default()
         },
     )?;
-    let mut config = read_config_toml(home.path())?;
-    config
-        .as_table_mut()
-        .unwrap()
-        .insert("cli_auth_credentials_store".into(), "auto".into());
-    config["features"]
-        .as_table_mut()
-        .unwrap()
-        .insert("secret_auth_storage".into(), true.into());
-    std::fs::write(home.path().join("config.toml"), toml::to_string(&config)?)?;
+    enable_auto_secret_storage(home.path())?;
     login_with_api_key(
         home.path(),
         "previous-key",

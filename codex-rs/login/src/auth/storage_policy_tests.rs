@@ -485,6 +485,15 @@ fn auto_auth_storage_save_falls_back_when_keyring_errors() -> anyhow::Result<()>
         mock_keyring.saved_value(&key).is_none(),
         "keyring should not contain value when save fails"
     );
+
+    // A transient save failure can also leave a different preferred login readable.
+    let preferred = auth_with_prefix("preferred");
+    seed_secrets_backend_with_auth(&mock_keyring, codex_home.path(), &preferred)?;
+    mock_keyring.set_error(&key, KeyringError::Invalid("error".into(), "save".into()));
+    let replacement = auth_with_prefix("replacement");
+    storage.save(&replacement)?;
+    assert_eq!(storage.file_storage.load()?, Some(replacement));
+    assert_eq!(storage.load_account_grant()?, Some(preferred));
     Ok(())
 }
 

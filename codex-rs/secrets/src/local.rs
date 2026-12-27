@@ -196,12 +196,16 @@ impl LocalSecretsBackend {
 
     fn load_file(&self) -> Result<SecretsFile> {
         let path = self.secrets_path();
-        if !path.exists() {
-            return Ok(SecretsFile::new_empty());
-        }
-
-        let ciphertext = fs::read(&path)
-            .with_context(|| format!("failed to read secrets file at {}", path.display()))?;
+        let ciphertext = match fs::read(&path) {
+            Ok(ciphertext) => ciphertext,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SecretsFile::new_empty());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read secrets file at {}", path.display()));
+            }
+        };
         let passphrase = self.load_or_create_passphrase()?;
         let ciphertext_hash: [u8; 32] = Sha256::digest(&ciphertext).into();
         let passphrase_hash: [u8; 32] =
@@ -450,6 +454,24 @@ mod tests {
     use codex_keyring_store::tests::MockKeyringStore;
     use keyring::Error as KeyringError;
     use pretty_assertions::assert_eq;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_file_distinguishes_missing_secrets_from_invalid_parent() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let backend = LocalSecretsBackend::new(
+            home.path().to_path_buf(),
+            Arc::new(MockKeyringStore::default()),
+        );
+        assert!(backend.load_file()?.secrets.is_empty());
+        fs::write(home.path().join("secrets"), "not a directory")?;
+        let error = backend.load_file().expect_err("invalid secrets directory");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        Ok(())
+    }
 
     #[test]
     fn load_file_rejects_newer_schema_versions() -> Result<()> {

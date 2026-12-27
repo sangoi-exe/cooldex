@@ -2412,6 +2412,7 @@ dependencies = [
  "codex-login",
  "codex-model-provider",
  "codex-protocol",
+ "ctor 0.6.3",
  "http 1.4.0",
  "pretty_assertions",
  "serde",

@@ -638,7 +638,11 @@ async fn run_logout(config: &Config, logout_args: LogoutArgs) -> Result<()> {
     if matches!(server.auth, McpServerAuth::EmaAuth) {
         let auth_manager =
             AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true).await?;
-        let auth = auth_manager.auth().await;
+        // Merge-safety anchor: only the verified account may select a shared EMA grant.
+        auth_manager.reload_account_authority().await.map_err(|_| {
+            anyhow!("failed to verify active account credentials for enterprise logout")
+        })?;
+        let auth = auth_manager.auth_cached();
         let scope = ema_auth_scope(auth.as_ref())
             .context("Sign in to your Codex account before removing enterprise authorization")?;
         // Cleanup must remain available even when this server is no longer eligible

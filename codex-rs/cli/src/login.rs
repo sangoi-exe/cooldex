@@ -566,46 +566,32 @@ async fn logout_config_server(config: &Config) -> std::io::Result<bool> {
 pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
     let config = load_config_or_exit(cli_config_overrides).await;
     let auth_route_config = config.auth_route_config();
-    let config_server_logout = if config
-        .config_layer_stack
-        .requirements_toml()
-        .requires_remote_config()
-    {
-        logout_config_server(&config).await
-    } else {
-        Ok(false)
-    };
-
-    // Cleanup is independent of the current feature gate. Retain the grant lock
-    // through account removal so another process cannot commit a late login.
-    let enterprise_guard = async {
-        let Some(profile) = &config.mcp_enterprise_managed_auth else {
-            return Ok::<_, anyhow::Error>(None);
-        };
-        let auth = config
+    // Merge-safety anchor: an unverified fallback cannot select a grant for logout.
+    let enterprise_grant = if let Some(profile) = &config.mcp_enterprise_managed_auth {
+        let Ok(auth) = config
             .auth_config()
-            .load_auth(/*enable_codex_api_key_env*/ false)
-            .await?;
-        let Some(scope) = ema_auth_scope(auth.as_ref()) else {
-            return Ok(None);
+            .load_account_authority(/*enable_codex_api_key_env*/ false)
+            .await
+        else {
+            eprintln!("Error logging out: failed to verify active account credentials");
+            std::process::exit(1);
         };
+        ema_auth_scope(auth.as_ref()).map(|scope| (&profile.idp, scope))
+    } else {
+        None
+    };
+    // Keep the grant lock through account removal even when EMA is disabled.
+    let enterprise_guard = if let Some((idp, scope)) = enterprise_grant {
         EnterpriseOAuthCredentialGuard::acquire(
-            &profile.idp.credential_name(&scope),
-            &profile.idp.issuer,
+            &idp.credential_name(&scope),
+            &idp.issuer,
             config.auth_keyring_backend_kind(),
         )
         .await
         .map(Some)
-    }
-    .await;
-    let cleanup_failed = match &enterprise_guard {
-        Ok(Some(guard)) => guard.delete_tokens().is_err(),
-        Ok(None) => false,
-        Err(_) => true,
+    } else {
+        Ok(None)
     };
-    if cleanup_failed {
-        eprintln!("Warning: failed to remove enterprise authorization; continuing account logout");
-    }
 
     let logged_out = match logout_with_revoke(
         &config.codex_home,
@@ -621,7 +607,25 @@ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
             std::process::exit(1);
         }
     };
+    let cleanup_failed = match &enterprise_guard {
+        Ok(Some(guard)) => guard.delete_tokens().is_err(),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    if cleanup_failed {
+        eprintln!("Warning: failed to remove enterprise authorization; continuing account logout");
+    }
     drop(enterprise_guard);
+
+    let config_server_logout = if config
+        .config_layer_stack
+        .requirements_toml()
+        .requires_remote_config()
+    {
+        logout_config_server(&config).await
+    } else {
+        Ok(false)
+    };
 
     let cleared_bedrock_config =
         if let Some(paths) = ConfigEditsBuilder::bedrock_provider_config_paths_to_clear(&config) {

@@ -27,6 +27,7 @@ codex-protocol = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+ctor = { workspace = true }
 pretty_assertions = "1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

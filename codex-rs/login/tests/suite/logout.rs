@@ -29,6 +29,44 @@ use wiremock::matchers::path;
 const ACCESS_TOKEN: &str = "access-token";
 const REFRESH_TOKEN: &str = "refresh-token";
 
+#[cfg(unix)]
+#[serial_test::serial(auth_env)]
+#[tokio::test]
+async fn logout_refuses_unverified_stored_credentials_before_revocation() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    Mock::given(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let _endpoint = EnvGuard::set(
+        REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR,
+        format!("{}/oauth/revoke", server.uri()),
+    );
+    let home = TempDir::new()?;
+    save_auth(
+        home.path(),
+        &chatgpt_auth(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Secrets,
+    )?;
+    let fallback = home.path().join("auth.json");
+    let previous = std::fs::read(&fallback)?;
+    std::fs::write(home.path().join("secrets"), "not a directory")?;
+    let result = logout_with_revoke(
+        home.path(),
+        AuthCredentialsStoreMode::Auto,
+        AuthKeyringBackendKind::Secrets,
+        &codex_login::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(fallback)?, previous);
+    server.verify().await;
+    Ok(())
+}
+
 #[serial_test::serial(auth_env)]
 #[tokio::test]
 async fn logout_with_revoke_revokes_refresh_token_then_removes_auth() -> Result<()> {

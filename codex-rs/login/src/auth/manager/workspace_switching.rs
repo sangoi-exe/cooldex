@@ -43,7 +43,7 @@ impl std::fmt::Debug for WorkspaceLogin {
 }
 
 impl WorkspaceLogin {
-    pub(crate) fn save(&self, mut updated: AuthDotJson) -> io::Result<()> {
+    pub(crate) fn save(&self, mut updated: AuthDotJson) -> io::Result<SavedLogin> {
         let previous = self
             .original
             .tokens
@@ -66,7 +66,10 @@ impl WorkspaceLogin {
             ));
         }
         tokens.login_owner_id.clone_from(&previous.login_owner_id);
-        replace_if_current(self.storage.as_ref(), &self.original, &updated)
+        // Merge-safety anchor: workspace sign-in retains the original session, not the fresh callback owner.
+        let saved = SavedLogin::chatgpt(tokens);
+        replace_if_current(self.storage.as_ref(), &self.original, &updated)?;
+        Ok(saved)
     }
 }
 
@@ -219,7 +222,8 @@ impl AuthManager {
         updated.agent_identity = None;
         replace_if_current(auth.storage().as_ref(), &snapshot, &updated)?;
         // Merge-safety anchor: verify the exact committed workspace on switch and rollback before reporting success.
-        self.activate_replacement(Some(&updated)).await?;
+        self.activate_replacement(|auth| auth.get_current_auth_json().as_ref() == Some(&updated))
+            .await?;
         Ok(WorkspaceSwitch {
             storage: auth.storage().clone(),
             previous: snapshot,
@@ -237,6 +241,7 @@ impl AuthManager {
         if self.has_external_auth()
             || switched.storage.load_account_grant()?.as_ref() != Some(&switched.selected)
         {
+            let _ = self.reload_account_authority().await;
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Account credentials changed",
@@ -261,12 +266,19 @@ impl AuthManager {
         // The exchange also selects the workspace used by the server on the next refresh.
         self.exchange_workspace_token(&selected.access_token, previous_workspace, user)
             .await?;
-        replace_if_current(
+        if let Err(error) = replace_if_current(
             switched.storage.as_ref(),
             &switched.selected,
             &switched.previous,
-        )?;
-        self.activate_replacement(Some(&switched.previous)).await
+        ) {
+            // Merge-safety anchor: a competing login during the exchange wins both storage and cache, but the rollback still failed.
+            let _ = self.reload_account_authority().await;
+            return Err(error);
+        }
+        self.activate_replacement(|auth| {
+            auth.get_current_auth_json().as_ref() == Some(&switched.previous)
+        })
+        .await
     }
 
     pub(super) async fn exchange_workspace_token(

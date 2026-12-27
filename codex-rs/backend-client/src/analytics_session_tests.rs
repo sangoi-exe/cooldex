@@ -16,6 +16,13 @@ use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 
+#[ctor::ctor]
+fn isolate_stored_credentials() {
+    // Safety: this test binary has not started any test threads. An inherited token
+    // would take precedence over the synthetic accounts and could initiate hydration.
+    unsafe { std::env::remove_var(codex_login::CODEX_ACCESS_TOKEN_ENV_VAR) };
+}
+
 enum RefreshOutcome {
     Accepted,
     Rejected,

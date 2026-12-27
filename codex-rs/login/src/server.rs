@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use crate::auth::AuthDotJson;
 use crate::auth::AuthKeyringBackendKind;
+use crate::auth::SavedLogin;
 use crate::auth::WorkspaceLogin;
 use crate::auth::save_auth;
 use crate::callback_params::LIFE_SCIENCES_OAUTH_STATE_SUFFIX;
@@ -134,7 +135,7 @@ impl ServerOptions {
 pub struct LoginServer {
     pub auth_url: String,
     pub actual_port: u16,
-    server_handle: tokio::task::JoinHandle<io::Result<LoginCallbackResult>>,
+    server_handle: tokio::task::JoinHandle<io::Result<(LoginCallbackResult, SavedLogin)>>,
     shutdown_handle: ShutdownHandle,
 }
 
@@ -146,8 +147,10 @@ impl LoginServer {
             .map(|_| ())
     }
 
-    /// Waits for login to finish and returns allowlisted callback metadata.
-    pub async fn block_until_done_with_callback_result(self) -> io::Result<LoginCallbackResult> {
+    /// Returns allowlisted callback metadata and the identity of the persisted login.
+    pub async fn block_until_done_with_callback_result(
+        self,
+    ) -> io::Result<(LoginCallbackResult, SavedLogin)> {
         self.server_handle
             .await
             .map_err(|err| io::Error::other(format!("login server thread panicked: {err:?}")))?
@@ -232,7 +235,8 @@ pub fn run_login_server(opts: ServerOptions) -> io::Result<LoginServer> {
         let shutdown_notify = shutdown_notify.clone();
         let server = server;
         let task = async move {
-            let mut callback_result = LoginCallbackResult::default();
+            // Merge-safety anchor: the success redirect alone cannot prove which login the callback persisted.
+            let mut callback_result = None;
             let result = loop {
                 tokio::select! {
                     _ = shutdown_notify.notified() => {
@@ -261,7 +265,7 @@ pub fn run_login_server(opts: ServerOptions) -> io::Result<LoginServer> {
                                 None
                             }
                             HandledRequest::RedirectWithHeader { header, result } => {
-                                callback_result = result;
+                                callback_result = Some(result);
                                 let redirect = Response::empty(302).with_header(header);
                                 let _ = tokio::task::spawn_blocking(move || req.respond(redirect)).await;
                                 None
@@ -280,7 +284,9 @@ pub fn run_login_server(opts: ServerOptions) -> io::Result<LoginServer> {
                                     )
                                 })
                                 .await;
-                                Some(result.map(|()| callback_result))
+                                Some(result.and_then(|()| {
+                                    callback_result.take().ok_or_else(|| io::Error::other("Login was not completed"))
+                                }))
                             }
                             HandledRequest::RedirectAndExit { header, result } => {
                                 match tokio::task::spawn_blocking(move || {
@@ -333,11 +339,11 @@ enum HandledRequest {
     Response(Response<Cursor<Vec<u8>>>),
     RedirectWithHeader {
         header: Header,
-        result: LoginCallbackResult,
+        result: (LoginCallbackResult, SavedLogin),
     },
     RedirectAndExit {
         header: Header,
-        result: LoginCallbackResult,
+        result: (LoginCallbackResult, SavedLogin),
     },
     ResponseAndExit {
         headers: Vec<Header>,
@@ -448,15 +454,18 @@ async fn process_request(
                         obtain_api_key(&client, &opts.issuer, &opts.client_id, &tokens.id_token)
                             .await
                             .ok();
-                    if let Err(err) = persist_tokens_async(opts, api_key.clone(), &tokens).await {
-                        eprintln!("Persist error: {err}");
-                        return login_error_response(
-                            "Sign-in completed but credentials could not be saved locally.",
-                            io::ErrorKind::Other,
-                            Some("persist_failed"),
-                            Some(&err.to_string()),
-                        );
-                    }
+                    let saved = match persist_tokens_async(opts, api_key, &tokens).await {
+                        Ok(saved) => saved,
+                        Err(err) => {
+                            eprintln!("Persist error: {err}");
+                            return login_error_response(
+                                "Sign-in completed but credentials could not be saved locally.",
+                                io::ErrorKind::Other,
+                                Some("persist_failed"),
+                                Some(&err.to_string()),
+                            );
+                        }
+                    };
 
                     let redirect = compose_success_url(
                         actual_port,
@@ -473,11 +482,11 @@ async fn process_request(
                         Ok(header) => match redirect {
                             LoginSuccessRedirect::Local(_) => HandledRequest::RedirectWithHeader {
                                 header,
-                                result: callback_result,
+                                result: (callback_result, saved),
                             },
                             LoginSuccessRedirect::Hosted(_) => HandledRequest::RedirectAndExit {
                                 header,
-                                result: callback_result,
+                                result: (callback_result, saved),
                             },
                         },
                         Err(_) => login_error_response(
@@ -836,7 +845,7 @@ pub(crate) async fn persist_tokens_async(
     opts: &ServerOptions,
     api_key: Option<String>,
     exchanged: &ExchangedTokens,
-) -> io::Result<()> {
+) -> io::Result<SavedLogin> {
     // Reuse existing synchronous logic but run it off the async runtime.
     let codex_home = opts.codex_home.clone();
     let auth_credentials_store_mode = opts.cli_auth_credentials_store_mode;
@@ -869,6 +878,7 @@ pub(crate) async fn persist_tokens_async(
             {
                 tokens.account_id = Some(acc.to_string());
             }
+            let saved = SavedLogin::chatgpt(&tokens);
             let auth = AuthDotJson {
                 auth_mode: Some(AuthMode::Chatgpt),
                 openai_api_key: api_key,
@@ -887,7 +897,8 @@ pub(crate) async fn persist_tokens_async(
                 &auth,
                 auth_credentials_store_mode,
                 keyring_backend_kind,
-            )
+            )?;
+            Ok(saved)
         })
     });
 

@@ -71,6 +71,7 @@ fn auth_owner_generation_distinguishes_refreshes_from_identity_changes() {
 #[tokio::test]
 #[serial_test::serial(codex_auth_env)]
 async fn auth_refresh_read_failure_is_transient_and_preserves_network_permit() {
+    let _access_token = super::tests::remove_access_token_env_var();
     let home = tempfile::tempdir().unwrap();
     let storage = FileAuthStorage::new(home.path().to_path_buf());
     let initial = chatgpt_auth("user-a", "workspace-a", "token-1");
@@ -165,6 +166,7 @@ async fn auth_refresh_read_failure_is_transient_and_preserves_network_permit() {
 #[tokio::test]
 #[serial_test::serial(codex_auth_env)]
 async fn committed_mutations_revoke_the_old_owner_when_reselection_fails() -> std::io::Result<()> {
+    let _access_token = super::tests::remove_access_token_env_var();
     for mutation in ["logout", "revoke", "login"] {
         let home = tempfile::tempdir()?;
         let save_key = |key| {
@@ -204,8 +206,8 @@ async fn committed_mutations_revoke_the_old_owner_when_reselection_fails() -> st
         let _env = super::tests::EnvVarGuard::set(CODEX_ACCESS_TOKEN_ENV_VAR, "malformed-jwt");
         match mutation {
             "login" => {
-                save_key("new-key")?;
-                assert!(manager.activate_login().await.is_err());
+                let saved = save_key("new-key")?;
+                assert!(manager.activate_login(saved).await.is_err());
             }
             "logout" => assert!(manager.logout().await?),
             _ => assert!(manager.logout_with_revoke().await?),
@@ -229,6 +231,7 @@ async fn committed_mutations_revoke_the_old_owner_when_reselection_fails() -> st
 #[tokio::test]
 #[serial_test::serial(codex_auth_env)]
 async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std::io::Result<()> {
+    let _access_token = super::tests::remove_access_token_env_var();
     let home = tempfile::tempdir()?;
     let save_key = |key| {
         login_with_api_key(
@@ -249,7 +252,7 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
         crate::test_support::transport_default_auth_route_config(),
     )
     .await;
-    save_key("fallback")?;
+    let saved = save_key("fallback")?;
     // Reading a directory fails before requesting a platform keyring passphrase.
     let preferred = home.path().join("secrets/codex_auth.age");
     std::fs::create_dir_all(&preferred)?;
@@ -257,7 +260,7 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
     assert_eq!(manager.auth_cached().unwrap().api_key(), Some("first"));
     manager.reload_active(ManagedRead::Ordinary).await?;
     assert_eq!(manager.auth_cached().unwrap().api_key(), Some("fallback"));
-    assert!(manager.activate_login().await.is_err());
+    assert!(manager.activate_login(saved).await.is_err());
     assert!(manager.auth_cached().is_none());
     std::fs::remove_dir(preferred)?;
     manager.reload_account_authority().await?;
@@ -266,7 +269,63 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
 }
 
 #[tokio::test]
+#[serial_test::serial(codex_auth_env)]
+async fn activation_rejects_a_different_readable_winner_and_publishes_it() -> std::io::Result<()> {
+    let _access_token = super::tests::remove_access_token_env_var();
+    let home = tempfile::tempdir()?;
+    let mode = AuthCredentialsStoreMode::File;
+    let preferred = AuthCredentialsStoreMode::Ephemeral;
+    let backend = AuthKeyringBackendKind::Secrets;
+    let manager = AuthManager::new(
+        home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::Auto,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        backend,
+        crate::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let saved = login_with_api_key(home.path(), "fallback", mode, backend)?;
+    login_with_api_key(home.path(), "preferred", preferred, backend)?;
+    assert!(manager.activate_login(saved).await.is_err());
+    assert_eq!(manager.auth_cached().unwrap().api_key(), Some("preferred"));
+
+    let saved = crate::login_with_bedrock_api_key(home.path(), "key", "us-east-1", mode, backend)?;
+    crate::login_with_bedrock_api_key(home.path(), "key", "us-west-2", preferred, backend)?;
+    assert!(manager.activate_login(saved).await.is_err());
+    assert!(
+        matches!(manager.auth_cached(), Some(CodexAuth::BedrockApiKey(key)) if key.region == "us-west-2")
+    );
+
+    let saved = crate::login_with_bedrock_access_keys(
+        home.path(),
+        "id",
+        "secret",
+        Some("new"),
+        mode,
+        backend,
+    )?;
+    crate::login_with_bedrock_access_keys(
+        home.path(),
+        "id",
+        "secret",
+        Some("old"),
+        preferred,
+        backend,
+    )?;
+    assert!(manager.activate_login(saved).await.is_err());
+    assert!(
+        matches!(manager.auth_cached(), Some(CodexAuth::BedrockAccessKeys(keys)) if keys.session_token.as_deref() == Some("old"))
+    );
+    logout(home.path(), preferred, backend)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial(codex_auth_env)]
 async fn auth_owner_generation_preserves_logout_and_switches_when_coalesced() {
+    let _access_token = super::tests::remove_access_token_env_var();
     let home = tempfile::tempdir().unwrap();
     let initial = chatgpt_auth("user-a", "workspace-a", "token-1");
     let manager =

@@ -212,7 +212,7 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     assert!(success_resp.status().is_success());
 
     // Wait for server shutdown
-    let callback_result = server.block_until_done_with_callback_result().await?;
+    let (callback_result, saved) = server.block_until_done_with_callback_result().await?;
     assert_eq!(
         callback_result,
         LoginCallbackResult {
@@ -224,6 +224,20 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     let auth_path = codex_home.join("auth.json");
     let data = std::fs::read_to_string(&auth_path)?;
     let json: serde_json::Value = serde_json::from_str(&data)?;
+    let codex_login::SavedLogin::Chatgpt {
+        login_owner_id,
+        account_id,
+        ..
+    } = saved
+    else {
+        panic!("expected a managed login");
+    };
+    assert!(login_owner_id.is_some());
+    assert_eq!(
+        login_owner_id.as_deref(),
+        json["tokens"]["login_owner_id"].as_str()
+    );
+    assert_eq!(account_id.as_deref(), json["tokens"]["account_id"].as_str());
     // The following assert is here because of the old oauth flow that exchanges tokens for an
     // API key. See obtain_api_key in server.rs for details. Once we remove this old mechanism
     // from the code, this test should be updated to expect that the API key is no longer present.

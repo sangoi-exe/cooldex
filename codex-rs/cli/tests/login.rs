@@ -272,6 +272,76 @@ fn logout_clears_only_the_selected_bedrock_provider() -> Result<()> {
 }
 
 #[tokio::test]
+async fn logout_rejects_unverified_fallback_before_enterprise_cleanup_or_revoke() -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(path("/backend-api/wham/config/bundle"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "config_toml": {"enterprise_managed": []},
+            "requirements_toml": {"enterprise_managed": []},
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"cli_auth_credentials_store = "auto"
+chatgpt_base_url = "{}/backend-api"
+[features]
+secret_auth_storage = true
+use_xaa = false
+[mcp_enterprise_managed_auth.idp]
+issuer = "https://idp.example"
+client_id = "enterprise-client"
+[mcp_servers.enterprise]
+url = "https://resource.example/mcp"
+auth = "ema_auth"
+bearer_token_env_var = "UNUSED_TOKEN"
+"#,
+            server.uri()
+        ),
+    )?;
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("account-access")
+            .refresh_token("fallback-refresh")
+            .account_id("workspace")
+            .chatgpt_user_id("user"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let fallback = read_auth_json(home.path())?;
+    // The encrypted store fails before any keyring access, even on an ordinary fallback read.
+    std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
+    for args in [&["mcp", "logout", "enterprise"][..], &["logout"]] {
+        codex_command(home.path())?
+            .current_dir(home.path())
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env(
+                REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR,
+                format!("{}/oauth/revoke", server.uri()),
+            )
+            .env_remove("CODEX_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+            .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+            .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains("failed to verify active account credentials"));
+        assert_eq!(read_auth_json(home.path())?, fallback);
+        assert!(!home.path().join("mcp-oauth-locks").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Result<()> {
     let server = MockServer::start().await;
     Mock::given(path("/backend-api/wham/config/bundle"))

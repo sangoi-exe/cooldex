@@ -2349,7 +2349,7 @@ impl Drop for EnvVarGuard {
     }
 }
 
-fn remove_access_token_env_var() -> EnvVarGuard {
+pub(super) fn remove_access_token_env_var() -> EnvVarGuard {
     EnvVarGuard::remove(CODEX_ACCESS_TOKEN_ENV_VAR)
 }
 

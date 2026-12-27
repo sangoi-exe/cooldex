@@ -1066,16 +1066,15 @@ pub async fn logout_with_revoke(
     keyring_backend_kind: AuthKeyringBackendKind,
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<bool> {
-    let auth_dot_json = match load_auth_dot_json(
-        codex_home,
-        auth_credentials_store_mode,
-        keyring_backend_kind,
-    ) {
-        Ok(auth_dot_json) => auth_dot_json,
-        Err(err) => {
-            tracing::warn!("failed to load stored auth during logout: {err}");
-            None
-        }
+    // Merge-safety anchor: revoke the verified stored grant, not an environment override or an unverified Auto fallback.
+    let auth_dot_json = {
+        let _commit = auth_storage_commit_guard()?;
+        create_auth_storage(
+            codex_home.to_path_buf(),
+            auth_credentials_store_mode,
+            keyring_backend_kind,
+        )
+        .load_account_grant()?
     };
     if let Err(err) = revoke_auth_tokens(auth_dot_json.as_ref(), auth_route_config).await {
         tracing::warn!("failed to revoke auth tokens during logout: {err}");
@@ -1087,13 +1086,65 @@ pub async fn logout_with_revoke(
     )
 }
 
+/// Identity of the login just written. OAuth completion carries no token material.
+pub enum SavedLogin {
+    ApiKey(String),
+    BedrockApiKey(BedrockApiKeyAuth),
+    BedrockAccessKeys(BedrockAccessKeysAuth),
+    Chatgpt {
+        login_owner_id: Option<String>,
+        account_id: Option<String>,
+        user_id: Option<String>,
+    },
+}
+
+impl Debug for SavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedLogin").finish_non_exhaustive()
+    }
+}
+
+impl SavedLogin {
+    pub(crate) fn chatgpt(tokens: &TokenData) -> Self {
+        Self::Chatgpt {
+            login_owner_id: tokens.login_owner_id.clone(),
+            account_id: tokens.account_id.clone(),
+            user_id: tokens.id_token.chatgpt_user_id.clone(),
+        }
+    }
+
+    fn matches(&self, auth: &CodexAuth) -> bool {
+        match (self, auth) {
+            (Self::ApiKey(key), CodexAuth::ApiKey(current)) => *key == current.api_key,
+            (Self::BedrockApiKey(key), CodexAuth::BedrockApiKey(current)) => key == current,
+            (Self::BedrockAccessKeys(keys), CodexAuth::BedrockAccessKeys(current)) => {
+                keys == current
+            }
+            (
+                Self::Chatgpt {
+                    login_owner_id,
+                    account_id,
+                    user_id,
+                },
+                CodexAuth::Chatgpt(_),
+            ) => auth.get_current_token_data().is_some_and(|tokens| {
+                tokens.login_owner_id == *login_owner_id
+                    && tokens.account_id == *account_id
+                    && (login_owner_id.is_some()
+                        || (user_id.is_some() && tokens.id_token.chatgpt_user_id == *user_id))
+            }),
+            _ => false,
+        }
+    }
+}
+
 /// Store API-key credentials through the selected storage backend.
 pub fn login_with_api_key(
     codex_home: &Path,
     api_key: &str,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
-) -> std::io::Result<()> {
+) -> std::io::Result<SavedLogin> {
     let auth_dot_json = AuthDotJson {
         auth_mode: Some(AuthMode::ApiKey),
         openai_api_key: Some(api_key.to_string()),
@@ -1109,7 +1160,8 @@ pub fn login_with_api_key(
         &auth_dot_json,
         auth_credentials_store_mode,
         keyring_backend_kind,
-    )
+    )?;
+    Ok(SavedLogin::ApiKey(api_key.to_owned()))
 }
 
 /// Validate and store personal-access-token or Agent Identity credentials through
@@ -1300,14 +1352,32 @@ impl AuthConfig {
         &self,
         enable_codex_api_key_env: bool,
     ) -> std::io::Result<Option<CodexAuth>> {
-        self.load_auth_with_modes(enable_codex_api_key_env, /*allowed_auth_modes*/ None)
-            .await
+        self.load_auth_with_modes(
+            enable_codex_api_key_env,
+            /*allowed_auth_modes*/ None,
+            ManagedRead::Ordinary,
+        )
+        .await
+    }
+
+    /// Select the active account for grant cleanup without accepting an unreadable preferred store.
+    pub async fn load_account_authority(
+        &self,
+        enable_codex_api_key_env: bool,
+    ) -> std::io::Result<Option<CodexAuth>> {
+        self.load_auth_with_modes(
+            enable_codex_api_key_env,
+            /*allowed_auth_modes*/ None,
+            ManagedRead::Authoritative,
+        )
+        .await
     }
 
     async fn load_auth_with_modes(
         &self,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<&[AuthMode]>,
+        purpose: ManagedRead,
     ) -> std::io::Result<Option<CodexAuth>> {
         let allowed_login_methods = self.allowed_login_methods();
         let workspaces = self.effective_chatgpt_workspaces();
@@ -1325,7 +1395,7 @@ impl AuthConfig {
             &self.auth_route_config,
             /*cached_auth*/ None,
             allowed_auth_modes,
-            ManagedRead::Ordinary,
+            purpose,
         )
         .await?;
         Ok(auth.filter(|auth| self.allows_auth(auth)))
@@ -2361,7 +2431,11 @@ impl AuthManager {
         allowed_auth_modes: Option<Vec<AuthMode>>,
     ) -> Self {
         let managed_auth = auth_config
-            .load_auth_with_modes(enable_codex_api_key_env, allowed_auth_modes.as_deref())
+            .load_auth_with_modes(
+                enable_codex_api_key_env,
+                allowed_auth_modes.as_deref(),
+                ManagedRead::Ordinary,
+            )
             .await
             .ok()
             .flatten();
@@ -3094,11 +3168,15 @@ impl AuthManager {
     }
 
     /// Finish a committed sign-in. Never retain the superseded owner on read failure.
-    pub async fn activate_login(&self) -> std::io::Result<()> {
-        self.activate_replacement(/*expected*/ None).await
+    pub async fn activate_login(&self, saved: SavedLogin) -> std::io::Result<()> {
+        // Merge-safety anchor: a successful Auto save may have written only the fallback while a different preferred login remains readable.
+        self.activate_replacement(|auth| saved.matches(auth)).await
     }
 
-    async fn activate_replacement(&self, expected: Option<&AuthDotJson>) -> std::io::Result<()> {
+    async fn activate_replacement(
+        &self,
+        matches: impl Fn(&CodexAuth) -> bool,
+    ) -> std::io::Result<()> {
         // Merge-safety anchor: fence reads begun before the write without an intermediate logout on a successful switch.
         self.fence_credential_mutation(/*deleted*/ false)?;
         loop {
@@ -3108,10 +3186,7 @@ impl AuthManager {
                 .load_auth(ManagedRead::Authoritative)
                 .await
                 .unwrap_or_default();
-            let verified = auth.as_ref().is_some_and(|auth| {
-                expected
-                    .is_none_or(|expected| auth.get_current_auth_json().as_ref() == Some(expected))
-            });
+            let verified = auth.as_ref().is_some_and(&matches);
             if self.publish_reloaded_auth(generation, auth).is_some() {
                 return if verified {
                     Ok(())
