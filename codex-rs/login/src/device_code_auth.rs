@@ -227,12 +227,10 @@ pub async fn complete_device_code_login(
     crate::server::persist_tokens_async(&opts, /*api_key*/ None, &tokens).await
 }
 
-pub async fn run_device_code_login(opts: ServerOptions) -> std::io::Result<()> {
+pub async fn run_device_code_login(opts: ServerOptions) -> std::io::Result<crate::SavedLogin> {
     let device_code = request_device_code(&opts).await?;
     print_device_code_prompt(&device_code.verification_url, &device_code.user_code);
-    complete_device_code_login(opts, device_code)
-        .await
-        .map(|_| ())
+    complete_device_code_login(opts, device_code).await
 }
 
 #[cfg(test)]

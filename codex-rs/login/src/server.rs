@@ -140,11 +140,11 @@ pub struct LoginServer {
 }
 
 impl LoginServer {
-    /// Waits for the login callback loop to finish.
-    pub async fn block_until_done(self) -> io::Result<()> {
+    /// Merge-safety anchor: standalone callers need the saved identity to verify activation.
+    pub async fn block_until_done(self) -> io::Result<SavedLogin> {
         self.block_until_done_with_callback_result()
             .await
-            .map(|_| ())
+            .map(|(_, saved)| saved)
     }
 
     /// Returns allowlisted callback metadata and the identity of the persisted login.

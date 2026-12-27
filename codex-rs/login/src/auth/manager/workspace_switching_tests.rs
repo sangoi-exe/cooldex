@@ -457,6 +457,49 @@ async fn workspace_switch_rejects_a_session_from_a_previous_login() -> anyhow::R
 
 #[tokio::test]
 #[serial(codex_auth_env)]
+async fn managed_activation_checks_known_users_and_legacy_login_identity() -> anyhow::Result<()> {
+    let _access_token = super::super::tests::remove_access_token_env_var();
+    let server = MockServer::start().await;
+    let (home, manager, mut record) = session(&server).await?;
+    let storage = create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::default(),
+    );
+    for (owner, saved_user, current_user, expected) in [
+        (Some("login-1"), Some("user-1"), Some("user-2"), false),
+        (Some("login-1"), Some("user-1"), None, true),
+        (Some("login-1"), None, Some("user-1"), true),
+        (None, Some("user-1"), Some("user-1"), true),
+        (None, Some("user-1"), Some("user-2"), false),
+        (None, Some(" "), Some(" "), false),
+        (None, None, None, false),
+    ] {
+        let tokens = record.tokens.as_mut().unwrap();
+        tokens.login_owner_id = owner.map(str::to_owned);
+        tokens.id_token.chatgpt_user_id = saved_user.map(str::to_owned);
+        let saved = SavedLogin::chatgpt(tokens);
+        let rotated = current_user
+            .map(|user| token("personal", user, "plus"))
+            .unwrap_or_else(|| "e30.e30.signature".into());
+        tokens.id_token = parse_chatgpt_jwt_claims(&rotated)?;
+        tokens.access_token = rotated;
+        storage.save(&record)?;
+        assert_eq!(manager.activate_login(saved).await.is_ok(), expected);
+        assert_eq!(
+            manager
+                .auth_cached()
+                .unwrap()
+                .get_chatgpt_user_id()
+                .as_deref(),
+            current_user
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
 async fn workspace_sso_only_commits_for_the_requesting_login_and_workspace() -> anyhow::Result<()> {
     let _access_token = super::super::tests::remove_access_token_env_var();
     let backend = MockServer::start().await;

@@ -8,12 +8,20 @@ use codex_login::AuthManager;
 use codex_login::CLIENT_ID;
 use codex_login::CLIENT_ID_OVERRIDE_ENV_VAR;
 use codex_login::CODEX_ACCESS_TOKEN_ENV_VAR;
+use codex_login::CODEX_API_KEY_ENV_VAR;
+use codex_login::LogoutError;
+use codex_login::OPENAI_API_KEY_ENV_VAR;
 use codex_login::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
+use codex_login::load_auth_dot_json;
+use codex_login::login_with_api_key;
 use codex_login::logout_with_revoke;
 use codex_login::save_auth;
 use codex_login::token_data::IdTokenInfo;
 use codex_login::token_data::TokenData;
 use codex_protocol::auth::AuthMode;
+use codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR;
+use codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR;
+use codex_protocol::shell_environment::OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -61,9 +69,35 @@ async fn logout_refuses_unverified_stored_credentials_before_revocation() -> Res
         &codex_login::test_support::transport_default_auth_route_config(),
     )
     .await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(LogoutError::Verification(_))));
     assert_eq!(std::fs::read(fallback)?, previous);
     server.verify().await;
+    Ok(())
+}
+
+#[serial_test::serial(auth_env)]
+#[tokio::test]
+async fn verified_logout_reports_removal_failure_after_clearing_ephemeral_auth() -> Result<()> {
+    let home = TempDir::new()?;
+    let backend = AuthKeyringBackendKind::Secrets;
+    let ephemeral = AuthCredentialsStoreMode::Ephemeral;
+    login_with_api_key(home.path(), "ephemeral", ephemeral, backend)?;
+    assert!(load_auth_dot_json(home.path(), ephemeral, backend)?.is_some());
+    let fallback = home.path().join("auth.json");
+    let contents = r#"{"OPENAI_API_KEY":"managed"}"#;
+    std::fs::write(&fallback, contents)?;
+    // Managed selection can read the file, but removal cannot acquire its write lock.
+    std::fs::create_dir(home.path().join("auth.lock"))?;
+    let result = logout_with_revoke(
+        home.path(),
+        AuthCredentialsStoreMode::File,
+        backend,
+        &codex_login::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    assert!(matches!(result, Err(LogoutError::Removal(_))));
+    assert!(load_auth_dot_json(home.path(), ephemeral, backend)?.is_none());
+    assert_eq!(std::fs::read_to_string(fallback)?, contents);
     Ok(())
 }
 
@@ -217,6 +251,16 @@ async fn logout_with_revoke_removes_auth_when_revoke_fails() -> Result<()> {
 async fn auth_manager_logout_with_revoke_uses_cached_auth() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
+    let _environment = [
+        CODEX_API_KEY_ENV_VAR,
+        OPENAI_API_KEY_ENV_VAR,
+        CODEX_ACCESS_TOKEN_ENV_VAR,
+        OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+        OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR,
+        OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR,
+        CLIENT_ID_OVERRIDE_ENV_VAR,
+    ]
+    .map(EnvGuard::remove);
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
@@ -321,6 +365,15 @@ struct EnvGuard {
 }
 
 impl EnvGuard {
+    fn remove(key: &'static str) -> Self {
+        let original = std::env::var_os(key);
+        // SAFETY: auth_env serializes the tests and Drop restores the original value.
+        unsafe {
+            std::env::remove_var(key);
+        }
+        Self { key, original }
+    }
+
     fn set(key: &'static str, value: String) -> Self {
         let original = std::env::var_os(key);
         // SAFETY: these tests execute serially, so updating the process environment is safe.

@@ -11,10 +11,13 @@ use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::Config;
 use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
+use codex_login::AuthConfig;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::AuthManager;
 use codex_login::AuthRouteConfig;
 use codex_login::CLIENT_ID;
+use codex_login::LogoutError;
+use codex_login::SavedLogin;
 use codex_login::ServerOptions;
 use codex_login::is_workload_identity_selected;
 use codex_login::login_with_access_token;
@@ -148,7 +151,7 @@ pub async fn login_with_chatgpt(
     cli_auth_credentials_store_mode: AuthCredentialsStoreMode,
     auth_keyring_backend_kind: AuthKeyringBackendKind,
     auth_route_config: AuthRouteConfig,
-) -> std::io::Result<()> {
+) -> std::io::Result<SavedLogin> {
     clear_existing_auth_before_login(
         &codex_home,
         cli_auth_credentials_store_mode,
@@ -206,12 +209,20 @@ fn finish_login(result: std::io::Result<()>) -> ! {
     }
 }
 
+// Merge-safety anchor: an OAuth save is not proof that the caller selected that login.
+async fn finish_oauth_login(auth: AuthConfig, result: std::io::Result<SavedLogin>) -> ! {
+    finish_login(match result {
+        Ok(saved) => auth.verify_login(saved).await,
+        Err(error) => Err(error),
+    })
+}
+
 async fn run_interactive_login<F>(
     cli_config_overrides: CliConfigOverrides,
     chatgpt_login: impl FnOnce(Config) -> F,
 ) -> !
 where
-    F: std::future::Future<Output = std::io::Result<()>>,
+    F: std::future::Future<Output = std::io::Result<SavedLogin>>,
 {
     let mut config = load_config_or_exit(cli_config_overrides.clone()).await;
     if !config
@@ -220,7 +231,7 @@ where
         .requires_remote_config()
     {
         let _login_log_guard = init_login_file_logging(&config);
-        finish_login(chatgpt_login(config).await);
+        finish_oauth_login(config.auth_config(), chatgpt_login(config).await).await;
     }
 
     let result =
@@ -450,39 +461,24 @@ pub async fn run_login_with_device_code_fallback_to_browser(
     }
     opts.open_browser = false;
 
-    match run_device_code_login(opts.clone()).await {
-        Ok(()) => {
-            eprintln!("{LOGIN_SUCCESS_MESSAGE}");
-            std::process::exit(0);
-        }
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                eprintln!("Device code login is not enabled; falling back to browser login.");
-                match run_login_server(opts) {
-                    Ok(server) => {
-                        print_login_server_start(server.actual_port, &server.auth_url);
-                        match server.block_until_done().await {
-                            Ok(()) => {
-                                eprintln!("{LOGIN_SUCCESS_MESSAGE}");
-                                std::process::exit(0);
-                            }
-                            Err(e) => {
-                                eprintln!("Error logging in: {e}");
-                                std::process::exit(1);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("Error logging in: {e}");
-                        std::process::exit(1);
-                    }
+    let result = match run_device_code_login(opts.clone()).await {
+        Ok(saved) => Ok(saved),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Device code login is not enabled; falling back to browser login.");
+            match run_login_server(opts) {
+                Ok(server) => {
+                    print_login_server_start(server.actual_port, &server.auth_url);
+                    server.block_until_done().await
                 }
-            } else {
-                eprintln!("Error logging in with device code: {e}");
-                std::process::exit(1);
+                Err(error) => Err(error),
             }
         }
-    }
+        Err(e) => {
+            eprintln!("Error logging in with device code: {e}");
+            std::process::exit(1);
+        }
+    };
+    finish_oauth_login(config.auth_config(), result).await
 }
 
 pub async fn run_login_status(cli_config_overrides: CliConfigOverrides) -> ! {
@@ -593,7 +589,7 @@ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
         Ok(None)
     };
 
-    let logged_out = match logout_with_revoke(
+    let account_logout = match logout_with_revoke(
         &config.codex_home,
         config.cli_auth_credentials_store_mode,
         config.auth_keyring_backend_kind(),
@@ -601,8 +597,10 @@ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
     )
     .await
     {
-        Ok(logged_out) => logged_out,
-        Err(err) => {
+        Ok(logged_out) => Ok(logged_out),
+        // Merge-safety anchor: partial removal still requires cleanup of the verified grant.
+        Err(LogoutError::Removal(err)) => Err(err),
+        Err(LogoutError::Verification(err)) => {
             eprintln!("Error logging out: {err}");
             std::process::exit(1);
         }
@@ -627,6 +625,13 @@ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
         Ok(false)
     };
 
+    let logged_out = match account_logout {
+        Ok(logged_out) => logged_out,
+        Err(err) => {
+            eprintln!("Error logging out: {err}");
+            std::process::exit(1);
+        }
+    };
     let cleared_bedrock_config =
         if let Some(paths) = ConfigEditsBuilder::bedrock_provider_config_paths_to_clear(&config) {
             let edits = paths

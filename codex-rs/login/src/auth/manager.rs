@@ -1060,21 +1060,31 @@ pub fn logout(
     storage.delete()
 }
 
+/// Only a removal error leaves a verified scope for independent cleanup.
+#[derive(Debug, Error)]
+pub enum LogoutError {
+    #[error(transparent)]
+    Verification(std::io::Error),
+    #[error(transparent)]
+    Removal(std::io::Error),
+}
+
 pub async fn logout_with_revoke(
     codex_home: &Path,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
     auth_route_config: &AuthRouteConfig,
-) -> std::io::Result<bool> {
+) -> Result<bool, LogoutError> {
     // Merge-safety anchor: revoke the verified stored grant, not an environment override or an unverified Auto fallback.
     let auth_dot_json = {
-        let _commit = auth_storage_commit_guard()?;
+        let _commit = auth_storage_commit_guard().map_err(LogoutError::Verification)?;
         create_auth_storage(
             codex_home.to_path_buf(),
             auth_credentials_store_mode,
             keyring_backend_kind,
         )
-        .load_account_grant()?
+        .load_account_grant()
+        .map_err(LogoutError::Verification)?
     };
     if let Err(err) = revoke_auth_tokens(auth_dot_json.as_ref(), auth_route_config).await {
         tracing::warn!("failed to revoke auth tokens during logout: {err}");
@@ -1084,6 +1094,7 @@ pub async fn logout_with_revoke(
         auth_credentials_store_mode,
         keyring_backend_kind,
     )
+    .map_err(LogoutError::Removal)
 }
 
 /// Identity of the login just written. OAuth completion carries no token material.
@@ -1128,10 +1139,20 @@ impl SavedLogin {
                 },
                 CodexAuth::Chatgpt(_),
             ) => auth.get_current_token_data().is_some_and(|tokens| {
+                // Merge-safety anchor: rotation can omit a user claim, but a stable login owner cannot override conflicting known users.
                 tokens.login_owner_id == *login_owner_id
                     && tokens.account_id == *account_id
-                    && (login_owner_id.is_some()
-                        || (user_id.is_some() && tokens.id_token.chatgpt_user_id == *user_id))
+                    && match (
+                        user_id.as_deref(),
+                        tokens.id_token.chatgpt_user_id.as_deref(),
+                    ) {
+                        (Some(saved), Some(current)) => {
+                            !saved.trim().is_empty() && saved == current
+                        }
+                        _ => login_owner_id
+                            .as_deref()
+                            .is_some_and(|owner| !owner.trim().is_empty()),
+                    }
             }),
             _ => false,
         }
@@ -1360,7 +1381,21 @@ impl AuthConfig {
         .await
     }
 
-    /// Select the active account for grant cleanup without accepting an unreadable preferred store.
+    /// Verify the login selected by the standalone client, including policy and environment precedence.
+    pub async fn verify_login(&self, saved: SavedLogin) -> std::io::Result<()> {
+        if let Ok(Some(auth)) = self
+            .load_account_authority(/*enable_codex_api_key_env*/ true)
+            .await
+            && saved.matches(&auth)
+        {
+            return Ok(());
+        }
+        Err(std::io::Error::other(
+            "could not verify updated credentials",
+        ))
+    }
+
+    /// Select the active account without accepting an unreadable preferred store.
     pub async fn load_account_authority(
         &self,
         enable_codex_api_key_env: bool,

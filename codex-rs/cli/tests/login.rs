@@ -271,26 +271,19 @@ fn logout_clears_only_the_selected_bedrock_provider() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn logout_rejects_unverified_fallback_before_enterprise_cleanup_or_revoke() -> Result<()> {
-    let server = MockServer::start().await;
+async fn enterprise_logout_home(server: &MockServer, store: &str) -> Result<TempDir> {
     Mock::given(path("/backend-api/wham/config/bundle"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "config_toml": {"enterprise_managed": []},
             "requirements_toml": {"enterprise_managed": []},
         })))
-        .mount(&server)
-        .await;
-    Mock::given(path("/oauth/revoke"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&server)
+        .mount(server)
         .await;
     let home = TempDir::new()?;
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            r#"cli_auth_credentials_store = "auto"
+            r#"cli_auth_credentials_store = "{store}"
 chatgpt_base_url = "{}/backend-api"
 [features]
 secret_auth_storage = true
@@ -314,6 +307,18 @@ bearer_token_env_var = "UNUSED_TOKEN"
             .chatgpt_user_id("user"),
         AuthCredentialsStoreMode::File,
     )?;
+    Ok(home)
+}
+
+#[tokio::test]
+async fn logout_rejects_unverified_fallback_before_enterprise_cleanup_or_revoke() -> Result<()> {
+    let server = MockServer::start().await;
+    let home = enterprise_logout_home(&server, "auto").await?;
+    Mock::given(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
     let fallback = read_auth_json(home.path())?;
     // The encrypted store fails before any keyring access, even on an ordinary fallback read.
     std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
@@ -338,6 +343,64 @@ bearer_token_env_var = "UNUSED_TOKEN"
         assert_eq!(read_auth_json(home.path())?, fallback);
         assert!(!home.path().join("mcp-oauth-locks").exists());
     }
+    Ok(())
+}
+
+fn enterprise_login_generation(home: &Path) -> Result<std::path::PathBuf> {
+    for entry in std::fs::read_dir(home.join("mcp-oauth-locks"))? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "enterprise-generation")
+        {
+            return Ok(path);
+        }
+    }
+    anyhow::bail!("expected enterprise login generation")
+}
+
+#[tokio::test]
+async fn logout_invalidates_enterprise_login_after_verified_account_removal_fails() -> Result<()> {
+    let server = MockServer::start().await;
+    let home = enterprise_logout_home(&server, "file").await?;
+    let root = home.path().to_path_buf();
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .respond_with(move |_: &wiremock::Request| {
+            // Stop grant deletion at version invalidation, before any keyring access.
+            let generation = enterprise_login_generation(&root).expect("locked login generation");
+            std::fs::create_dir(generation.with_extension("enterprise-credential-version"))
+                .expect("obstruct credential version update");
+            // The verified grant has reached revocation. Make local removal fail.
+            let auth = root.join("auth.json");
+            std::fs::remove_file(&auth).expect("remove fixture");
+            std::fs::create_dir(&auth).expect("obstruct removal");
+            ResponseTemplate::new(200)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    codex_command(home.path())?
+        .current_dir(home.path())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .env(
+            REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR,
+            format!("{}/oauth/revoke", server.uri()),
+        )
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+        .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+        .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
+        .args(["logout"])
+        .assert()
+        .failure()
+        .stderr(contains("failed to remove enterprise authorization"))
+        .stderr(contains("Error logging out:"));
+    assert!(home.path().join("auth.json").is_dir());
+    let generation = enterprise_login_generation(home.path())?;
+    assert!(generation.metadata()?.len() > 0);
     Ok(())
 }
 
@@ -481,6 +544,15 @@ async fn debug_prompt_input_follows_authenticated_attribution_setting() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_revokes_existing_auth_before_requesting_new_tokens() -> Result<()> {
+    exercise_device_login(/*override_saved_login*/ false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_login_rejects_saved_login_shadowed_by_active_api_key() -> Result<()> {
+    exercise_device_login(/*override_saved_login*/ true).await
+}
+
+async fn exercise_device_login(override_saved_login: bool) -> Result<()> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
@@ -543,12 +615,22 @@ async fn device_login_revokes_existing_auth_before_requesting_new_tokens() -> Re
     )
     .env("NO_PROXY", "127.0.0.1,localhost")
     .env("no_proxy", "127.0.0.1,localhost")
-    .env_remove("CODEX_ACCESS_TOKEN")
+    .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+    .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+    .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
+    .env_remove("CODEX_API_KEY")
     .env_remove("OPENAI_API_KEY")
-    .args(["login", "--device-auth", "--experimental_issuer", &issuer])
-    .assert()
-    .success()
-    .stderr(contains("Successfully logged in"));
+    .args(["login", "--device-auth", "--experimental_issuer", &issuer]);
+    if override_saved_login {
+        cmd.env("CODEX_API_KEY", "synthetic-selected-key")
+            .assert()
+            .failure()
+            .stderr(contains("could not verify updated credentials"));
+    } else {
+        cmd.assert()
+            .success()
+            .stderr(contains("Successfully logged in"));
+    }
 
     let requests = server
         .received_requests()

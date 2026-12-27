@@ -270,6 +270,72 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
 
 #[tokio::test]
 #[serial_test::serial(codex_auth_env)]
+async fn standalone_login_verifies_the_saved_identity_against_auto_authority() -> std::io::Result<()>
+{
+    let _access_token = super::tests::remove_access_token_env_var();
+    let _api_key = super::tests::EnvVarGuard::set(CODEX_API_KEY_ENV_VAR, "");
+    let home = tempfile::tempdir()?;
+    let mut config = AuthConfig {
+        codex_home: home.path().to_path_buf(),
+        auth_credentials_store_mode: AuthCredentialsStoreMode::Auto,
+        keyring_backend_kind: AuthKeyringBackendKind::Secrets,
+        forced_login_method: None,
+        chatgpt_base_url: None,
+        forced_chatgpt_workspace_id: None,
+        managed_auth_policy: ManagedAuthPolicy::default(),
+        auth_route_config: crate::test_support::transport_default_auth_route_config(),
+    };
+    let mut record = chatgpt_auth("user-a", "workspace", "first")
+        .get_current_auth_json()
+        .unwrap();
+    record.auth_mode = Some(AuthMode::Chatgpt);
+    let tokens = record.tokens.as_mut().unwrap();
+    tokens.login_owner_id = Some("owner".into());
+    let saved = tokens.clone();
+    let storage = FileAuthStorage::new(home.path().to_path_buf());
+    storage.save(&record)?;
+    config.verify_login(SavedLogin::chatgpt(&saved)).await?;
+
+    let preferred = home.path().join("secrets/codex_auth.age");
+    std::fs::create_dir_all(&preferred)?;
+    assert!(
+        config
+            .verify_login(SavedLogin::chatgpt(&saved))
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir(preferred)?;
+    {
+        let _alternate = super::tests::EnvVarGuard::set(CODEX_API_KEY_ENV_VAR, "different-key");
+        let error = config
+            .verify_login(SavedLogin::chatgpt(&saved))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "could not verify updated credentials");
+    }
+    config.forced_chatgpt_workspace_id = Some(vec!["other-workspace".into()]);
+    assert!(
+        config
+            .verify_login(SavedLogin::chatgpt(&saved))
+            .await
+            .is_err()
+    );
+    config.forced_chatgpt_workspace_id = None;
+    let mut other = chatgpt_auth("user-b", "workspace", "rotated").get_token_data()?;
+    other.login_owner_id.clone_from(&saved.login_owner_id);
+    record.tokens = Some(other);
+    storage.save(&record)?;
+    assert!(
+        config
+            .verify_login(SavedLogin::chatgpt(&saved))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial(codex_auth_env)]
 async fn activation_rejects_a_different_readable_winner_and_publishes_it() -> std::io::Result<()> {
     let _access_token = super::tests::remove_access_token_env_var();
     let home = tempfile::tempdir()?;

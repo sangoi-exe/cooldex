@@ -492,11 +492,14 @@ impl AccountRequestProcessor {
             self.config.auth_keyring_backend_kind(),
         ) {
             Ok(saved) => {
-                self.config_manager.clear_chatgpt_config_loader();
-                self.auth_manager
-                    .activate_login(saved)
-                    .await
-                    .map_err(|_| internal_error("could not verify updated credentials"))?;
+                activate_saved_login(
+                    &self.config_manager,
+                    &self.auth_manager,
+                    &self.config,
+                    saved,
+                )
+                .await
+                .map_err(internal_error)?;
                 Ok(())
             }
             Err(err) => Err(internal_error(format!("failed to save api key: {err}"))),
@@ -599,11 +602,14 @@ impl AccountRequestProcessor {
                 }
             }
             .map_err(|err| internal_error(format!("failed to save Amazon Bedrock auth: {err}")))?;
-            self.config_manager.clear_chatgpt_config_loader();
-            self.auth_manager
-                .activate_login(saved)
-                .await
-                .map_err(|_| internal_error("could not verify updated credentials"))?;
+            activate_saved_login(
+                &self.config_manager,
+                &self.auth_manager,
+                &self.config,
+                saved,
+            )
+            .await
+            .map_err(internal_error)?;
             Ok(LoginAccountResponse::AmazonBedrock {})
         }
         .await;
@@ -997,34 +1003,30 @@ impl AccountRequestProcessor {
         login: Result<SavedLogin, String>,
         onboarding_entrypoint: Option<DesktopOnboardingEntrypoint>,
     ) {
-        // Merge-safety anchor: a persisted login is not a successful activation until readback confirms the saved login.
-        let mut error = match login {
-            Ok(saved) => self
-                .auth_manager
-                .activate_login(saved)
-                .await
-                .err()
-                .map(|_| {
-                    self.config_manager.clear_chatgpt_config_loader();
-                    "could not verify updated credentials".to_string()
-                }),
+        let auth_changes = self.auth_manager.auth_change_state_receiver();
+        let activation = match login {
+            Ok(saved) => activate_saved_login(
+                &self.config_manager,
+                &self.auth_manager,
+                &self.config,
+                saved,
+            )
+            .await
+            .map_err(str::to_owned),
+            Err(error) => Err(error),
+        };
+        let error = match activation {
+            Ok(owner_generation) => {
+                self.thread_manager.invalidate_mcp_runtimes().await;
+                if auth_changes.borrow().owner_generation != owner_generation {
+                    Some("account changed before sign-in completed".into())
+                } else {
+                    self.model_catalog.invalidate().await;
+                    None
+                }
+            }
             Err(error) => Some(error),
         };
-        if error.is_none() {
-            let auth_changes = self.auth_manager.auth_change_state_receiver();
-            let owner_generation = auth_changes.borrow().owner_generation;
-            self.thread_manager.invalidate_mcp_runtimes().await;
-            self.config_manager
-                .update_managed_config_loader(self.auth_manager.clone(), &self.config);
-            self.config_manager
-                .sync_default_client_residency_requirement()
-                .await;
-            if auth_changes.borrow().owner_generation != owner_generation {
-                error = Some("account changed before sign-in completed".into());
-            } else {
-                self.model_catalog.invalidate().await;
-            }
-        }
         self.send_account_login_notifications(AccountLoginCompletedNotification {
             login_id: Some(login_id.to_string()),
             success: error.is_none(),
@@ -1563,6 +1565,27 @@ fn workspace_messages_feature_disabled(err: &BackendRequestError) -> bool {
     err.status().is_some_and(|status| status.as_u16() == 404)
 }
 
+async fn activate_saved_login(
+    config_manager: &ConfigManager,
+    auth_manager: &Arc<AuthManager>,
+    config: &Config,
+    saved: SavedLogin,
+) -> Result<u64, &'static str> {
+    // Merge-safety anchor: readback can reject the saved login while selecting a different verified owner whose requirements still apply.
+    let activation = auth_manager.activate_login(saved).await;
+    let owner_generation = auth_manager
+        .auth_change_state_receiver()
+        .borrow()
+        .owner_generation;
+    config_manager.update_managed_config_loader(Arc::clone(auth_manager), config);
+    config_manager
+        .sync_default_client_residency_requirement()
+        .await;
+    activation
+        .map(|()| owner_generation)
+        .map_err(|_| "could not verify updated credentials")
+}
+
 /// Remove account credentials using the current account's policy, even during startup recovery.
 pub(crate) async fn logout_configured_account(
     config_manager: &ConfigManager,
@@ -1642,10 +1665,73 @@ pub(crate) async fn clear_account_configuration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_test_support::ChatGptAuthFixture;
+    use app_test_support::write_chatgpt_auth;
     use codex_backend_client::TokenUsageProfileDailyBucket;
     use codex_backend_client::TokenUsageProfileStats;
+    use codex_config::types::AuthCredentialsStoreMode;
+    use codex_login::AuthKeyringBackendKind;
     use http::StatusCode;
     use pretty_assertions::assert_eq;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::header;
+    use wiremock::matchers::path;
+
+    #[tokio::test]
+    async fn rejected_login_applies_verified_winners_requirements() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let backend = MockServer::start().await;
+        Mock::given(path("/backend-api/wham/config/bundle"))
+            .and(header("authorization", "Bearer winner-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "requirements_toml": {"enterprise_managed": [{
+                    "id": "winner", "name": "Winner",
+                    "contents": "model_provider = 'gateway'\n[model_providers.gateway]\nname = 'Gateway'\nbase_url = 'https://example.test'",
+                }]}
+            })))
+            .expect(1..)
+            .mount(&backend)
+            .await;
+        let manager = ConfigManager::without_managed_config_for_tests(home.path().to_path_buf());
+        let mut config = manager.load_latest_config(None).await?;
+        config.chatgpt_base_url = format!("{}/backend-api", backend.uri());
+        let auth = AuthManager::from_auth_for_testing_with_home(
+            CodexAuth::from_api_key("previous"),
+            home.path().to_path_buf(),
+        );
+        let saved = login_with_api_key(
+            home.path(),
+            "attempted-key",
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )?;
+        // The preferred in-memory store wins readback ahead of both the environment and the file.
+        write_chatgpt_auth(
+            home.path(),
+            ChatGptAuthFixture::new("winner-token")
+                .plan_type("enterprise")
+                .chatgpt_user_id("user-a")
+                .account_id("account-a")
+                .chatgpt_account_id("account-a"),
+            AuthCredentialsStoreMode::Ephemeral,
+        )?;
+        let result = activate_saved_login(&manager, &auth, &config, saved).await;
+        assert_eq!(result, Err("could not verify updated credentials"));
+        assert_eq!(
+            auth.auth_cached().unwrap().get_account_id().as_deref(),
+            Some("account-a")
+        );
+        let current = manager.load_latest_config(None).await?;
+        assert_eq!(current.model_provider_id, "gateway");
+        codex_login::logout(
+            home.path(),
+            AuthCredentialsStoreMode::Ephemeral,
+            AuthKeyringBackendKind::default(),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn account_token_usage_response_maps_profile_stats_and_daily_buckets() {

@@ -299,7 +299,23 @@ async fn hosted_login_redirects_to_configured_open_app_url() -> Result<()> {
         response.headers()["location"].to_str()?,
         "http://localhost:3000/codex/open-app?source=login&app_brand=chatgpt"
     );
-    tokio::time::timeout(Duration::from_secs(1), server.block_until_done()).await??;
+    let saved = tokio::time::timeout(Duration::from_secs(1), server.block_until_done()).await??;
+    let codex_login::SavedLogin::Chatgpt {
+        login_owner_id,
+        account_id,
+        ..
+    } = saved
+    else {
+        anyhow::bail!("expected a managed login");
+    };
+    let auth: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("auth.json"))?)?;
+    assert!(login_owner_id.is_some());
+    assert_eq!(
+        login_owner_id.as_deref(),
+        auth["tokens"]["login_owner_id"].as_str()
+    );
+    assert_eq!(account_id.as_deref(), Some(WORKSPACE_ID_ALLOWED));
 
     Ok(())
 }

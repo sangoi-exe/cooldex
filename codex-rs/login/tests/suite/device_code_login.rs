@@ -147,7 +147,7 @@ async fn device_code_login_integration_succeeds() -> anyhow::Result<()> {
     let issuer = mock_server.uri();
     let opts = server_opts(&codex_home, issuer.clone(), AuthCredentialsStoreMode::File);
 
-    run_device_code_login(opts)
+    let saved = run_device_code_login(opts)
         .await
         .expect("device code login integration should succeed");
 
@@ -169,6 +169,16 @@ async fn device_code_login_integration_succeeds() -> anyhow::Result<()> {
         .as_ref()
         .context("completed login identity")?;
     assert!(!login_owner_id.is_empty());
+    let codex_login::SavedLogin::Chatgpt {
+        login_owner_id: saved_owner,
+        account_id,
+        ..
+    } = saved
+    else {
+        anyhow::bail!("expected a managed login");
+    };
+    assert_eq!(saved_owner.as_ref(), Some(login_owner_id));
+    assert_eq!(account_id.as_deref(), Some(WORKSPACE_ID_ALLOWED));
     assert_eq!(
         tokens.oauth_provenance,
         Some(AccountOAuthProvenance {

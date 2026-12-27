@@ -80,6 +80,16 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+// Merge-safety anchor: credential selection must come from the fixture, not the operator's shell.
+const ISOLATED_AUTH_ENV: &[(&str, Option<&str>)] = &[
+    ("OPENAI_API_KEY", None),
+    ("CODEX_API_KEY", None),
+    ("CODEX_ACCESS_TOKEN", None),
+    ("OPENAI_FEDERATION_RULE_ID", None),
+    ("OPENAI_IDENTITY_TOKEN_FILE", None),
+    ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+];
+
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const LOGIN_ISSUER_ENV_VAR: &str = "CODEX_APP_SERVER_LOGIN_ISSUER";
 const LOGIN_OPEN_APP_URL_ENV_VAR: &str = "CODEX_APP_SERVER_DEV_OPEN_APP_URL";
@@ -343,12 +353,10 @@ async fn logout_account_removes_auth_and_notifies(enterprise_cleanup_failure: bo
 
     let refresh_url = format!("{}/oauth/token", oauth_server.uri());
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            (REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, Some(&refresh_url)),
-        ])
+        .with_env_overrides(&[(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, Some(&refresh_url))])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -406,9 +414,9 @@ async fn bedrock_provider_commit_invalidates_warm_catalog_when_activation_fails(
     create_config_toml(home.path(), CreateConfigTomlParams::default())?;
     enable_auto_secret_storage(home.path())?;
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None), ("CODEX_ACCESS_TOKEN", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let params = codex_app_server_protocol::ModelListParams {
@@ -492,14 +500,11 @@ async fn unreadable_auto_store_rejects_login_completion_and_logout_of_fallback()
     mock_oauth_token(&server, &id_token).await;
     let issuer = server.uri();
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(home.path())
         .without_auto_env()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            ("CODEX_ACCESS_TOKEN", None),
-            (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
-        ])
+        .with_env_overrides(&[(LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str()))])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -558,9 +563,9 @@ async fn logout_account_refuses_unreadable_credentials() -> Result<()> {
         AuthKeyringBackendKind::default(),
     )?;
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None), ("CODEX_ACCESS_TOKEN", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -592,9 +597,9 @@ async fn logout_account_succeeds_when_config_reload_fails() -> Result<()> {
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -1392,6 +1397,7 @@ async fn login_account_api_key_succeeds_and_notifies() -> Result<()> {
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
@@ -1462,9 +1468,9 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         AuthKeyringBackendKind::default(),
     )?;
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let mut expected_config = read_config_toml(codex_home.path())?;
@@ -1617,9 +1623,9 @@ async fn login_amazon_bedrock_rejects_non_bedrock_provider_override_without_chan
     let expected_auth = load_file_auth(codex_home.path())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .with_args(&["-c", "model_provider=\"mock_provider\""])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
@@ -1678,9 +1684,9 @@ async fn login_amazon_bedrock_access_keys_rejects_overridden_aws_configuration()
         let expected_auth = load_file_auth(codex_home.path())?;
 
         let mut mcp = TestAppServer::builder()
+            .with_env_overrides(ISOLATED_AUTH_ENV)
             .with_codex_home(codex_home.path())
             .without_auto_env()
-            .with_env_overrides(&[("OPENAI_API_KEY", None)])
             .with_args(&["-c", &config_override])
             .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
             .await?;
@@ -1726,9 +1732,9 @@ async fn login_amazon_bedrock_allows_bedrock_provider_override() -> Result<()> {
         );
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .with_args(&["-c", "model_provider=\"amazon-bedrock\""])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
@@ -1783,9 +1789,9 @@ async fn logout_managed_bedrock_restores_default_account(
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let request_id = mcp
@@ -1909,10 +1915,10 @@ async fn logout_aws_managed_bedrock_clears_provider_and_restores_default_account
 
         let aws_credentials_env_path = aws_credentials_path.to_string_lossy();
         let mut mcp = TestAppServer::builder()
+            .with_env_overrides(ISOLATED_AUTH_ENV)
             .with_codex_home(codex_home.path())
             .without_auto_env()
             .with_env_overrides(&[
-                ("OPENAI_API_KEY", None),
                 ("AWS_ACCESS_KEY_ID", Some("environment-id")),
                 ("AWS_SECRET_ACCESS_KEY", Some("environment-secret")),
                 (
@@ -1987,6 +1993,7 @@ async fn logout_managed_bedrock_preserves_changed_provider_without_experimental_
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build()
@@ -2046,6 +2053,7 @@ async fn managed_bedrock_login_requires_experimental_api() -> Result<()> {
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build()
@@ -2087,9 +2095,9 @@ async fn login_managed_bedrock_updates_active_bedrock_account() -> Result<()> {
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let request_id = mcp
@@ -2131,9 +2139,9 @@ async fn login_account_amazon_bedrock_rejects_invalid_credentials_without_change
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let expected_config = read_config_toml(codex_home.path())?;
@@ -2199,6 +2207,7 @@ async fn login_account_amazon_bedrock_rejected_when_forced_chatgpt() -> Result<(
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
@@ -2232,6 +2241,7 @@ async fn login_account_amazon_bedrock_rejected_with_external_chatgpt_auth() -> R
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -2287,6 +2297,7 @@ async fn login_account_api_key_rejected_when_forced_chatgpt() -> Result<()> {
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -2321,6 +2332,7 @@ async fn login_account_chatgpt_rejected_when_forced_api() -> Result<()> {
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
@@ -2357,13 +2369,11 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
 
     let issuer = mock_server.uri();
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
-        ])
+        .with_env_overrides(&[(LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str()))])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -2424,11 +2434,11 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
 
     let issuer = mock_server.uri();
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
             ("OTEL_METRIC_EXPORT_INTERVAL", Some("200")),
             (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
         ])
@@ -2617,10 +2627,10 @@ async fn login_survives_same_owner_token_refresh(
     let issuer = backend.uri();
     let refresh_url = format!("{issuer}/oauth/refresh");
     let mut server = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_json_logging("warn,codex_login::auth::manager=info,codex_app_server=info")
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
             (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
             (
                 REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
@@ -2762,13 +2772,11 @@ async fn login_account_chatgpt_device_code_failure_notifies_without_account_upda
 
     let issuer = mock_server.uri();
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
-        ])
+        .with_env_overrides(&[(LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str()))])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -2834,13 +2842,11 @@ async fn login_account_chatgpt_device_code_can_be_cancelled() -> Result<()> {
 
     let issuer = mock_server.uri();
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
-            (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
-        ])
+        .with_env_overrides(&[(LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str()))])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -2900,6 +2906,7 @@ async fn login_account_chatgpt_start_can_be_cancelled() -> Result<()> {
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -3002,6 +3009,7 @@ async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
     let issuer = mock_server.uri();
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -3133,6 +3141,7 @@ async fn login_account_chatgpt_redirects_to_hosted_success_page() -> Result<()> 
     let issuer = mock_server.uri();
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .with_env_overrides(&[
@@ -3225,6 +3234,7 @@ async fn set_auth_token_cancels_active_chatgpt_login() -> Result<()> {
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -3291,6 +3301,7 @@ async fn login_account_chatgpt_includes_forced_workspace_query_param() -> Result
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -3327,6 +3338,7 @@ async fn login_account_chatgpt_includes_forced_workspace_allowlist_query_param()
     )?;
 
     let mut mcp = TestAppServer::builder()
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_mock_chatgpt_backend()
         .with_codex_home(codex_home.path())
         .without_auto_env()
