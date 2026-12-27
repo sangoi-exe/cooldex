@@ -356,6 +356,14 @@ async fn closed_side_drops_both_parked_inputs_with_and_without_a_primary() -> Re
     for archive in [false, true] {
         let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        // The saved rollout uses the filesystem root. Resume in the test project without a directory picker.
+        app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
+        crate::legacy_core::config::set_project_trust_level(
+            app.config.codex_home.as_path(),
+            app.config.cwd.as_path(),
+            codex_protocol::config_types::TrustLevel::Trusted,
+        )
+        .map_err(std::io::Error::other)?;
         let other = super::external_writer_fork_tests::saved_conversation(&app)?;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let (older, parent) = Box::pin(open_two_conversations(
