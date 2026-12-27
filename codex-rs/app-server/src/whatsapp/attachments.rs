@@ -10,8 +10,6 @@ use std::sync::Weak;
 
 use anyhow::Context;
 use codex_core::CodexThread;
-use codex_core::ThreadManager;
-use codex_protocol::openai_models::InputModality;
 use codex_utils_image::PromptImageMode;
 use codex_wpp_server::Attachment;
 use codex_wpp_server::AttachmentKind;
@@ -69,7 +67,6 @@ impl Documents {
         self: &Arc<Self>,
         bytes: &[u8],
         filename: Option<&str>,
-        readable: impl FnOnce(&Path) -> bool,
     ) -> anyhow::Result<PendingDocument> {
         let mut storage = self
             .0
@@ -104,10 +101,6 @@ impl Documents {
             .suffix(&extension)
             .permissions(Permissions::from_mode(0o600))
             .tempfile_in(directory.path())?;
-        anyhow::ensure!(
-            readable(file.path()),
-            "document is not readable by the thread"
-        );
         file.write_all(bytes)?;
         storage.bytes += bytes.len();
         Ok(PendingDocument {
@@ -122,61 +115,23 @@ fn image_url(bytes: Vec<u8>) -> anyhow::Result<String> {
     Ok(codex_utils_image::load_for_prompt_bytes(
         Path::new("whatsapp-image"),
         bytes,
-        PromptImageMode::HIGH_DETAIL,
+        PromptImageMode::Original,
     )?
     .into_data_url())
 }
 
 pub(super) async fn prepare(
-    manager: &ThreadManager,
     thread: &CodexThread,
     media: Attachment,
 ) -> anyhow::Result<PreparedAttachment> {
-    let snapshot = thread.config_snapshot().await;
     match media.kind {
         AttachmentKind::Image => {
-            let model = manager
-                .get_models_manager()
-                .get_model_info(
-                    &snapshot.model,
-                    &thread.config().await.to_models_manager_config(),
-                )
-                .await;
-            anyhow::ensure!(
-                model.input_modalities.contains(&InputModality::Image),
-                "model cannot receive images"
-            );
             tokio::task::spawn_blocking(move || {
                 image_url(media.decode()?).map(PreparedAttachment::Image)
             })
             .await?
         }
         AttachmentKind::Document => {
-            let primary = snapshot
-                .environment_selections()
-                .first()
-                .context("no execution environment")?;
-            anyhow::ensure!(
-                snapshot.is_primary_environment_configured(),
-                "environment is unavailable"
-            );
-            // A steer can reach a turn that captured different settings from the next idle start.
-            if let Some(active) = thread.active_turn_environment_selections().await {
-                anyhow::ensure!(
-                    active.first() == Some(primary),
-                    "active execution environment differs"
-                );
-            }
-            let environment = manager
-                .environment_manager()
-                .get_environment(&primary.environment_id)
-                .context("unknown execution environment")?;
-            anyhow::ensure!(
-                !environment.is_remote(),
-                "document requires local execution"
-            );
-            let cwd = primary.cwd.to_abs_path()?;
-            let policy = snapshot.permission_profile.file_system_sandbox_policy();
             let documents = thread
                 .thread_extension_data()
                 .get::<Documents>()
@@ -184,9 +139,7 @@ pub(super) async fn prepare(
             tokio::task::spawn_blocking(move || {
                 let bytes = media.decode()?;
                 documents
-                    .stage(&bytes, media.filename.as_deref(), |path| {
-                        policy.can_read_local_path_with_cwd(path, cwd.as_path())
-                    })
+                    .stage(&bytes, media.filename.as_deref())
                     .map(PreparedAttachment::Document)
             })
             .await?

@@ -129,6 +129,8 @@ impl OriginKey {
 
 struct Route {
     connection: u64,
+    publisher_id: String,
+    retired: bool,
     thread_id: String,
     turn_id: String,
     item_id: String,
@@ -178,6 +180,8 @@ impl PendingSend {
             text,
             kind: SendKind::Publication(Route {
                 connection,
+                publisher_id: message.publisher_id,
+                retired: false,
                 thread_id: message.thread_id,
                 turn_id: message.turn_id,
                 item_id: message.item_id,
@@ -483,6 +487,30 @@ impl Broker {
         }
     }
 
+    fn retire(&mut self, connection: u64, publisher_id: &str) {
+        let owns =
+            |route: &Route| route.connection == connection && route.publisher_id == publisher_id;
+        self.queue.retain(
+            |pending| !matches!(&pending.kind, SendKind::Publication(route) if owns(route)),
+        );
+        if let Some(ActiveWork::Send {
+            kind: SendKind::Publication(route),
+            permit,
+            ..
+        }) = &mut self.active
+            && owns(route)
+        {
+            // Chromium may already have sent it. Keep the returned ID as a tombstone.
+            route.retired = true;
+            let _ = permit.send(false);
+        }
+        for route in self.routes.values_mut() {
+            if route.as_ref().is_some_and(owns) {
+                *route = None;
+            }
+        }
+    }
+
     fn dispatch(&mut self, jobs: &mpsc::UnboundedSender<BrowserJob>) -> anyhow::Result<()> {
         if self.active.is_some() {
             return Ok(());
@@ -702,9 +730,9 @@ impl Broker {
                             match self.routes.entry(id) {
                                 Entry::Vacant(entry) => {
                                     entry.insert(
-                                        self.connections
-                                            .contains_key(&route.connection)
-                                            .then_some(route),
+                                        (!route.retired
+                                            && self.connections.contains_key(&route.connection))
+                                        .then_some(route),
                                     );
                                 }
                                 Entry::Occupied(mut entry) => {
@@ -720,7 +748,9 @@ impl Broker {
                             Err(SendError::Failed(error) | SendError::Interrupted(error)),
                         ) => {
                             warn!(reason = %browser_diagnostic(&error), "WhatsApp publication failed and was not retried");
-                            if let Some(client) = self.connections.get(&route.connection) {
+                            if !route.retired
+                                && let Some(client) = self.connections.get(&route.connection)
+                            {
                                 let _ = client.send(ServerMessage::SendFailed {
                                     thread_id: route.thread_id,
                                     turn_id: route.turn_id,
@@ -791,6 +821,9 @@ pub(super) async fn run_broker(
             Some(event) = connection_events.recv() => match event {
                 ConnectionEvent::Frame(connection, ClientMessage::Publish { message, enqueued_at }) => {
                     broker.publish(connection, message, enqueued_at);
+                }
+                ConnectionEvent::Frame(connection, ClientMessage::Retire { publisher_id }) => {
+                    broker.retire(connection, &publisher_id);
                 }
                 ConnectionEvent::Frame(connection, ClientMessage::ReplyResult { whatsapp_id, accepted }) => {
                     if broker.pending_replies.get(&whatsapp_id).is_some_and(|reply| reply.connection == connection) {

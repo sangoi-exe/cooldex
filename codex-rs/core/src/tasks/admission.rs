@@ -105,6 +105,13 @@ impl Session {
 
         for item in recordable_inputs(&input) {
             let item = item?;
+            // Merge-safety anchor: interruption records directly, but the same attachment restrictions apply.
+            if !self
+                .pending_user_message_admissions
+                .accepts_input(&item, context, &model_info)
+            {
+                continue;
+            }
             // The user must resubmit a prompt that still needs a submit hook.
             if matches!(item.as_ref(), TurnInput::UserInput { .. })
                 && with_environment_hooks(

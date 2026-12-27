@@ -180,6 +180,12 @@ async fn doctor_live_updates_reject_stale_restart_and_preserve_initiating_receip
     assert!(popup.contains("Vínculo em andamento"));
     assert!(!popup.contains("Reiniciar"));
     snapshot.revision += 1;
+    snapshot.link = LinkState::Unlinked;
+    live_menu::deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Aguarde a leitura do QR"), "{popup}");
+    assert!(!popup.contains("Volte ao menu para vincular"), "{popup}");
+    snapshot.revision += 1;
     snapshot.pairing = PairingStatus::Confirmed(17);
     snapshot.link = LinkState::Linked;
     live_menu::deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;

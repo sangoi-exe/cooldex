@@ -34,12 +34,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct Client {
-    messages: mpsc::UnboundedSender<Publication>,
-}
-
-struct Publication {
-    message: Message,
-    enqueued_at: u64,
+    messages: mpsc::UnboundedSender<ClientMessage>,
 }
 
 impl Client {
@@ -63,10 +58,17 @@ impl Client {
     /// Enqueue a publication without waiting for the local service or browser.
     pub fn publish(&self, message: Message) -> anyhow::Result<()> {
         self.messages
-            .send(Publication {
+            .send(ClientMessage::Publish {
                 message,
                 enqueued_at: monotonic_time()?,
             })
+            .map_err(|_| anyhow::anyhow!("WhatsApp publication client has stopped"))
+    }
+
+    /// Invalidate this runtime's routes after its last publication on the same connection.
+    pub fn retire(&self, publisher_id: String) -> anyhow::Result<()> {
+        self.messages
+            .send(ClientMessage::Retire { publisher_id })
             .map_err(|_| anyhow::anyhow!("WhatsApp publication client has stopped"))
     }
 }
@@ -76,14 +78,18 @@ async fn run_client(
     codex_home: PathBuf,
     on_answer: ReplyHandler,
     on_send_failure: Arc<dyn Fn(&str, &str) + Send + Sync>,
-    mut messages: mpsc::UnboundedReceiver<Publication>,
+    mut messages: mpsc::UnboundedReceiver<ClientMessage>,
 ) {
     while let Some(first) = messages.recv().await {
+        // A disconnected publisher has no usable routes left to retire.
+        let ClientMessage::Publish { message, .. } = &first else {
+            continue;
+        };
         let (mut read, mut write) = match connect_or_start(&executable, &codex_home).await {
             Ok(connection) => connection,
             Err(error) => {
                 warn!(%error, "WhatsApp service connection failed; publication was not retried");
-                on_send_failure(&first.message.thread_id, &first.message.turn_id);
+                on_send_failure(&message.thread_id, &message.turn_id);
                 continue;
             }
         };
@@ -126,20 +132,14 @@ async fn run_client(
             }
         });
 
-        let mut next = Some(ClientMessage::Publish {
-            message: first.message,
-            enqueued_at: first.enqueued_at,
-        });
+        let mut next = Some(first);
         loop {
             let frame = match next.take() {
                 Some(frame) => frame,
                 None => tokio::select! {
                     _ = &mut reader => break,
                     message = messages.recv() => match message {
-                        Some(publication) => ClientMessage::Publish {
-                            message: publication.message,
-                            enqueued_at: publication.enqueued_at,
-                        },
+                        Some(frame) => frame,
                         None => {
                             reader.abort();
                             return;
@@ -152,7 +152,9 @@ async fn run_client(
                 ClientMessage::Publish { message, .. } => {
                     Some((&message.thread_id, &message.turn_id))
                 }
-                ClientMessage::ReplyResult { .. } | ClientMessage::Control(_) => None,
+                ClientMessage::Retire { .. }
+                | ClientMessage::ReplyResult { .. }
+                | ClientMessage::Control(_) => None,
             };
             let written = tokio::select! {
                 _ = &mut reader => false,

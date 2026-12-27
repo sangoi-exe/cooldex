@@ -36,6 +36,8 @@ pub use responses_metadata::CodexResponsesMetadata;
 pub use turn_metadata::detached_memory_responses_metadata;
 pub use user_message_admission::UserMessageAdmission;
 pub use user_message_admission::UserMessageAdmissionError;
+pub use user_message_admission::UserMessageAttachment;
+pub use user_message_admission::UserMessageRouting;
 mod codex_thread;
 // Merge-safety anchor: pre-compaction handoff remains a private operation-local owner rather
 // than a second durable recovery state or normal sampling path.

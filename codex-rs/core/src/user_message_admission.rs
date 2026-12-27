@@ -1,8 +1,66 @@
+use crate::environment_selection::TurnEnvironmentState;
+use crate::session::TurnInput;
+use crate::session::turn_context::TurnContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::permissions::ReadDenyMatcher;
+use codex_protocol::turn_input::NotSubmittedReason;
+use codex_utils_path_uri::PathUri;
+use futures::future::BoxFuture;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
+
+/// What the receiving turn must be able to consume before recording a user message.
+#[derive(Clone, Debug)]
+pub enum UserMessageAttachment {
+    Image,
+    LocalDocument(PathBuf),
+}
+
+impl UserMessageAttachment {
+    fn supported_by(&self, turn: &TurnContext, model: &ModelInfo) -> bool {
+        match self {
+            Self::Image => model.input_modalities.contains(&InputModality::Image),
+            Self::LocalDocument(path) => {
+                let environments = turn.initial_environments.refresh_readiness();
+                let Some(TurnEnvironmentState::Ready(primary)) = environments.environments.first()
+                else {
+                    return false;
+                };
+                if primary.environment().is_remote() {
+                    return false;
+                }
+                let Ok(path) = PathUri::from_host_native_path(path) else {
+                    return false;
+                };
+                let sandbox = primary
+                    .sandbox_context(turn.granted_permissions(&primary.selection.environment_id));
+                let context = sandbox.policy_context();
+                let policy = sandbox.permissions.file_system_sandbox_policy();
+                policy.resolve_access(&path, &context).can_read()
+                    && !ReadDenyMatcher::from_context(&policy, &context)
+                        .is_some_and(|matcher| matcher.is_read_denied_uri(&path, &context))
+            }
+        }
+    }
+}
+
+/// Routing is complete. The caller can release its submission permit before waiting for hooks.
+pub enum UserMessageRouting<'a> {
+    Pending(BoxFuture<'a, Result<UserMessageAdmission, UserMessageAdmissionError>>),
+    NotSubmitted(NotSubmittedReason),
+}
+
+#[derive(Clone)]
+pub(crate) enum AdmissionTarget {
+    Routed,
+    Recorded(Option<UserMessageAttachment>),
+    Persisted,
+}
 
 /// The turn that accepted a submitted user message.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -13,7 +71,7 @@ pub enum UserMessageAdmission {
     Steered { turn_id: String },
 }
 
-/// Explains why a submitted user message did not become durable.
+/// Explains why a submitted user message did not reach its requested admission point.
 #[derive(Debug)]
 pub enum UserMessageAdmissionError {
     /// Core rejected the submission before admitting it to a turn.
@@ -47,14 +105,14 @@ pub(crate) struct PendingUserMessageAdmissions {
 struct PendingUserMessageAdmission {
     client_id: Option<String>,
     sender: oneshot::Sender<Result<UserMessageAdmission, UserMessageAdmissionError>>,
+    target: AdmissionTarget,
     state: PendingUserMessageAdmissionState,
 }
 
-pub(crate) enum PendingUserMessageAdmissionState {
-    Immediate,
+enum PendingUserMessageAdmissionState {
     WaitingForAdmission,
     Admitted(UserMessageAdmission),
-    Persisted,
+    Settled,
 }
 
 impl PendingUserMessageAdmissions {
@@ -62,20 +120,28 @@ impl PendingUserMessageAdmissions {
         &self,
         submission_id: String,
         client_id: Option<String>,
-        state: PendingUserMessageAdmissionState,
+        target: AdmissionTarget,
     ) -> (
         PendingUserMessageAdmissionGuard<'_>,
         oneshot::Receiver<Result<UserMessageAdmission, UserMessageAdmissionError>>,
     ) {
         let (sender, receiver) = oneshot::channel();
+        // Only the routing reply is needed for immediate admission. Otherwise either the
+        // recorder or the routing reply may arrive first.
+        let state = if matches!(target, AdmissionTarget::Routed) {
+            PendingUserMessageAdmissionState::Settled
+        } else {
+            PendingUserMessageAdmissionState::WaitingForAdmission
+        };
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 submission_id.clone(),
                 PendingUserMessageAdmission {
-                    client_id,
+                    client_id: client_id.filter(|_| !matches!(target, AdmissionTarget::Routed)),
                     sender,
+                    target,
                     state,
                 },
             );
@@ -106,8 +172,7 @@ impl PendingUserMessageAdmissions {
                 PendingUserMessageAdmissionState::WaitingForAdmission => {
                     entry.state = PendingUserMessageAdmissionState::Admitted(admission);
                 }
-                PendingUserMessageAdmissionState::Immediate
-                | PendingUserMessageAdmissionState::Persisted => {
+                PendingUserMessageAdmissionState::Settled => {
                     if let Some(entry) = pending.remove(submission_id) {
                         let _ = entry.sender.send(Ok(admission));
                     }
@@ -124,15 +189,39 @@ impl PendingUserMessageAdmissions {
         }
     }
 
-    pub(crate) fn contains_client_id(&self, client_id: &str) -> bool {
+    pub(crate) fn target(&self, client_id: &str) -> Option<AdmissionTarget> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .any(|entry| {
-                !matches!(&entry.state, PendingUserMessageAdmissionState::Immediate)
-                    && entry.client_id.as_deref() == Some(client_id)
-            })
+            .find(|entry| entry.client_id.as_deref() == Some(client_id))
+            .map(|entry| entry.target.clone())
+    }
+
+    pub(crate) fn accepts_input(
+        &self,
+        input: &TurnInput,
+        turn: &TurnContext,
+        model: &ModelInfo,
+    ) -> bool {
+        if let TurnInput::UserInput {
+            client_id: Some(id),
+            ..
+        } = input
+            && let Some(AdmissionTarget::Recorded(Some(attachment))) = self.target(id)
+            && !attachment.supported_by(turn, model)
+        {
+            self.settle(
+                id,
+                Err(UserMessageAdmissionError::Admission(
+                    CodexErr::InvalidRequest(
+                        "the receiving turn cannot use this attachment".to_string(),
+                    ),
+                )),
+            );
+            return false;
+        }
+        true
     }
 
     pub(crate) fn associate_steered_by_client_id(&self, client_id: &str, turn_id: &str) {
@@ -145,7 +234,7 @@ impl PendingUserMessageAdmissions {
                 (matches!(
                     &entry.state,
                     PendingUserMessageAdmissionState::WaitingForAdmission
-                        | PendingUserMessageAdmissionState::Persisted
+                        | PendingUserMessageAdmissionState::Settled
                 ) && entry.client_id.as_deref() == Some(client_id))
                 .then(|| submission_id.clone())
             });
@@ -159,19 +248,13 @@ impl PendingUserMessageAdmissions {
         }
     }
 
-    pub(crate) fn complete_persistence(
-        &self,
-        client_id: &str,
-        result: Result<(), UserMessageAdmissionError>,
-    ) {
+    pub(crate) fn settle(&self, client_id: &str, result: Result<(), UserMessageAdmissionError>) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(submission_id) = pending.iter().find_map(|(submission_id, entry)| {
-            (!matches!(&entry.state, PendingUserMessageAdmissionState::Immediate)
-                && entry.client_id.as_deref() == Some(client_id))
-            .then(|| submission_id.clone())
+            (entry.client_id.as_deref() == Some(client_id)).then(|| submission_id.clone())
         }) else {
             return;
         };
@@ -186,18 +269,14 @@ impl PendingUserMessageAdmissions {
         let Some(entry) = pending.get_mut(&submission_id) else {
             return;
         };
-        match std::mem::replace(
-            &mut entry.state,
-            PendingUserMessageAdmissionState::Persisted,
-        ) {
+        match std::mem::replace(&mut entry.state, PendingUserMessageAdmissionState::Settled) {
             PendingUserMessageAdmissionState::Admitted(admission) => {
                 if let Some(entry) = pending.remove(&submission_id) {
                     let _ = entry.sender.send(Ok(admission));
                 }
             }
-            PendingUserMessageAdmissionState::Immediate
-            | PendingUserMessageAdmissionState::WaitingForAdmission
-            | PendingUserMessageAdmissionState::Persisted => {}
+            PendingUserMessageAdmissionState::WaitingForAdmission
+            | PendingUserMessageAdmissionState::Settled => {}
         }
     }
 
@@ -221,8 +300,7 @@ impl PendingUserMessageAdmissions {
                             turn_id: admission_turn_id,
                         },
                     ) => admission_turn_id == turn_id,
-                    PendingUserMessageAdmissionState::Immediate
-                    | PendingUserMessageAdmissionState::Persisted => false,
+                    PendingUserMessageAdmissionState::Settled => false,
                 };
                 belongs_to_turn.then(|| submission_id.clone())
             })

@@ -66,7 +66,7 @@ impl Broker {
             return None;
         }
         while let Some(quote) = self.downloads.pop_front() {
-            // A disconnect or duplicate sent ID invalidates a route while it waits in the queue.
+            // Retirement, disconnect or a duplicate sent ID can invalidate a queued route.
             if matches!(self.routes.get(&quote.quoted_id), Some(Some(_))) {
                 return Some(quote);
             }
@@ -122,6 +122,7 @@ fn answer_for(route: &Route, quote: IncomingQuote, attachment: Option<Attachment
         text.clone_from(option);
     }
     Answer {
+        publisher_id: route.publisher_id.clone(),
         thread_id: route.thread_id.clone(),
         turn_id: route.turn_id.clone(),
         item_id: route.item_id.clone(),

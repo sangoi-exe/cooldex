@@ -76,6 +76,7 @@ use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::sandboxing::PermissionRequestPayload;
 use crate::turn_metadata::ExecutionMetadata;
+use crate::user_message_admission::AdmissionTarget;
 use crate::user_message_admission::UserMessageAdmissionError;
 
 pub(crate) struct HookRuntimeOutcome {
@@ -752,10 +753,10 @@ pub(crate) async fn inspect_pending_input(
     }
 }
 
-// Merge-safety anchor: durable queue admission must settle before the active turn can be aborted.
+// Merge-safety anchor: recording and durable admission must settle before the active turn can be aborted.
 #[expect(
     clippy::await_holding_invalid_type,
-    reason = "durable queue admission must settle before its active turn can be aborted"
+    reason = "a pending receipt must settle before its active turn can be aborted"
 )]
 pub(crate) async fn record_pending_input(
     sess: &Arc<Session>,
@@ -773,11 +774,10 @@ pub(crate) async fn record_pending_input(
         } => {
             // Merge-safety anchor: prompt telemetry can contain full text, so emit it once for each selected user input before the durable admission branch can return.
             turn_context.session_telemetry.user_prompt(&content);
-            if let Some(client_id) = client_id
-                .as_deref()
-                .filter(|id| sess.pending_user_message_admissions.contains_client_id(id))
+            if let Some(client_id) = client_id.as_deref()
+                && let Some(target) = sess.pending_user_message_admissions.target(client_id)
             {
-                let _active = sess.active_turn.lock().await;
+                let active = sess.active_turn.lock().await;
                 sess.record_user_prompt_and_emit_turn_item(
                     turn_context.as_ref(),
                     model_info,
@@ -787,6 +787,15 @@ pub(crate) async fn record_pending_input(
                     persist_context,
                 )
                 .await;
+                if matches!(target, AdmissionTarget::Recorded(_)) {
+                    // The live thread already references the attachment, including on
+                    // ephemeral turns. A later rollout failure must not delete its file.
+                    sess.pending_user_message_admissions
+                        .settle(client_id, Ok(()));
+                    drop(active);
+                    record_additional_contexts(sess, turn_context, additional_contexts).await;
+                    return;
+                }
                 record_additional_contexts(sess, turn_context, additional_contexts).await;
                 let result = match sess.flush_rollout().await {
                     Ok(()) => Ok(()),
@@ -801,7 +810,7 @@ pub(crate) async fn record_pending_input(
                     }
                 };
                 sess.pending_user_message_admissions
-                    .complete_persistence(client_id, result);
+                    .settle(client_id, result);
                 return;
             }
             sess.record_user_prompt_and_emit_turn_item(
@@ -856,7 +865,7 @@ pub(crate) fn reject_pending_input(sess: &Session, pending_input: &TurnInput) {
     } = pending_input
     {
         sess.pending_user_message_admissions
-            .complete_persistence(client_id, Err(UserMessageAdmissionError::RejectedByHook));
+            .settle(client_id, Err(UserMessageAdmissionError::RejectedByHook));
     }
 }
 

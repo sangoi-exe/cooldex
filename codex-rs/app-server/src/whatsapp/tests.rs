@@ -39,6 +39,7 @@ fn attached_thread() -> ExtensionData {
 
 fn answer() -> Answer {
     Answer {
+        publisher_id: "publisher-a".into(),
         thread_id: "thread-a".into(),
         turn_id: "turn-a".into(),
         item_id: "item-a".into(),
@@ -140,6 +141,7 @@ fn source_filter_uses_spawn_and_thread_classification() {
 fn completed_assistant_text_preserves_kind_and_excludes_other_items() {
     let thread = attached_thread();
     let turn = ExtensionData::new("turn-a");
+    let publication = thread.get::<ThreadPublication>().unwrap();
     for (phase, delivery, kind) in [
         (None, None, TextKind::Unphased),
         (Some(MessagePhase::Commentary), None, TextKind::Update),
@@ -159,6 +161,7 @@ fn completed_assistant_text_preserves_kind_and_excludes_other_items() {
         assert_eq!(
             messages_for_item(&thread, &turn, &value),
             vec![Message {
+                publisher_id: publication.publisher_id.clone(),
                 thread_id: "thread-a".into(),
                 turn_id: "turn-a".into(),
                 item_id: "item-a".into(),
@@ -354,6 +357,33 @@ fn plain_quote_is_ordinary_input_and_rendered_input_limit_is_enforced() {
     assert!(answer_request(&answer, None).is_err());
 }
 
+fn install_publisher(thread: &codex_core::CodexThread) -> String {
+    let publication = ThreadPublication::new(&Source::Lead, Path::new("/workspace"), true);
+    let id = publication.publisher_id.clone();
+    thread.thread_extension_data().insert(publication);
+    id
+}
+
+// Let the actual bridge finish routing while the turn is gated, without waiting for recording.
+async fn route_while_gated(
+    manager: Weak<ThreadManager>,
+    config_manager: ConfigManager,
+    admission: TurnAdmission,
+    answer: Answer,
+) -> anyhow::Result<impl Future<Output = anyhow::Result<()>>> {
+    let mut active = admission.subscribe_active();
+    let mut reply = Box::pin(admit_answer(manager, config_manager, admission, answer));
+    tokio::select! {
+        result = &mut reply => anyhow::bail!("reply settled before recording: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            active.changed().await?;
+            active.wait_for(|count| *count == 0).await?;
+            anyhow::Ok(())
+        }) => result??,
+    }
+    Ok(reply)
+}
+
 #[derive(Default)]
 struct StartupGate {
     entered: tokio::sync::Notify,
@@ -397,7 +427,9 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
     let config_manager =
         ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
     let admission = TurnAdmission::default();
+    let publisher_id = install_publisher(&test.codex);
     let question_answer = |index, title: &str, text: &str, whatsapp_id: &str| Answer {
+        publisher_id: publisher_id.clone(),
         thread_id: test.session_configured.thread_id.to_string(),
         turn_id: "already-finished-turn".into(),
         item_id: "item-a".into(),
@@ -415,7 +447,7 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
         filename: Some("notes.txt".into()),
         data_base64: "bm90ZXM=".into(),
     });
-    admit_answer(
+    let first_receipt = route_while_gated(
         manager.clone(),
         config_manager.clone(),
         admission.clone(),
@@ -437,13 +469,17 @@ async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> any
         filename: None,
         data_base64: png.into(),
     });
-    admit_answer(manager, config_manager, admission, second).await?;
+    let second_receipt = route_while_gated(manager, config_manager, admission, second).await?;
     assert_eq!(
         test.codex.installed_turn_id().await.as_deref(),
         Some(active_turn.as_str())
     );
 
     startup.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(first_receipt, second_receipt)
+    })
+    .await??;
     let messages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut messages = Vec::new();
         loop {
@@ -513,6 +549,7 @@ async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_tu
     let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
     let test = core_test_support::test_codex::test_codex()
         .with_extensions(Arc::new(registry.build()))
+        .with_config(|config| config.ephemeral = true)
         .build_with_auto_env(&server)
         .await?;
     let manager = Arc::downgrade(&test.thread_manager);
@@ -523,7 +560,21 @@ async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_tu
     first.thread_id = test.session_configured.thread_id.to_string();
     first.turn_id = "already-finished-turn".into();
     first.text = "idle reply".into();
-    admit_answer(
+    first.publisher_id = install_publisher(&test.codex);
+    let replacement = install_publisher(&test.codex);
+    let stale = admit_answer(
+        manager.clone(),
+        config_manager.clone(),
+        admission.clone(),
+        first.clone(),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), stale)
+            .await?
+            .is_err()
+    );
+    first.publisher_id = replacement.clone();
+    let first_receipt = route_while_gated(
         manager.clone(),
         config_manager.clone(),
         admission.clone(),
@@ -548,7 +599,7 @@ async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_tu
     steer.turn_id = active_turn.clone();
     steer.text = "matched turn".into();
     steer.whatsapp_id = "wa-second".into();
-    admit_answer(
+    let steer_receipt = route_while_gated(
         manager.clone(),
         config_manager.clone(),
         admission.clone(),
@@ -561,6 +612,7 @@ async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_tu
     );
     admission.begin_drain();
     let mut drained = answer();
+    drained.publisher_id = replacement;
     drained.thread_id = test.session_configured.thread_id.to_string();
     drained.turn_id = active_turn;
     assert!(
@@ -569,6 +621,10 @@ async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_tu
             .is_err()
     );
     gate.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::try_join!(first_receipt, steer_receipt)
+    })
+    .await??;
     let messages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut messages = Vec::new();
         loop {

@@ -17,9 +17,11 @@ use crate::session::session::Session;
 use crate::session::startup_prewarm::PrewarmInput;
 use crate::session::step_settings::StepSettingsUpdate;
 use crate::thread_startup_metadata::ThreadStartupMetadata;
-use crate::user_message_admission::PendingUserMessageAdmissionState;
+use crate::user_message_admission::AdmissionTarget;
 use crate::user_message_admission::UserMessageAdmission;
 use crate::user_message_admission::UserMessageAdmissionError;
+use crate::user_message_admission::UserMessageAttachment;
+use crate::user_message_admission::UserMessageRouting;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_diagnostics::Gauge;
@@ -568,19 +570,16 @@ impl CodexThread {
             .await
     }
 
-    // Merge-safety anchor: immediate and persisted user admission share submission routing while
-    // only the persisted path awaits its durable rollout acknowledgement.
+    // Merge-safety anchor: routing, in-memory recording and persistence share the same
+    // admission owner. Only the last one requires a durable rollout.
     /// Waits until Core starts a turn or steers the active turn.
     pub async fn submit_user_input_and_wait_for_admission(
         &self,
         request: TurnInputRequest,
     ) -> CodexResult<UserMessageAdmission> {
-        self.submit_user_input_and_wait_for_admission_inner(
-            request,
-            PendingUserMessageAdmissionState::Immediate,
-        )
-        .await
-        .map_err(Into::into)
+        self.submit_user_input_and_wait_for_admission_inner(request, AdmissionTarget::Routed)
+            .await
+            .map_err(Into::into)
     }
 
     /// Waits until a client-identified user input is durably admitted.
@@ -588,24 +587,21 @@ impl CodexThread {
         &self,
         request: TurnInputRequest,
     ) -> Result<UserMessageAdmission, UserMessageAdmissionError> {
-        let SubmittedTurnInput::UserInput { client_id, .. } = &request.input else {
-            return Err(UserMessageAdmissionError::Admission(
-                CodexErr::InvalidRequest("user message admission requires user input".to_string()),
-            ));
-        };
-        if client_id.is_none() {
-            return Err(UserMessageAdmissionError::Admission(
-                CodexErr::InvalidRequest(
-                    "persisted user message admission requires a client user message id"
-                        .to_string(),
-                ),
-            ));
-        }
-        self.submit_user_input_and_wait_for_admission_inner(
-            request,
-            PendingUserMessageAdmissionState::WaitingForAdmission,
-        )
-        .await
+        self.submit_user_input_and_wait_for_admission_inner(request, AdmissionTarget::Persisted)
+            .await
+    }
+
+    /// Route an identified message and return a receipt for recording after prompt hooks.
+    /// The receipt also works for ephemeral conversations. A declined steer is not an error:
+    /// the caller decides whether the reason permits an idle start.
+    pub async fn submit_user_input_for_recording(
+        &self,
+        request: TurnInputRequest,
+        mode: TurnInputMode,
+        attachment: Option<UserMessageAttachment>,
+    ) -> Result<UserMessageRouting<'_>, UserMessageAdmissionError> {
+        self.route_user_input(request, mode, AdmissionTarget::Recorded(attachment))
+            .await
     }
 
     /// Waits for input activity without consuming input, following native `wait_agent` behavior.
@@ -808,9 +804,26 @@ impl CodexThread {
 
     async fn submit_user_input_and_wait_for_admission_inner(
         &self,
-        mut request: TurnInputRequest,
-        state: PendingUserMessageAdmissionState,
+        request: TurnInputRequest,
+        target: AdmissionTarget,
     ) -> Result<UserMessageAdmission, UserMessageAdmissionError> {
+        match self
+            .route_user_input(request, TurnInputMode::StartOrSteer, target)
+            .await?
+        {
+            UserMessageRouting::Pending(receipt) => receipt.await,
+            UserMessageRouting::NotSubmitted(_) => {
+                unreachable!("unconditional admission reports rejected routing as an error")
+            }
+        }
+    }
+
+    async fn route_user_input(
+        &self,
+        mut request: TurnInputRequest,
+        mode: TurnInputMode,
+        target: AdmissionTarget,
+    ) -> Result<UserMessageRouting<'_>, UserMessageAdmissionError> {
         let SubmittedTurnInput::UserInput { content, client_id } = &request.input else {
             return Err(UserMessageAdmissionError::Admission(
                 CodexErr::InvalidRequest("user message admission requires user input".to_string()),
@@ -823,22 +836,35 @@ impl CodexThread {
                 ),
             ));
         }
-        if matches!(state, PendingUserMessageAdmissionState::WaitingForAdmission) {
+        if !matches!(target, AdmissionTarget::Routed) && client_id.is_none() {
+            return Err(UserMessageAdmissionError::Admission(
+                CodexErr::InvalidRequest(
+                    "user message recording requires a client user message id".to_string(),
+                ),
+            ));
+        }
+        if matches!(target, AdmissionTarget::Persisted) {
             self.session
                 .live_thread_for_persistence("admit persisted user message")
                 .map_err(|error| {
                     UserMessageAdmissionError::Admission(CodexErr::Fatal(error.to_string()))
                 })?;
         }
-        self.ensure_execution_capacity_for_turn_start(self.session.services.agent_control.as_ref())
+        if !matches!(mode, TurnInputMode::Steer { .. }) {
+            self.ensure_execution_capacity_for_turn_start(
+                self.session.services.agent_control.as_ref(),
+            )
             .await
             .map_err(UserMessageAdmissionError::Admission)?;
+        }
 
         let submission_id = new_submission_id();
-        let (_pending_admission, admission) = self
-            .session
-            .pending_user_message_admissions
-            .register(submission_id.clone(), client_id.clone(), state);
+        let report_routing = matches!(target, AdmissionTarget::Recorded(_));
+        let (pending_admission, admission) = self.session.pending_user_message_admissions.register(
+            submission_id.clone(),
+            client_id.clone(),
+            target,
+        );
         let (reply_tx, reply_rx) = oneshot::channel();
         let trace = request.trace.take();
         self.io
@@ -846,7 +872,7 @@ impl CodexThread {
                 id: submission_id.clone(),
                 op: Op::TurnInput {
                     request: Box::new(request),
-                    mode: TurnInputMode::StartOrSteer,
+                    mode,
                     reply: reply_tx,
                 },
                 turn_extension_init: None,
@@ -881,6 +907,12 @@ impl CodexThread {
                     &submission_id,
                     Ok(UserMessageAdmission::Steered { turn_id }),
                 );
+            }
+            Ok(TurnInputSubmission::NotSubmitted { reason }) if report_routing => {
+                return Ok(UserMessageRouting::NotSubmitted(reason));
+            }
+            Err(error) if report_routing => {
+                return Err(UserMessageAdmissionError::Admission(error));
             }
             Ok(TurnInputSubmission::NotSubmitted { reason }) => {
                 self.session
@@ -918,14 +950,17 @@ impl CodexThread {
             }
         }
 
-        tokio::select! {
-            biased;
-            result = admission => result
-                .unwrap_or(Err(UserMessageAdmissionError::TaskEndedBeforePersistence)),
-            () = self.io.session_loop_termination.clone() => {
-                Err(UserMessageAdmissionError::TaskEndedBeforePersistence)
+        Ok(UserMessageRouting::Pending(Box::pin(async move {
+            let _pending_admission = pending_admission;
+            tokio::select! {
+                biased;
+                result = admission => result
+                    .unwrap_or(Err(UserMessageAdmissionError::TaskEndedBeforePersistence)),
+                () = self.io.session_loop_termination.clone() => {
+                    Err(UserMessageAdmissionError::TaskEndedBeforePersistence)
+                }
             }
-        }
+        })))
     }
 
     async fn submit_turn_input_with_mode(

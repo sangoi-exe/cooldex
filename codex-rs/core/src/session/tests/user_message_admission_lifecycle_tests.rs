@@ -1,7 +1,118 @@
 use super::*;
-use crate::user_message_admission::PendingUserMessageAdmissionState;
+use crate::session::turn::run_hooks_and_record_inputs;
+use crate::user_message_admission::AdmissionTarget;
 use crate::user_message_admission::UserMessageAdmission;
 use crate::user_message_admission::UserMessageAdmissionError;
+use crate::user_message_admission::UserMessageAttachment;
+use codex_protocol::openai_models::InputModality;
+
+#[tokio::test]
+async fn recording_checks_the_receiving_environment_including_read_denies() {
+    for deny_glob in [false, true] {
+        let (session, mut turn, _rx) = make_session_and_context_with_rx().await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.pdf");
+        std::fs::write(&path, "notes").unwrap();
+        let mut policy = PermissionProfile::read_only().file_system_sandbox_policy();
+        let denied = if deny_glob {
+            FileSystemPath::GlobPattern {
+                pattern: "**/*.pdf".to_string(),
+            }
+        } else {
+            FileSystemPath::Path {
+                path: PathUri::from_host_native_path(directory.path()).unwrap(),
+            }
+        };
+        policy.entries.push(FileSystemSandboxEntry::new(
+            denied,
+            FileSystemAccessMode::Deny,
+        ));
+        let active = Arc::get_mut(&mut turn).unwrap();
+        let mut environment = active.initial_environments.primary().unwrap().clone();
+        environment.config_mut().permission_profile = PermissionProfileSnapshot::legacy(
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted),
+        );
+        active.initial_environments.environments[0] = TurnEnvironmentState::Ready(environment);
+        // An update for the next turn does not grant access to this turn's executor.
+        session
+            .update_settings(SessionSettingsUpdate {
+                permission_profile: Some(PermissionProfile::read_only()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let next = session.thread_config_snapshot().await;
+        assert!(
+            next.permission_profile
+                .file_system_sandbox_policy()
+                .can_read_local_path_with_cwd(&path, turn.cwd.as_path())
+        );
+        let input = UserInput::Text {
+            text: format!("Attached document: {}", path.display()),
+            text_elements: Vec::new(),
+        };
+        assert_attachment_refused(
+            &session,
+            &turn,
+            &turn.capture_current_model_info(),
+            UserMessageAttachment::LocalDocument(path),
+            vec![input],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn recording_rejects_a_photo_and_its_caption_on_a_text_only_step() {
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    let mut model = turn.capture_current_model_info().model.as_ref().clone();
+    model.input_modalities = vec![InputModality::Text];
+    let input = vec![
+        UserInput::Text { text: "Attached image\ncaption".to_string(), text_elements: Vec::new() },
+        UserInput::Image {
+            image: ImageReference::Inline {
+                image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
+            },
+            detail: None,
+        },
+    ];
+    assert_attachment_refused(&session, &turn, &model, UserMessageAttachment::Image, input).await;
+}
+
+async fn assert_attachment_refused(
+    session: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    model: &codex_protocol::openai_models::ModelInfo,
+    attachment: UserMessageAttachment,
+    content: Vec<UserInput>,
+) {
+    let client_id = "quoted-attachment".to_string();
+    let (_guard, mut receipt) = session.pending_user_message_admissions.register(
+        turn.sub_id.clone(),
+        Some(client_id.clone()),
+        AdmissionTarget::Recorded(Some(attachment)),
+    );
+    let before = raw_history_items(&session.clone_history().await);
+    let blocked = run_hooks_and_record_inputs(
+        session,
+        turn,
+        model,
+        &[TurnInput::UserInput {
+            content,
+            client_id: Some(client_id),
+            metadata: Default::default(),
+        }],
+        PersistContext::SteeredUserInput,
+    )
+    .await
+    .unwrap();
+    assert!(blocked);
+    assert!(matches!(
+        receipt.try_recv(),
+        Ok(Err(UserMessageAdmissionError::Admission(_)))
+    ));
+    assert_eq!(raw_history_items(&session.clone_history().await), before);
+}
 
 #[tokio::test]
 async fn completing_turn_rejects_pending_persisted_user_message_admission() {
@@ -9,7 +120,11 @@ async fn completing_turn_rejects_pending_persisted_user_message_admission() {
     let (_guard, admission_rx) = session.pending_user_message_admissions.register(
         turn_context.sub_id.clone(),
         Some("client-message-1".to_string()),
-        PendingUserMessageAdmissionState::Admitted(UserMessageAdmission::Started {
+        AdmissionTarget::Persisted,
+    );
+    session.pending_user_message_admissions.complete(
+        &turn_context.sub_id,
+        Ok(UserMessageAdmission::Started {
             turn_id: turn_context.sub_id.clone(),
         }),
     );
@@ -36,7 +151,11 @@ async fn aborting_turn_rejects_pending_persisted_user_message_admission() {
     let (_guard, admission_rx) = session.pending_user_message_admissions.register(
         turn_context.sub_id.clone(),
         Some(client_id.to_string()),
-        PendingUserMessageAdmissionState::Admitted(UserMessageAdmission::Started {
+        AdmissionTarget::Persisted,
+    );
+    session.pending_user_message_admissions.complete(
+        &turn_context.sub_id,
+        Ok(UserMessageAdmission::Started {
             turn_id: turn_context.sub_id.clone(),
         }),
     );
@@ -63,9 +182,10 @@ async fn aborting_turn_rejects_pending_persisted_user_message_admission() {
         UserMessageAdmissionError::TaskEndedBeforePersistence
     ));
     assert!(
-        !session
+        session
             .pending_user_message_admissions
-            .contains_client_id(client_id),
+            .target(client_id)
+            .is_none(),
         "aborted admission should be removed after settling its waiter"
     );
 

@@ -35,6 +35,19 @@ impl Drop for ControlConnection {
     }
 }
 
+impl ControlConnection {
+    async fn request(&self, request: ControlRequest) -> anyhow::Result<ControlResponse> {
+        let (reply, response) = oneshot::channel();
+        self.requests
+            .send((request, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection is closed"))?;
+        response
+            .await
+            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection ended"))
+    }
+}
+
 async fn run_controller(
     (mut read, mut write): Connection,
     mut requests: mpsc::Receiver<(ControlRequest, oneshot::Sender<ControlResponse>)>,
@@ -66,7 +79,9 @@ async fn run_controller(
                 let Some(reply) = pending.take() else {
                     return;
                 };
-                if reply.send(response).is_err() {
+                // Only Doctor can abandon a reply without dropping the connection.
+                // Drain its late status, but still reject a mismatched pairing response.
+                if let Err(ControlResponse::Pair(_)) = reply.send(response) {
                     return;
                 }
             }
@@ -148,19 +163,22 @@ impl Controller {
     }
 
     async fn request(&mut self, request: ControlRequest) -> anyhow::Result<ControlResponse> {
+        if matches!(request, ControlRequest::Diagnose) {
+            // Doctor's deadline limits observation, not the lifetime of the scan lease.
+            let Some(connection) = &self.connection else {
+                bail!("WhatsApp controller connection is closed");
+            };
+            let result = connection.request(request).await;
+            if result.is_err() {
+                self.connection = None;
+            }
+            return result;
+        }
         let Some(connection) = self.connection.take() else {
             bail!("WhatsApp controller connection is closed");
         };
         // On failure or cancellation the service may have acted; do not reuse or replay.
-        let (reply, response) = oneshot::channel();
-        connection
-            .requests
-            .send((request, reply))
-            .await
-            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection is closed"))?;
-        let response = response
-            .await
-            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection ended"))?;
+        let response = connection.request(request).await?;
         self.connection = Some(connection);
         Ok(response)
     }

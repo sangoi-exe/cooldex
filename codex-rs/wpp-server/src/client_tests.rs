@@ -103,6 +103,7 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
     for index in 0..300 {
         client
             .publish(Message {
+                publisher_id: "publisher".into(),
                 thread_id: "thread".into(),
                 turn_id: "turn".into(),
                 item_id: index.to_string(),
@@ -400,6 +401,7 @@ async fn failed_start_reports_only_the_publication_origin() {
     );
     client
         .publish(Message {
+            publisher_id: "publisher".into(),
             thread_id: "thread".into(),
             turn_id: "turn".into(),
             item_id: "item".into(),
@@ -449,6 +451,56 @@ async fn lost_control_connection_never_replays_logout() {
     assert!(controller.logout(7).await.is_err());
     assert!(controller.logout(7).await.is_err());
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_diagnosis_drains_late_reply_and_preserves_scan_lease() {
+    let home = tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(paths.socket).unwrap();
+    let current = ChannelStatus {
+        settings: ChannelSettings {
+            enabled: true,
+            include_subagent_messages: false,
+        },
+        link: LinkState::Unlinked,
+        pairing: PairingStatus::Pending(42),
+        revision: 8,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (controller, mut peer) = tokio::join!(Controller::connect(&executable, home.path()), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            write_frame(&mut stream, &ServerMessage::Ready).await.unwrap();
+            BufReader::new(stream)
+        });
+        let mut controller = controller.unwrap();
+        let mut updates = controller.subscribe();
+        tokio::select! {
+            request = read_frame::<ClientMessage>(&mut peer) => {
+                assert!(matches!(request.unwrap(), Some(ClientMessage::Control(ControlRequest::Diagnose))));
+            }
+            result = controller.diagnose() => panic!("diagnosis unexpectedly completed: {result:?}"),
+        }
+        assert!(controller.is_connected());
+        let server = async {
+            let late = ControlResponse::Status(Err("expired observation".into()));
+            write_frame(peer.get_mut(), &ServerMessage::Control(late)).await.unwrap();
+            write_frame(peer.get_mut(), &ServerMessage::StatusChanged(current)).await.unwrap();
+            assert!(matches!(
+                read_frame::<ClientMessage>(&mut peer).await.unwrap(),
+                Some(ClientMessage::Control(ControlRequest::Status))
+            ));
+            let status = ControlResponse::Status(Ok(current));
+            write_frame(peer.get_mut(), &ServerMessage::Control(status)).await.unwrap();
+        };
+        let (status, ()) = tokio::join!(controller.status(), server);
+        assert_eq!(status.unwrap(), current);
+        updates.changed().await.unwrap();
+        assert_eq!(*updates.borrow_and_update(), Some(current));
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

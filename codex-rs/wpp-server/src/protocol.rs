@@ -12,6 +12,7 @@ use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Message {
+    pub publisher_id: String,
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
@@ -159,6 +160,7 @@ impl std::fmt::Debug for Attachment {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Answer {
+    pub publisher_id: String,
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
@@ -202,6 +204,7 @@ impl std::fmt::Debug for ControlResponse {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub(crate) enum ClientMessage {
     Publish { message: Message, enqueued_at: u64 },
+    Retire { publisher_id: String },
     ReplyResult { whatsapp_id: String, accepted: bool },
     Control(ControlRequest),
 }

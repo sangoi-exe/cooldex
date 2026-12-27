@@ -79,6 +79,80 @@ fn downloaded(kind: AttachmentKind) -> BrowserResult {
 }
 
 #[tokio::test]
+async fn retirement_cuts_queued_and_active_sends_without_reassigning_quotes() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut client = fixture.connect().await;
+    fixture.initial_status(&mut client, LinkState::Linked).await;
+    client.publish(question("A", 0, "Active", &[])).await;
+    let (active, _, permit) = send_parts(fixture.job().await);
+    client.publish(question("A", 1, "Queued", &[])).await;
+    let mut current = question("A", 2, "Current", &[]);
+    current.publisher_id = "replacement".into();
+    client.publish(current).await;
+    client
+        .send(ClientMessage::Retire {
+            publisher_id: "A-publisher".into(),
+        })
+        .await;
+    client.status().await;
+    assert!(!*permit.borrow());
+    fixture.sent(active, "late");
+    let (fresh, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("Current"));
+    fixture.sent(fresh, "fresh");
+    fixture.quote("stale", "late", "old");
+    fixture.quote("live", "fresh", "new");
+    let answer = client.answer().await;
+    assert_eq!(answer.whatsapp_id, "live");
+    assert_eq!(answer.publisher_id, "replacement");
+    let (notice, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("could not deliver"));
+    fixture.sent(notice, "notice");
+    drop(client);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn retirement_rechecks_active_and_queued_media_only_for_the_owning_connection() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut client = fixture.connect().await;
+    fixture.initial_status(&mut client, LinkState::Linked).await;
+    let mut peer = fixture.connect().await;
+    client.publish(question("A", 0, "Old", &[])).await;
+    let (sent, _, _) = send_parts(fixture.job().await);
+    fixture.sent(sent, "old");
+    let mut other = question("B", 0, "Peer", &[]);
+    other.publisher_id = "A-publisher".into();
+    peer.publish(other).await;
+    let (sent, _, _) = send_parts(fixture.job().await);
+    fixture.sent(sent, "peer");
+    fixture.page(media("active", "old", AttachmentKind::Image, ""));
+    let download = fixture.job().await;
+    assert!(matches!(download.work, BrowserWork::Download { .. }));
+    fixture.page(media("queued", "old", AttachmentKind::Document, ""));
+    fixture.quote("barrier", "peer", "before");
+    assert_eq!(peer.answer().await.whatsapp_id, "barrier");
+    client
+        .send(ClientMessage::Retire {
+            publisher_id: "A-publisher".into(),
+        })
+        .await;
+    client.status().await;
+    fixture.finish(download.id, downloaded(AttachmentKind::Image));
+    fixture.page(media("later", "old", AttachmentKind::Image, ""));
+    fixture.quote("live", "peer", "after");
+    assert_eq!(peer.answer().await.whatsapp_id, "live");
+    for id in ["first", "second", "third"] {
+        let (notice, text, _) = send_parts(fixture.job().await);
+        assert!(text.contains("could not deliver"));
+        fixture.sent(notice, id);
+    }
+    client.quiet().await;
+    drop((client, peer));
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn admitted_media_waits_for_the_exact_quote_and_the_previous_delivery() {
     let mut fixture = BrokerFixture::new(enabled(), save_ok());
     let mut client = fixture.connect().await;

@@ -297,6 +297,7 @@ impl BrokerFixture {
 
 fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Message {
     Message {
+        publisher_id: format!("{thread}-publisher"),
         thread_id: thread.to_owned(),
         turn_id: format!("{thread}-turn"),
         item_id: format!("{thread}-item"),
@@ -313,6 +314,7 @@ fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Messag
 
 fn text_message(item: &str, kind: TextKind, text: &str) -> Message {
     Message {
+        publisher_id: "text-publisher".into(),
         thread_id: "thread".into(),
         turn_id: "turn".into(),
         item_id: item.into(),
@@ -385,6 +387,7 @@ async fn text_publications_keep_labels_bodies_and_ordinary_quote() {
     assert_eq!(
         client.answer().await,
         Answer {
+            publisher_id: "text-publisher".into(),
             thread_id: "thread".into(),
             turn_id: "turn".into(),
             item_id: "final".into(),
@@ -444,6 +447,7 @@ async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
     assert_eq!(
         answer_b,
         Answer {
+            publisher_id: "B-publisher".into(),
             thread_id: "B".into(),
             turn_id: "B-turn".into(),
             item_id: "B-item".into(),
@@ -460,6 +464,7 @@ async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
     assert_eq!(
         answer_a,
         Answer {
+            publisher_id: "A-publisher".into(),
             thread_id: "A".into(),
             turn_id: "A-turn".into(),
             item_id: "A-item".into(),

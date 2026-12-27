@@ -13,6 +13,8 @@ use codex_config::whatsapp::WhatsAppConfig;
 use codex_context_fragments::AnsweredQuestion;
 use codex_context_fragments::ContextualUserFragment;
 use codex_core::ThreadManager;
+use codex_core::UserMessageAttachment;
+use codex_core::UserMessageRouting;
 use codex_core::config::Config;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
@@ -31,12 +33,10 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::turn_input::NotSubmittedReason;
-use codex_protocol::turn_input::StartIfIdleSubmission;
-use codex_protocol::turn_input::SteerSubmission;
 use codex_protocol::turn_input::TurnInput;
+use codex_protocol::turn_input::TurnInputMode;
 use codex_protocol::turn_input::TurnInputRequest;
 use codex_protocol::turn_input::TurnInputSource;
-use codex_protocol::turn_input::TurnInputSubmission;
 use codex_wpp_server::Answer;
 use codex_wpp_server::Client;
 use codex_wpp_server::Message;
@@ -188,6 +188,7 @@ fn sender_label(source: &Source, workspace: &Path) -> String {
 }
 
 struct ThreadPublication {
+    publisher_id: String,
     sender: String,
     origin: PublicationOrigin,
     accepts_direct_input: bool,
@@ -196,6 +197,7 @@ struct ThreadPublication {
 impl ThreadPublication {
     fn new(source: &Source, workspace: &Path, accepts_direct_input: bool) -> Self {
         Self {
+            publisher_id: uuid::Uuid::now_v7().to_string(),
             accepts_direct_input,
             sender: sender_label(source, workspace),
             origin: match source {
@@ -238,7 +240,12 @@ impl ThreadLifecycleContributor<Config> for WhatsApp {
 
     fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
+            let publication = input.thread_store.remove::<ThreadPublication>();
             input.thread_store.remove::<Documents>();
+            if let Some(publication) = publication {
+                // A stopped client has already lost its connection and all of its routes.
+                let _ = self.client.retire(publication.publisher_id.clone());
+            }
         })
     }
 }
@@ -290,6 +297,7 @@ fn messages_for_item(
     bodies
         .into_iter()
         .map(|body| Message {
+            publisher_id: publication.publisher_id.clone(),
             thread_id: thread.level_id().to_string(),
             turn_id: turn.level_id().to_string(),
             item_id: item.id.clone(),
@@ -382,7 +390,7 @@ async fn admit_answer(
     admission: TurnAdmission,
     mut answer: Answer,
 ) -> anyhow::Result<()> {
-    let _permit = admission
+    let permit = admission
         .admit()
         .map_err(|_| anyhow::anyhow!("input is unavailable"))?;
     let manager = manager.upgrade().context("thread is unavailable")?;
@@ -393,6 +401,13 @@ async fn admit_answer(
         .get_thread(thread_id)
         .await
         .map_err(|_| anyhow::anyhow!("thread is unavailable"))?;
+    anyhow::ensure!(
+        thread
+            .thread_extension_data()
+            .get::<ThreadPublication>()
+            .is_some_and(|publication| publication.publisher_id == answer.publisher_id),
+        "reply publisher is unavailable"
+    );
     ensure_direct_input_allowed(&thread)
         .await
         .map_err(|_| anyhow::anyhow!("thread does not accept direct input"))?;
@@ -401,57 +416,52 @@ async fn admit_answer(
         .await
         .map_err(|_| anyhow::anyhow!("thread provider does not accept input"))?;
     let mut attachment = match answer.attachment.take() {
-        Some(media) => Some(attachments::prepare(&manager, &thread, media).await?),
+        Some(media) => Some(
+            attachments::prepare(&thread, media)
+                .await
+                .map_err(|_| anyhow::anyhow!("could not prepare attachment"))?,
+        ),
         None => None,
     };
     let request = answer_request(&answer, attachment.as_mut())?;
-    submit_answer(&thread, request, answer).await?;
+    let media = attachment.as_ref().map(|attachment| match attachment {
+        PreparedAttachment::Image(_) => UserMessageAttachment::Image,
+        PreparedAttachment::Document(document) => {
+            UserMessageAttachment::LocalDocument(document.path().to_owned())
+        }
+    });
+    let routing = if answer.question.is_some() {
+        // Questions can outlive their original turn and arrive while a newer turn is active.
+        thread
+            .submit_user_input_for_recording(request, TurnInputMode::StartOrSteer, media)
+            .await
+    } else {
+        let mode = TurnInputMode::Steer {
+            expected_turn_id: answer.turn_id,
+        };
+        match thread
+            .submit_user_input_for_recording(request.clone(), mode, media.clone())
+            .await
+        {
+            Ok(UserMessageRouting::NotSubmitted(NotSubmittedReason::NoActiveTurn)) => {
+                thread
+                    .submit_user_input_for_recording(request, TurnInputMode::StartIfIdle, media)
+                    .await
+            }
+            result => result,
+        }
+    };
+    drop(permit);
+    let Ok(UserMessageRouting::Pending(waiter)) = routing else {
+        anyhow::bail!("reply was not accepted");
+    };
+    waiter
+        .await
+        .map_err(|_| anyhow::anyhow!("reply was not recorded"))?;
     if let Some(PreparedAttachment::Document(document)) = attachment {
         document.retain();
     }
     Ok(())
-}
-
-async fn submit_answer(
-    thread: &codex_core::CodexThread,
-    request: TurnInputRequest,
-    answer: Answer,
-) -> anyhow::Result<()> {
-    if answer.question.is_some() {
-        // Multiple answers can outlive their original turn and arrive while a newer turn is active.
-        return match thread
-            .start_or_steer_turn(request)
-            .await
-            .map_err(|_| anyhow::anyhow!("reply was not accepted"))?
-        {
-            TurnInputSubmission::Started { .. } | TurnInputSubmission::Steered { .. } => Ok(()),
-            TurnInputSubmission::Accepted | TurnInputSubmission::NotSubmitted { .. } => {
-                Err(anyhow::anyhow!("reply was not accepted"))
-            }
-        };
-    }
-    match thread
-        .steer_turn(request.clone(), answer.turn_id)
-        .await
-        .map_err(|_| anyhow::anyhow!("reply was not accepted"))?
-    {
-        SteerSubmission::Steered { .. } => Ok(()),
-        SteerSubmission::NotSubmitted {
-            reason: NotSubmittedReason::NoActiveTurn,
-        } => {
-            match thread
-                .start_turn_if_idle(request)
-                .await
-                .map_err(|_| anyhow::anyhow!("reply was not accepted"))?
-            {
-                StartIfIdleSubmission::Started { .. } => Ok(()),
-                StartIfIdleSubmission::NotSubmitted { .. } => {
-                    Err(anyhow::anyhow!("reply was not accepted"))
-                }
-            }
-        }
-        SteerSubmission::NotSubmitted { .. } => Err(anyhow::anyhow!("reply was not accepted")),
-    }
 }
 
 #[cfg(test)]

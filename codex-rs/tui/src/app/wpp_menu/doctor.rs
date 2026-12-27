@@ -24,6 +24,9 @@ pub(super) fn params(id: u64, status: Option<ChannelStatus>) -> SelectionViewPar
         header.push(Line::from(match status.link {
             LinkState::Checking => "Verificando o vínculo. Aguarde a atualização.",
             LinkState::Linked => "Dispositivo vinculado. Isso não confirma a entrega de mensagens.",
+            LinkState::Unlinked if matches!(status.pairing, PairingStatus::Pending(_)) => {
+                "Dispositivo ainda não vinculado."
+            }
             LinkState::Unlinked => "Dispositivo não vinculado. Volte ao menu para vincular.",
             LinkState::Unavailable => {
                 "Não foi possível determinar a causa. Não é seguro reiniciar."

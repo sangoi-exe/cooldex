@@ -920,6 +920,16 @@ pub(crate) async fn run_hooks_and_record_inputs(
     let mut accepted_user_input = false;
     for input_item in recordable_inputs(input) {
         let input_item = input_item?;
+        // Merge-safety anchor: only the receiving turn knows the model and executor that
+        // must consume a staged attachment. Do not present unusable input to prompt hooks.
+        if !sess.pending_user_message_admissions.accepts_input(
+            &input_item,
+            turn_context,
+            model_info,
+        ) {
+            blocked_input = true;
+            continue;
+        }
         let hook_outcome = inspect_pending_input(sess, turn_context, &input_item).await;
         if hook_outcome.should_stop {
             blocked_input = true;
