@@ -377,6 +377,8 @@ impl App {
             }
             self.prepare_agents_overview_removal(&removed);
             for removed_id in removed {
+                // Merge-safety anchor: retire this backend's visits independently of dashboard discovery.
+                self.navigation.retire(app_server.backend_id(), removed_id);
                 self.remove_agents_overview_thread(removed_id);
                 self.agents_overview.activity.remove(&removed_id);
                 self.agents_overview.last_messages.remove(&removed_id);

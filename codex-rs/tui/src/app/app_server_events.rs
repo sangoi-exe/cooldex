@@ -459,6 +459,8 @@ impl App {
                     &notification,
                     ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_)
                 ) {
+                    self.navigation
+                        .retire(app_server_client.backend_id(), thread_id);
                     if self.current_displayed_thread_id() == Some(thread_id) {
                         self.chat_widget.discard_question_editor();
                     }

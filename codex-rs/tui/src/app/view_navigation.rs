@@ -14,6 +14,11 @@ struct Destination {
     focused: ThreadId,
 }
 
+struct Visit {
+    destination: Destination,
+    retired: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Back,
@@ -22,7 +27,7 @@ pub(super) enum Direction {
 
 #[derive(Default)]
 pub(super) struct Navigation {
-    visits: Vec<Destination>,
+    visits: Vec<Visit>,
     cursor: usize,
     pub(super) pending: Option<Direction>,
     opening: Option<Destination>,
@@ -38,7 +43,11 @@ impl Navigation {
     }
 
     fn visit(&mut self, destination: Destination) {
-        if self.visits.get(self.cursor) == Some(&destination) {
+        if self
+            .visits
+            .get(self.cursor)
+            .is_some_and(|visit| visit.destination == destination)
+        {
             return;
         }
         self.visits.truncate(self.cursor + 1);
@@ -46,26 +55,54 @@ impl Navigation {
             self.visits.remove(0);
         }
         self.cursor = self.visits.len();
-        self.visits.push(destination);
+        self.visits.push(Visit {
+            destination,
+            retired: false,
+        });
     }
 
-    fn next(&self, direction: Direction) -> Option<(usize, Destination)> {
-        let index = match direction {
-            Direction::Back => self.cursor.checked_sub(1)?,
-            Direction::Forward => self.cursor + 1,
-        };
-        self.visits.get(index).map(|visit| (index, *visit))
+    // Merge-safety anchor: discovery can clear the dashboard's removal cache before Back.
+    // Keep the cursor's slot until departure; deleting it now would select its successor.
+    pub(super) fn retire(&mut self, backend: BackendId, thread_id: ThreadId) {
+        for visit in &mut self.visits {
+            let target = visit.destination;
+            if target.backend == backend
+                && (target.root == thread_id || target.focused == thread_id)
+            {
+                visit.retired = true;
+            }
+        }
+    }
+
+    fn next(&mut self, direction: Direction) -> Option<(usize, Destination)> {
+        loop {
+            let index = match direction {
+                Direction::Back => self.cursor.checked_sub(1)?,
+                Direction::Forward => self.cursor + 1,
+            };
+            let visit = self.visits.get(index)?;
+            if !visit.retired {
+                return Some((index, visit.destination));
+            }
+            self.forget(index);
+        }
     }
 
     fn arrive(&mut self, index: usize, reached: Destination) {
-        if self.visits[index] == reached {
+        if self.visits[index].destination == reached {
             self.cursor = index;
             return;
         }
         // A child attachment can fail after changing roots. Insert the visible
         // parent between origin and target so another press can retry the child.
         self.cursor = index.max(self.cursor);
-        self.visits.insert(self.cursor, reached);
+        self.visits.insert(
+            self.cursor,
+            Visit {
+                destination: reached,
+                retired: false,
+            },
+        );
         if self.visits.len() > MAX_VISITS {
             if self.cursor < MAX_VISITS / 2 {
                 self.visits.pop();
@@ -171,14 +208,7 @@ impl App {
             return Ok(AppRunControl::Continue);
         };
         while let Some((index, target)) = self.navigation.next(direction) {
-            if current == target
-                || self.abandoned_side_threads.contains(&target.focused)
-                || self.agents_overview.removed_threads.contains(&target.root)
-                || self
-                    .agents_overview
-                    .removed_threads
-                    .contains(&target.focused)
-            {
+            if current == target || self.abandoned_side_threads.contains(&target.focused) {
                 self.navigation.forget(index);
                 continue;
             }
@@ -278,7 +308,13 @@ mod tests {
         for &visit in &visits {
             history.visit(visit);
         }
-        assert_eq!(history.visits, visits[1..]);
+        assert!(
+            history
+                .visits
+                .iter()
+                .map(|visit| visit.destination)
+                .eq(visits[1..].iter().copied())
+        );
         history.arrive(98, visits[99]);
         history.visit(visits[99]);
         assert_eq!(history.next(Direction::Forward), Some((99, visits[100])));
@@ -294,6 +330,46 @@ mod tests {
             ..standalone
         });
         assert_eq!(history.next(Direction::Back), Some((98, standalone)));
+    }
+
+    #[test]
+    fn retired_visits_do_not_claim_the_cursor_or_another_backend() {
+        let mut history = Navigation::default();
+        let id = ThreadId::new();
+        let root = Destination {
+            backend: BackendId::new(),
+            root: id,
+            focused: id,
+        };
+        let other = Destination {
+            backend: BackendId::new(),
+            ..root
+        };
+        let child = Destination {
+            focused: ThreadId::new(),
+            ..root
+        };
+        let standalone = Destination {
+            root: child.focused,
+            ..child
+        };
+        for destination in [other, root, child, root, standalone] {
+            history.visit(destination);
+        }
+        history.arrive(2, child);
+        history.retire(root.backend, id);
+        assert_eq!(history.next(Direction::Forward), Some((3, standalone)));
+        // A new arrival replaces the old forward branch, even after the current visit was retired.
+        let fresh = Destination {
+            focused: ThreadId::new(),
+            ..other
+        };
+        history.visit(fresh);
+        assert_eq!(history.next(Direction::Forward), None);
+        assert_eq!(history.next(Direction::Back), Some((0, other)));
+        history.arrive(0, other);
+        history.retire(fresh.backend, fresh.focused);
+        assert_eq!(history.next(Direction::Forward), None);
     }
 
     #[test]

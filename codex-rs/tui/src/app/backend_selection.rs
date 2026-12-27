@@ -259,6 +259,9 @@ impl App {
                     .is_some()
             {
                 self.agents_overview.input_states.remove(&thread_id);
+                // Merge-safety anchor: the replaced blank visit belongs to the outgoing backend.
+                self.navigation
+                    .retire(backends.session_at(outgoing_slot).backend_id(), thread_id);
                 self.remove_agents_overview_thread(thread_id);
                 if let Err(error) = backends
                     .session_at_mut(outgoing_slot)

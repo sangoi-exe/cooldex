@@ -3495,6 +3495,8 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> Result<()> {
+        // Merge-safety anchor: the archive/delete response is authoritative before the notification arrives.
+        self.navigation.retire(app_server.backend_id(), thread_id);
         self.discard_thread_local_state(thread_id).await;
         self.agents_overview.input_states.remove(&thread_id);
         self.agents_overview.dispatched_requests.remove(&thread_id);
