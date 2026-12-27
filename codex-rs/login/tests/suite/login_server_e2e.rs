@@ -273,7 +273,10 @@ async fn local_callback_reports_authorization_before_account_verification() -> R
         codex_protocol::shell_environment::OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR,
     ];
     if selectors.iter().any(|key| std::env::var_os(key).is_some()) {
+        // The test constructor also loads selectors from CODEX_HOME/.env before libtest runs.
+        let startup_home = tempdir()?;
         let mut child = std::process::Command::new(std::env::current_exe()?);
+        child.env("CODEX_HOME", startup_home.path());
         child.arg("--exact").arg("suite::login_server_e2e::local_callback_reports_authorization_before_account_verification");
         for key in selectors {
             child.env_remove(key);
