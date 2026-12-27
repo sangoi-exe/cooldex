@@ -168,7 +168,7 @@ impl ChatWidget {
                 .queued_user_message_history_records
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
-        self.input_queue.user_turn_pending_start = false;
+        self.input_queue.clear_pending_start();
         self.input_queue.recovered_queue = true;
         self.update_task_running_state();
         self.refresh_pending_input_preview();

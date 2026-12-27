@@ -1868,7 +1868,7 @@ impl ChatWidget {
             AppCommand::Compact | AppCommand::RunUserShellCommand { .. }
         ) {
             self.transcript.last_status_copy_targets = None;
-            self.input_queue.user_turn_pending_start = true;
+            self.input_queue.begin_pending_start(None);
         }
         if matches!(op, AppCommand::Interrupt) && self.turn_lifecycle.agent_turn_running {
             if let Some(controller) = self.stream_controller.as_mut() {

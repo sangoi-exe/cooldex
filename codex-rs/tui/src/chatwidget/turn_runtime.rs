@@ -81,13 +81,23 @@ impl ChatWidget {
     // Raw reasoning uses the same flow as summarized reasoning
 
     pub(super) fn on_task_started(&mut self) {
+        self.start_task(false);
+    }
+
+    fn start_task(&mut self, from_replay: bool) {
         self.status_state.program_status_after_turn =
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
-        // Merge-safety anchor: the accepted ID belongs only to a pending start. Clear both fields on start, completion and early termination.
-        self.input_queue.user_turn_pending_start = false;
-        self.input_queue.accepted_turn_id = None;
+        // Merge-safety anchor: historical starts do not acknowledge an unrelated pending submission.
+        if self
+            .input_queue
+            .accepted_turn_id
+            .as_deref()
+            .map_or(!from_replay, |id| self.last_turn_id() == Some(id))
+        {
+            self.input_queue.clear_pending_start();
+        }
         self.reset_safety_buffering_for_turn_start();
         self.turn_lifecycle.start(Instant::now());
         self.transcript.reset_turn_flags();
@@ -122,7 +132,7 @@ impl ChatWidget {
     }
 
     pub(super) fn on_replayed_task_started(&mut self, started_at: Option<i64>) {
-        self.on_task_started();
+        self.start_task(true);
         if let Some(started_at) = started_at {
             let elapsed_secs = chrono::Utc::now().timestamp().saturating_sub(started_at);
             self.bottom_pane.reset_status_timer(Duration::from_secs(
@@ -190,8 +200,10 @@ impl ChatWidget {
         self.status_state.reasoning_item_id = None;
         self.status_state.reasoning_resume_turn_id = None;
         self.reasoning_header = None;
-        self.input_queue.user_turn_pending_start = false;
-        self.input_queue.accepted_turn_id = None;
+        if !from_replay {
+            self.input_queue.clear_pending_start();
+            self.safety_buffering_prompt = None;
+        }
         self.clear_active_hook_cell();
         self.clear_guardian_review_status();
         self.turn_lifecycle.finish();
@@ -277,8 +289,9 @@ impl ChatWidget {
         // event arrived before cancellation.
         self.clear_active_hook_cell();
         // Reset running state and clear streaming buffers.
-        self.input_queue.user_turn_pending_start = false;
-        self.input_queue.accepted_turn_id = None;
+        if !self.thread_usage.replaying_turn_completion {
+            self.input_queue.clear_pending_start();
+        }
         self.clear_guardian_review_status();
         self.turn_lifecycle.finish();
         self.status_state.program_status_after_turn = if self.thread_usage.replaying_turn_completion
@@ -296,7 +309,9 @@ impl ChatWidget {
         self.stream_controller = None;
         self.request_pending_usage_output_insertion_after_stream_shutdown();
         self.status_state.pending_status_indicator_restore = false;
-        self.safety_buffering_prompt = None;
+        if !self.input_queue.user_turn_pending_start {
+            self.safety_buffering_prompt = None;
+        }
         self.request_status_line_branch_refresh();
         self.request_status_line_git_summary_refresh();
         self.refresh_thread_usage_after_turn();

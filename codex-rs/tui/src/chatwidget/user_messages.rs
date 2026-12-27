@@ -930,6 +930,20 @@ impl ChatWidget {
 }
 
 impl ThreadInputState {
+    pub(crate) fn has_pending_start(&self) -> bool {
+        self.user_turn_pending_start
+    }
+
+    pub(crate) fn retire_turn_ownership(&mut self) {
+        self.user_turn_pending_start = false;
+        self.pending_user_message_client_id = None;
+        self.input_turn_id = None;
+        self.task_running = false;
+        self.agent_turn_running = false;
+        self.submit_pending_steers_after_interrupt = false;
+        self.safety_buffering_prompt = None;
+    }
+
     pub(crate) fn note_input_receipt(&mut self, client_id: &str, turn_id: &str) {
         if self.user_turn_pending_start
             && self.input_turn_id.is_none()
@@ -939,24 +953,25 @@ impl ThreadInputState {
         }
     }
 
-    pub(crate) fn settle_interrupted_input(
+    pub(crate) fn settle_input_terminals(
         &mut self,
-        interrupted: &HashSet<&str>,
+        terminals: &HashMap<&str, codex_app_server_protocol::TurnStatus>,
         confirmed: &HashSet<&str>,
     ) {
-        if self
+        let terminal = self
             .input_turn_id
             .as_deref()
-            .is_some_and(|id| interrupted.contains(id))
-        {
-            self.input_interrupted = true;
-        }
-        if !self.input_interrupted {
-            return;
-        }
+            .and_then(|id| terminals.get(id));
         if self.reconnect_pending || self.has_unconfirmed_messages() {
-            self.recovered_queue = true;
+            self.recovered_queue |= matches!(
+                terminal,
+                Some(codex_app_server_protocol::TurnStatus::Interrupted)
+            );
             return;
+        }
+        if let Some(status) = terminal {
+            self.input_interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;
+            self.retire_turn_ownership();
         }
         self.pending_steers
             .retain(|pending| !confirmed.contains(pending.client_id.as_str()));

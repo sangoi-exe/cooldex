@@ -60,6 +60,19 @@ pub(super) struct InputQueueState {
 }
 
 impl InputQueueState {
+    // Merge-safety anchor: a receipt and accepted turn identify only this submission. Shell and compact have neither.
+    pub(super) fn begin_pending_start(&mut self, client_id: Option<String>) {
+        self.user_turn_pending_start = true;
+        self.pending_user_message_client_id = client_id;
+        self.accepted_turn_id = None;
+    }
+
+    pub(super) fn clear_pending_start(&mut self) {
+        self.user_turn_pending_start = false;
+        self.pending_user_message_client_id = None;
+        self.accepted_turn_id = None;
+    }
+
     pub(super) fn submissions_paused(&self) -> bool {
         self.suppress_queue_autosend
     }
@@ -77,12 +90,10 @@ impl InputQueueState {
     pub(super) fn clear(&mut self) {
         self.picker_input_release = None;
         self.startup_submission = None;
-        self.accepted_turn_id = None;
+        self.clear_pending_start();
         self.recovered_queue = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();
-        self.user_turn_pending_start = false;
-        self.pending_user_message_client_id = None;
         self.rejected_steers_queue.clear();
         self.rejected_steer_sources.clear();
         self.rejected_steer_history_records.clear();

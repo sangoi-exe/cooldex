@@ -19,6 +19,11 @@ struct Visit {
     retired: bool,
 }
 
+pub(super) struct DeferredRestore {
+    pub(super) target: (BackendId, ThreadId),
+    pub(super) awaiting_unarchive: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Back,
@@ -33,9 +38,74 @@ pub(super) struct Navigation {
     pub(super) pending: Option<Direction>,
     opening: Option<Destination>,
     activation: Option<ActivationKeyGuard>,
+    pub(super) deferred_restore: Option<DeferredRestore>,
+    awaiting_unarchive: std::collections::VecDeque<(BackendId, ThreadId)>,
 }
 
 impl Navigation {
+    // Merge-safety anchor: only a locally restored and reattached thread supersedes an archive. The ordered unarchive broadcast closes that window even after focus moves.
+    pub(super) fn note_restored_attachment(&mut self, backend: BackendId, id: ThreadId) {
+        if self.awaiting_unarchive.len() == MAX_VISITS {
+            self.awaiting_unarchive.pop_front();
+        }
+        self.awaiting_unarchive.push_back((backend, id));
+    }
+
+    fn reset_restores(&mut self, backend: BackendId) {
+        self.awaiting_unarchive
+            .retain(|(owner, _)| *owner != backend);
+        if let Some(restore) = &mut self.deferred_restore
+            && restore.target.0 == backend
+        {
+            restore.awaiting_unarchive = false;
+        }
+    }
+
+    pub(super) fn superseded_archive(
+        &mut self,
+        backend: BackendId,
+        event: &codex_app_server_client::AppServerEvent,
+    ) -> bool {
+        use codex_app_server_client::AppServerEvent;
+        let notification = match event {
+            AppServerEvent::ServerNotification(notification) => notification.as_ref(),
+            AppServerEvent::Lagged { .. } | AppServerEvent::Disconnected { .. } => {
+                self.reset_restores(backend);
+                return false;
+            }
+            AppServerEvent::ServerRequest(_) => return false,
+        };
+        let id = match notification {
+            ServerNotification::ThreadArchived(event) => &event.thread_id,
+            ServerNotification::ThreadUnarchived(event) => &event.thread_id,
+            ServerNotification::ThreadDeleted(event) => &event.thread_id,
+            _ => return false,
+        };
+        let Ok(id) = ThreadId::from_string(id) else {
+            return false;
+        };
+        let key = (backend, id);
+        if matches!(notification, ServerNotification::ThreadArchived(_)) {
+            return self.awaiting_unarchive.contains(&key);
+        }
+        if matches!(notification, ServerNotification::ThreadDeleted(_)) {
+            self.awaiting_unarchive.retain(|pending| *pending != key);
+        } else if let Some(index) = self
+            .awaiting_unarchive
+            .iter()
+            .position(|pending| *pending == key)
+        {
+            self.awaiting_unarchive.remove(index);
+            return false;
+        }
+        if let Some(restore) = &mut self.deferred_restore
+            && restore.target == key
+        {
+            restore.awaiting_unarchive = false;
+        }
+        false
+    }
+
     // A replay can replace the entire widget before the chord suffix is released.
     pub(super) fn consume_activation(&mut self, key: KeyEvent) -> bool {
         self.activation
@@ -145,6 +215,11 @@ impl App {
     }
 
     pub(super) fn record_conversation(&mut self, backend: BackendId) {
+        if self.reconnect.offline {
+            self.navigation.reset_restores(backend);
+            // Reconnect replaces the foreground event queue, including any deferred resume.
+            self.navigation.deferred_restore = None;
+        }
         if let Some(destination) = self.displayed_conversation(backend) {
             self.navigation.visit(destination);
         } else if self.primary_thread_id.is_none() {
@@ -298,7 +373,39 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use codex_app_server_client::AppServerEvent;
+    use codex_app_server_protocol::ThreadArchivedNotification;
+    use codex_app_server_protocol::ThreadUnarchivedNotification;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn restore_evidence_expires_on_its_own_backend_and_not_on_another() {
+        let mut history = Navigation::default();
+        let owner = BackendId::new();
+        let parked = BackendId::new();
+        let id = ThreadId::new();
+        let archived = AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadArchived(ThreadArchivedNotification {
+                thread_id: id.to_string(),
+            }),
+        ));
+        let restored = AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadUnarchived(ThreadUnarchivedNotification {
+                thread_id: id.to_string(),
+            }),
+        ));
+        history.note_restored_attachment(owner, id);
+        history.deferred_restore = Some(DeferredRestore {
+            target: (parked, id),
+            awaiting_unarchive: true,
+        });
+        assert!(!history.superseded_archive(parked, &archived));
+        assert!(!history.superseded_archive(parked, &restored));
+        assert!(!history.deferred_restore.take().unwrap().awaiting_unarchive);
+        assert!(history.superseded_archive(owner, &archived));
+        history.superseded_archive(owner, &AppServerEvent::Lagged { skipped: 1 });
+        assert!(!history.superseded_archive(owner, &archived));
+    }
 
     #[test]
     fn history_bounds_visits_and_branches_only_on_a_new_arrival() {

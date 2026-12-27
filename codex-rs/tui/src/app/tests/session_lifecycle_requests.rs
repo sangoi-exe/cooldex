@@ -785,6 +785,76 @@ async fn replay_does_not_release_a_newer_turn_queue_on_late_completion() {
 }
 
 #[tokio::test]
+async fn overview_primary_attachment_recovers_offscreen_interrupted_queue() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    std::fs::write(
+        app.config.codex_home.join("config.toml"),
+        "[tui]\nresume_cwd = 'current'\n",
+    )?;
+    for cwd in [test_path_buf("/"), app.config.cwd.to_path_buf()] {
+        crate::legacy_core::config::set_project_trust_level(
+            app.config.codex_home.as_path(),
+            &cwd,
+            codex_protocol::config_types::TrustLevel::Trusted,
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    let (id, path) =
+        super::prompt_edit_tests::create_prompt_edit_rollout(&app.config, &[], None).await?;
+    super::prompt_edit_tests::append_turn_start(&path, "root").await?;
+    super::prompt_edit_tests::append_item(
+        &path,
+        id,
+        "root",
+        TurnItem::UserMessage(UserMessageItem::new(&[CoreUserInput::Text {
+            text: "initial request".into(),
+            text_elements: vec![],
+        }])),
+    )
+    .await?;
+    let (mut parked, _tx, _events, _submitted) = make_chatwidget_manual_with_sender().await;
+    parked.handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    parked.handle_server_notification(turn_started_notification(id, "root"), None);
+    parked.apply_external_edit("follow-up".into());
+    parked.handle_key_event(KeyEvent::from(KeyCode::Tab));
+    parked.apply_external_edit("ordinary draft".into());
+    assert_eq!(parked.queued_user_message_texts(), vec!["follow-up"]);
+    app.agents_overview
+        .input_states
+        .insert(id, parked.capture_thread_input_state().unwrap());
+    codex_rollout::append_rollout_item_to_path(
+        &path,
+        &RolloutItem::EventMsg(super::pagination_completion_tests::interrupted_turn("root")),
+    )
+    .await?;
+    let (mut server, requests, proxy) =
+        Box::pin(start_recording_app_server(&app.config, None, None)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, id)).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(id));
+    assert!(
+        app.thread_event_channels[&id]
+            .store
+            .lock()
+            .await
+            .turns
+            .iter()
+            .any(|turn| turn.id == "root" && turn.status == TurnStatus::Interrupted)
+    );
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "follow-up\nordinary draft"
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    assert!(recorded_params(&requests, "turn/steer").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Result<()> {
     for (parked, terminal, evict) in [
         (true, true, true),

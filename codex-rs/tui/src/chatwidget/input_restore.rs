@@ -762,10 +762,10 @@ impl ChatWidget {
             status_surface_overrides: self.status_surface_overrides.clone(),
             task_running: self.bottom_pane.is_task_running(),
             agent_turn_running: self.turn_lifecycle.agent_turn_running,
-            input_turn_id: if self.turn_lifecycle.agent_turn_running {
-                self.last_turn_id().map(str::to_owned)
-            } else if self.input_queue.user_turn_pending_start {
+            input_turn_id: if self.input_queue.user_turn_pending_start {
                 self.input_queue.accepted_turn_id.clone()
+            } else if self.turn_lifecycle.agent_turn_running {
+                self.last_turn_id().map(str::to_owned)
             } else {
                 None
             },
@@ -791,23 +791,20 @@ impl ChatWidget {
         let restored_task_running = preserve_in_flight_turn
             && !interrupted
             && input_state.as_ref().is_some_and(|state| state.task_running);
-        if let Some(mut input_state) = input_state {
+        if let Some(input_state) = input_state {
             self.restore_question_state(input_state.questions);
-            if interrupted {
-                input_state.user_turn_pending_start = false;
-                input_state.agent_turn_running = false;
-                input_state.submit_pending_steers_after_interrupt = false;
-                input_state.safety_buffering_prompt = None;
+            // Merge-safety anchor: primary attachment replays before restoring the draft; a matching start has already become the running owner.
+            let already_running = self.turn_lifecycle.agent_turn_running
+                && self
+                    .last_turn_id()
+                    .is_some_and(|id| input_state.input_turn_id.as_deref() == Some(id));
+            if preserve_in_flight_turn && input_state.user_turn_pending_start && !already_running {
+                self.input_queue
+                    .begin_pending_start(input_state.pending_user_message_client_id);
+                self.input_queue.accepted_turn_id = input_state.input_turn_id;
+            } else {
+                self.input_queue.clear_pending_start();
             }
-            if preserve_in_flight_turn
-                && input_state.user_turn_pending_start
-                && input_state.input_turn_id.is_none()
-            {
-                input_state.recovered_queue = true;
-            }
-            self.input_queue.accepted_turn_id = input_state
-                .input_turn_id
-                .filter(|_| preserve_in_flight_turn && input_state.user_turn_pending_start);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.picker_input_release = input_state.picker_input_release;
             self.input_queue.startup_submission = input_state.startup_submission;
@@ -824,13 +821,10 @@ impl ChatWidget {
             self.safety_buffering_prompt = input_state.safety_buffering_prompt;
             self.safety_buffering_source = input_state.safety_buffering_source;
             self.turn_lifecycle.restore_running(
-                preserve_in_flight_turn && input_state.agent_turn_running,
+                preserve_in_flight_turn
+                    && (self.turn_lifecycle.agent_turn_running || input_state.agent_turn_running),
                 Instant::now(),
             );
-            self.input_queue.user_turn_pending_start =
-                preserve_in_flight_turn && input_state.user_turn_pending_start;
-            self.input_queue.pending_user_message_client_id =
-                input_state.pending_user_message_client_id;
             self.input_queue.submit_pending_steers_after_interrupt =
                 preserve_in_flight_turn && input_state.submit_pending_steers_after_interrupt;
             self.update_goal_status_indicator();

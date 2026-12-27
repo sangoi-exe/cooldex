@@ -472,11 +472,16 @@ impl ChatWidget {
     }
 
     pub(super) fn defer_or_insert_diagnostic(&mut self, message: String) {
-        self.defer_or_handle(
-            message,
-            InterruptManager::push_diagnostic,
-            Self::insert_diagnostic_now,
-        );
+        // Merge-safety anchor: after the terminal activity flush, a protected prompt can remain queued indefinitely.
+        if !self.turn_lifecycle.agent_turn_running && self.stream_controller.is_none() {
+            self.insert_diagnostic_now(message);
+        } else {
+            self.defer_or_handle(
+                message,
+                InterruptManager::push_diagnostic,
+                Self::insert_diagnostic_now,
+            );
+        }
     }
 
     // Merge-safety anchor: a non-owner diagnostic follows stream consolidation but must not flush the active exec via add_to_history.

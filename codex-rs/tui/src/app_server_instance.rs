@@ -693,3 +693,6 @@ async fn wait_for_spawn_publication_test_barrier(child_pid: u32) -> Result<()> {
 #[cfg(test)]
 #[path = "app_server_instance_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::isolated_instance_launch;

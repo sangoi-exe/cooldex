@@ -6,7 +6,9 @@ use crate::bottom_pane::QuestionSubmission;
 use codex_protocol::items::AsyncUserInputQuestion;
 
 impl ChatWidget {
-    pub(crate) fn discard_question_editor(&mut self) {
+    pub(crate) fn retire_archived_input(&mut self) {
+        // A later dashboard switch can capture the displayed replay-only widget again.
+        self.input_queue.clear_pending_start();
         self.bottom_pane.questions = None;
         self.clear_resolved_question_notification();
         self.refresh_pending_input_preview();

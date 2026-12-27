@@ -54,11 +54,22 @@ async fn queued_fast_dispatch_preserves_the_next_rich_draft_on_success_and_side_
         chat.bottom_pane.attach_image(path.clone());
         let draft = chat.bottom_pane.composer_text();
         assert!(draft.contains("[Image #1]"));
+        if side {
+            question_turn_end_tests::defer_question_behind_partial_answer(&mut chat);
+        }
         handle_turn_completed(&mut chat, "turn-1", None);
         assert!(chat.input_queue.queued_user_messages.is_empty());
+        assert_eq!(chat.interrupts.has_pending_prompt(), side);
+        assert!(!chat.bottom_pane.has_active_view());
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-        assert_eq!(events.iter().any(|event| matches!(event, AppEvent::InsertHistoryCell(cell)
-            if lines_to_single_string(&cell.display_lines(80)).contains("'/fast' is unavailable in side conversations"))), side);
+        let denials = events.iter().filter(|event| {
+            matches!(
+                event,
+                AppEvent::InsertHistoryCell(cell)
+                    if lines_to_single_string(&cell.display_lines(80)).contains("'/fast' is unavailable in side conversations")
+            )
+        }).count();
+        assert_eq!(denials, usize::from(side));
         assert_eq!(
             events.iter().any(|event| matches!(
                 event,
@@ -86,6 +97,11 @@ async fn queued_fast_dispatch_preserves_the_next_rich_draft_on_success_and_side_
             chat.bottom_pane.composer_draft_snapshot().mention_bindings,
             vec![mention]
         );
+        chat.bottom_pane
+            .set_composer_text(String::new(), Vec::new(), Vec::new());
+        chat.handle_key_event(KeyCode::Up.into());
+        assert_eq!(chat.bottom_pane.composer_text(), "/fast");
+        assert!(chat.bottom_pane.composer_local_image_paths().is_empty());
     }
 }
 
@@ -95,13 +111,24 @@ async fn live_side_denied_fast_consumes_attachments_and_records_recall() {
     set_fast_mode_test_catalog(&mut chat);
     chat.set_feature_enabled(Feature::FastMode, true);
     chat.set_side_conversation_active(true);
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    question_turn_end_tests::defer_question_behind_partial_answer(&mut chat);
+    handle_turn_completed(&mut chat, "turn-1", None);
+    assert!(chat.interrupts.has_pending_prompt());
     chat.handle_paste("/fast ".into());
     let images = vec!["https://example.com/live.png".to_string()];
     chat.set_remote_image_urls(images.clone());
     chat.handle_key_event(KeyCode::Enter.into());
-    assert!(drain_insert_history(&mut rx).iter().any(|cell| {
-        lines_to_single_string(cell).contains("'/fast' is unavailable in side conversations")
-    }));
+    assert!(chat.interrupts.has_pending_prompt());
+    assert!(!chat.bottom_pane.has_active_view());
+    let denials = drain_insert_history(&mut rx)
+        .iter()
+        .filter(|cell| {
+            lines_to_single_string(cell).contains("'/fast' is unavailable in side conversations")
+        })
+        .count();
+    assert_eq!(denials, 1);
     assert_eq!(chat.current_service_tier(), None);
     assert!(chat.bottom_pane.composer_text().is_empty());
     assert!(chat.remote_image_urls().is_empty());

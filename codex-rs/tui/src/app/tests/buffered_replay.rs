@@ -957,6 +957,161 @@ async fn interrupted_pending_start_uses_only_accepted_or_receipted_identity() {
 }
 
 #[tokio::test]
+async fn compact_pending_start_does_not_inherit_previous_user_receipt() {
+    for status in [TurnStatus::Interrupted, TurnStatus::Completed] {
+        let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+        let (mut before, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        before.handle_thread_session(session.clone());
+        before.apply_external_edit("previous".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let Op::UserTurn {
+            client_user_message_id,
+            ..
+        } = next_user_turn_op(&mut submitted)
+        else {
+            unreachable!()
+        };
+        before.bind_accepted_turn(&client_user_message_id, "previous");
+        before.handle_server_notification(turn_started_notification(id, "previous"), None);
+        before.handle_server_notification(
+            turn_completed_notification(id, "previous", status.clone()),
+            None,
+        );
+        before.prepare_local_op_submission(&Op::Compact);
+        before.apply_external_edit("after compact".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        before.apply_external_edit("draft".into());
+        let previous = test_turn(
+            "previous",
+            status,
+            vec![ThreadItemPayload::UserMessage {
+                id: "old receipt".into(),
+                client_id: Some(client_user_message_id),
+                content: vec![UserInput::Text {
+                    text: "previous".into(),
+                    text_elements: vec![],
+                }],
+            }],
+        );
+        let mut store = ThreadEventStore::new_with_session(8, session, vec![previous]);
+        store.input_state = before.capture_thread_input_state();
+        app.replay_thread_snapshot(store.snapshot(), true);
+        assert!(app.chat_widget.is_user_turn_pending_or_running());
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            vec!["after compact"]
+        );
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn historical_replay_holds_accepted_start_until_matching_completion() {
+    let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+    let (mut before, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
+    let id = ThreadId::new();
+    let session = test_thread_session(id, app.config.cwd.to_path_buf());
+    before.handle_thread_session(session.clone());
+    before.apply_external_edit("pending".into());
+    before.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn {
+        client_user_message_id,
+        ..
+    } = next_user_turn_op(&mut submitted)
+    else {
+        unreachable!()
+    };
+    before.bind_accepted_turn(&client_user_message_id, "B");
+    before.apply_external_edit("only once".into());
+    before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+    let mut store = ThreadEventStore::new_with_session(8, session, vec![]);
+    store.input_state = before.capture_thread_input_state();
+    store.push_notification(turn_started_notification(id, "A"));
+    store.push_notification(turn_completed_notification(id, "A", TurnStatus::Completed));
+    app.replay_thread_snapshot(store.snapshot(), true);
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["only once"]
+    );
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(id, "B", TurnStatus::Completed),
+        None,
+    );
+    let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+        unreachable!()
+    };
+    assert_eq!(
+        items,
+        vec![UserInput::Text {
+            text: "only once".into(),
+            text_elements: vec![]
+        }]
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+}
+
+#[tokio::test]
+async fn evicted_headerless_interruption_survives_later_completion() {
+    let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+    let (mut before, _tx, _rx, _submitted) = make_chatwidget_manual_with_sender().await;
+    let id = ThreadId::new();
+    let session = test_thread_session(id, app.config.cwd.to_path_buf());
+    before.handle_thread_session(session.clone());
+    let mut store =
+        ThreadEventStore::new_with_session(THREAD_EVENT_CHANNEL_CAPACITY, session, vec![]);
+    let started = turn_started_notification(id, "A");
+    store.push_notification_ref(&started);
+    before.handle_server_notification(started, None);
+    before.apply_external_edit("not sent".into());
+    before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+    before.apply_external_edit("separate draft".into());
+    store.input_state = before.capture_thread_input_state();
+    store.push_notification(turn_completed_notification(
+        id,
+        "A",
+        TurnStatus::Interrupted,
+    ));
+    // Cross the byte bound with two individually admissible deltas, evicting both lifecycle events.
+    for bytes in [256 * 1024, 1] {
+        store.push_notification(ServerNotification::AgentMessageDelta(
+            AgentMessageDeltaNotification {
+                thread_id: id.to_string(),
+                turn_id: "B".into(),
+                item_id: "answer".into(),
+                delta: "x".repeat(bytes),
+            },
+        ));
+    }
+    assert!(store.turns.is_empty());
+    assert_eq!(store.buffer.len(), 1);
+    assert!(
+        matches!(store.buffer.front(), Some(ThreadBufferedEvent::Notification(notification)) if matches!(notification.as_ref(), ServerNotification::AgentMessageDelta(_)))
+    );
+    store.push_notification(turn_started_notification(id, "B"));
+    store.push_notification(turn_completed_notification(id, "B", TurnStatus::Completed));
+    app.replay_thread_snapshot(store.snapshot(), true);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "not sent\nseparate draft"
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+}
+
+#[tokio::test]
 async fn refresh_recovers_interrupted_input_before_discarding_buffer_or_header() {
     for folded in [false, true] {
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;

@@ -17,6 +17,11 @@ impl App {
         event: AppServerSessionEvent,
     ) {
         if displayed_owner != event.backend_id {
+            // Merge-safety anchor: parked streams still consume the end of a local restore before the backend can be selected again.
+            if event.backend_id == app_server.backend_id() {
+                self.navigation
+                    .superseded_archive(event.backend_id, &event.event);
+            }
             // A parked voice session still needs its own notifications.
             if event.backend_id == app_server.backend_id()
                 && let AppServerEvent::ServerNotification(notification) = &event.event

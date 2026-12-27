@@ -944,7 +944,8 @@ impl App {
         pending_settings: Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     ) {
         let preserve_in_flight_turn = !self.chat_widget.is_external_writer_view()
-            && self.active_turn_id_for_thread(thread_id).await.is_some();
+            && (input.has_pending_start()
+                || self.active_turn_id_for_thread(thread_id).await.is_some());
         self.chat_widget.restore_thread_input_state(
             Some(input),
             ThreadInputStateRestoreMode {

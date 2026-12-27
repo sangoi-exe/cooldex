@@ -12,9 +12,19 @@ impl ChatWidget {
             ServerNotification::Error(error) if !error.will_retry => Some(error.turn_id.as_str()),
             _ => None,
         };
-        if self.turn_lifecycle.agent_turn_running
-            && let Some(owner) = terminal_owner
-            && self.last_turn_id().is_some_and(|id| id != owner)
+        let running_owner = self
+            .last_turn_id()
+            .filter(|_| self.turn_lifecycle.agent_turn_running);
+        let expected_owner = if replay_kind.is_some() {
+            running_owner
+        } else {
+            self.input_queue
+                .accepted_turn_id
+                .as_deref()
+                .or(running_owner)
+        };
+        if let Some(owner) = terminal_owner
+            && expected_owner.is_some_and(|id| id != owner)
         {
             if let ServerNotification::Error(error) = &notification
                 && let Some(info @ AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. }) =

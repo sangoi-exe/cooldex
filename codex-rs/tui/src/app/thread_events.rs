@@ -109,7 +109,7 @@ impl ThreadEventStore {
         events: impl Iterator<Item = &'a ThreadBufferedEvent>,
         input: &mut ThreadInputState,
     ) -> HashSet<&'a str> {
-        let mut interrupted = HashSet::new();
+        let mut terminals = HashMap::new();
         let mut confirmed = HashSet::new();
         let mut receipt = |turn_id: &str, item: &'a ThreadItemPayload| {
             if let ThreadItemPayload::UserMessage {
@@ -122,8 +122,8 @@ impl ThreadEventStore {
             }
         };
         for turn in turns {
-            if turn.status == TurnStatus::Interrupted {
-                interrupted.insert(turn.id.as_str());
+            if turn.status != TurnStatus::InProgress {
+                terminals.insert(turn.id.as_str(), turn.status.clone());
             }
             for item in turn.item_payloads() {
                 receipt(&turn.id, item);
@@ -139,8 +139,8 @@ impl ThreadEventStore {
                     receipt(&item.turn_id, &item.item.payload)
                 }
                 ServerNotification::TurnCompleted(done) => {
-                    if done.turn.status == TurnStatus::Interrupted {
-                        interrupted.insert(done.turn.id.as_str());
+                    if done.turn.status != TurnStatus::InProgress {
+                        terminals.insert(done.turn.id.as_str(), done.turn.status.clone());
                     }
                     for item in done.turn.item_payloads() {
                         receipt(&done.turn.id, item);
@@ -149,7 +149,7 @@ impl ThreadEventStore {
                 _ => {}
             }
         }
-        input.settle_interrupted_input(&interrupted, &confirmed);
+        input.settle_input_terminals(&terminals, &confirmed);
         confirmed
     }
 

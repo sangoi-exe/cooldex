@@ -138,7 +138,7 @@ impl ChatWidget {
             if self.input_queue.user_turn_pending_start
                 && self.input_queue.pending_user_message_client_id.as_deref() == Some(client_id)
             {
-                self.input_queue.user_turn_pending_start = false;
+                self.input_queue.clear_pending_start();
                 if let Some(prompt) = self.safety_buffering_prompt.take() {
                     self.input_queue
                         .queued_user_messages

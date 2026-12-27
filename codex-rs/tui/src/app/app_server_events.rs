@@ -3,6 +3,7 @@
 
 use super::App;
 use super::ThreadBufferedEvent;
+use super::ThreadEventStore;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use super::app_server_event_targets::server_request_thread_id;
@@ -95,6 +96,12 @@ impl App {
         app_server_client: &AppServerSession,
         event: AppServerEvent,
     ) {
+        if self
+            .navigation
+            .superseded_archive(app_server_client.backend_id(), &event)
+        {
+            return;
+        }
         match event {
             AppServerEvent::Lagged { skipped } => {
                 tracing::warn!(
@@ -177,17 +184,10 @@ impl App {
             metadata.remove("safety_block");
             metadata.remove("safety_recourse");
         }
-        // Merge-safety anchor: archive tears down a loaded root before replying. A picker can restore it before the foreground processes the old removal broadcasts.
-        let removal = match &notification {
-            ServerNotification::ThreadClosed(closed) => Some(&closed.thread_id),
-            ServerNotification::ThreadArchived(archived) => Some(&archived.thread_id),
-            _ => None,
-        };
-        if let Some(id) = removal
-            && let Ok(thread_id) = ThreadId::from_string(id)
+        // Merge-safety anchor: global liveness can guard foreground close failover, but does not prove this client restored an archived subscription.
+        if let ServerNotification::ThreadClosed(closed) = &notification
+            && let Ok(thread_id) = ThreadId::from_string(&closed.thread_id)
             && self.current_displayed_thread_id() == Some(thread_id)
-            && (matches!(&notification, ServerNotification::ThreadClosed(_))
-                || self.primary_thread_id == Some(thread_id))
         {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 5);
             for attempt in 0..2 {
@@ -200,7 +200,7 @@ impl App {
                                 "thread-closed-{thread_id}-{attempt}"
                             )),
                             params: ThreadReadParams {
-                                thread_id: id.clone(),
+                                thread_id: closed.thread_id.clone(),
                                 include_turns: false,
                             },
                         }),
@@ -467,11 +467,20 @@ impl App {
                     self.navigation
                         .retire(app_server_client.backend_id(), thread_id);
                     if self.current_displayed_thread_id() == Some(thread_id) {
-                        self.chat_widget.discard_question_editor();
+                        self.chat_widget.retire_archived_input();
                     }
-                    if let Some(channel) = self.thread_event_channels.get(&thread_id) {
-                        channel.store.lock().await.discard_questions();
-                    }
+                    self.retire_parked_input(thread_id).await;
+                }
+                if self.current_displayed_thread_id() != Some(thread_id)
+                    && let ServerNotification::TurnCompleted(done) = &notification
+                    && let Some(input) = self.agents_overview.input_states.get_mut(&thread_id)
+                {
+                    // A parked primary can outlive its channel. Settle that copy before routing can drop the terminal.
+                    ThreadEventStore::settle_replay_input(
+                        std::iter::once(&done.turn),
+                        std::iter::empty(),
+                        input,
+                    );
                 }
                 if self.current_displayed_thread_id() != Some(thread_id)
                     && let ServerNotification::ItemCompleted(item) = &notification

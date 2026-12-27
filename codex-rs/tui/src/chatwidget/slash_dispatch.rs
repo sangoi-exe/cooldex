@@ -375,7 +375,7 @@ impl ChatWidget {
                     StatusDetailsCapitalization::Preserve,
                     STATUS_DETAILS_DEFAULT_MAX_LINES,
                 );
-                self.input_queue.user_turn_pending_start = true;
+                self.input_queue.begin_pending_start(None);
                 self.app_event_tx.compact();
             }
             SlashCommand::Recap => {

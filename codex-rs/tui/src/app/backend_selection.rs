@@ -375,6 +375,11 @@ impl App {
             let displayed_session = backends.displayed;
             let owner = target.backend_id;
             let outgoing = backends.displayed_owner();
+            // Merge-safety anchor: take the deferred receipt before any refusal. Only a successful local attachment can supersede an archive.
+            let restored = self
+                .navigation
+                .deferred_restore
+                .take_if(|restore| restore.target == (owner, target.thread_id));
             if owner == outgoing {
                 return self
                     .apply_resume_picker_selection(
@@ -434,6 +439,9 @@ impl App {
             .await;
             let destination = backends.session_at_mut(destination_slot);
             let thread_id = target.thread_id;
+            if restored.is_some() {
+                self.retire_parked_input(thread_id).await;
+            }
             if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
                 input.provider_error = None;
                 for item in prepared.thread.turns.iter().flat_map(Turn::item_payloads) {
@@ -450,6 +458,9 @@ impl App {
                 .activate_prepared_session(tui, destination, prepared)
                 .await?;
             backends.displayed = destination_slot;
+            if restored.is_some_and(|restore| restore.awaiting_unarchive) {
+                self.confirm_picker_restore(owner, thread_id);
+            }
             if let Some(mut input) = self.agents_overview.input_states.remove(&thread_id) {
                 let blank = self.agents_overview.blank_sessions.contains_key(&thread_id);
                 let settings = blank

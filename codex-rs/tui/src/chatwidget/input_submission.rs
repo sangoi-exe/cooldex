@@ -602,9 +602,8 @@ impl ChatWidget {
         self.dismiss_backend_banner_for_new_turn();
         self.note_realtime_typed_input(&submitted_message.text);
         if render_in_history {
-            self.input_queue.user_turn_pending_start = true;
-            self.input_queue.accepted_turn_id = None;
-            self.input_queue.pending_user_message_client_id = Some(client_user_message_id.clone());
+            self.input_queue
+                .begin_pending_start(Some(client_user_message_id.clone()));
         }
 
         // Persist the submitted text to cross-session message history. Mentions are encoded into

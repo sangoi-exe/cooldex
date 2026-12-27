@@ -635,7 +635,7 @@ async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Resu
     Ok(())
 }
 
-fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunch> {
+pub(crate) fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunch> {
     let test_exe = std::env::current_exe()?;
     let test_exe = test_exe.to_string_lossy();
     let test_exe = shlex::try_quote(test_exe.as_ref())?;

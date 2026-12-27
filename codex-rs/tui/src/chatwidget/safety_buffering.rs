@@ -91,7 +91,7 @@ impl ChatWidget {
         self.last_rendered_user_message_display = None;
         self.finalize_turn();
         self.safety_buffering_prompt = Some(prompt);
-        self.input_queue.user_turn_pending_start = true;
+        self.input_queue.begin_pending_start(None);
     }
 
     pub(crate) fn commit_safety_buffered_retry_submission(
@@ -103,7 +103,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn cancel_safety_buffered_retry_submission(&mut self) {
-        self.input_queue.user_turn_pending_start = false;
+        self.input_queue.clear_pending_start();
         self.clear_safety_buffering();
     }
 

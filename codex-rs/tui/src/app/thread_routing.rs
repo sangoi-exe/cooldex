@@ -123,12 +123,19 @@ impl App {
         let Some(active_id) = self.active_thread_id else {
             return;
         };
-        let input_state = self.chat_widget.capture_thread_input_state();
+        let mut input_state = self.chat_widget.capture_thread_input_state();
         let recap_progress = self.recap.progress();
         if let Some(channel) = self.thread_event_channels.get_mut(&active_id) {
             let receiver = self.active_thread_rx.take();
             let mut store = channel.store.lock().await;
             store.active = false;
+            if let Some(input) = &mut input_state {
+                ThreadEventStore::settle_replay_input(
+                    store.turns.iter(),
+                    store.buffer.iter(),
+                    input,
+                );
+            }
             store.input_state = input_state;
             store.merge_recap_progress(recap_progress);
             if let Some(receiver) = receiver {
@@ -1533,9 +1540,17 @@ impl App {
             /*is_closed*/ false,
         );
         self.sync_agent_picker_thread(thread_id);
-        let channel = self.ensure_thread_channel(thread_id);
+        // Merge-safety anchor: settle the parked queue against both pages before the primary attachment discards history or releases input.
         {
-            let mut store = channel.store.lock().await;
+            let channel = self.ensure_thread_channel(thread_id);
+            let mut store = channel.store.clone().lock_owned().await;
+            if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
+                ThreadEventStore::settle_replay_input(
+                    store.turns.iter().chain(&turns),
+                    store.buffer.iter().chain(&self.pending_primary_events),
+                    input,
+                );
+            }
             store.set_session(session.clone(), turns.clone());
         }
         self.activate_thread_channel(thread_id).await;

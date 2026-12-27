@@ -174,17 +174,12 @@ async fn stale_snapshot_completion_and_errors_leave_the_active_question_and_queu
     }
 }
 
-#[tokio::test]
-async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
-    let (mut chat, mut events, _ops) = make_chatwidget_manual(None).await;
-    let id = ThreadId::new();
-    chat.thread_id = Some(id);
-    handle_turn_started(&mut chat, "turn");
-    handle_agent_message_delta(&mut chat, "Partial answer\n");
+pub(super) fn defer_question_behind_partial_answer(chat: &mut ChatWidget) {
+    handle_agent_message_delta(chat, "Partial answer\n");
     chat.on_commit_tick();
     chat.on_request_user_input(crate::bottom_pane::UserInputRequest {
         request_id: codex_app_server_protocol::RequestId::String("question".into()),
-        thread_id: id,
+        thread_id: chat.thread_id.unwrap(),
         questions: vec![ToolRequestUserInputQuestion {
             id: "scope".into(),
             header: "Scope".into(),
@@ -195,6 +190,17 @@ async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
         }],
         is_blocking: true,
     });
+    assert!(chat.interrupts.has_pending_prompt());
+    assert!(!chat.bottom_pane.has_active_view());
+}
+
+#[tokio::test]
+async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(None).await;
+    let id = ThreadId::new();
+    chat.thread_id = Some(id);
+    handle_turn_started(&mut chat, "turn");
+    defer_question_behind_partial_answer(&mut chat);
     chat.handle_server_notification(
         ServerNotification::Error(ErrorNotification {
             thread_id: id.to_string(),

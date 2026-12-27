@@ -152,6 +152,7 @@ pub enum SessionSelection {
 pub(crate) struct PickerOutcome {
     pub(crate) selection: SessionSelection,
     pub(crate) archived: HashSet<(BackendId, ThreadId)>,
+    pub(crate) restored: Option<(BackendId, ThreadId)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1219,6 +1220,7 @@ struct PickerState {
     inline_error: Option<String>,
     archive_state: archive::ArchiveState,
     archived: HashSet<(BackendId, ThreadId)>,
+    restored: Option<(BackendId, ThreadId)>,
     expanded_thread_id: Option<ThreadId>,
     transcript_previews: HashMap<ThreadId, TranscriptPreviewState>,
     transcript_cells: HashMap<(BackendId, ThreadId), SessionTranscriptState>,
@@ -1381,6 +1383,7 @@ impl PickerState {
         PickerOutcome {
             selection,
             archived: self.archived,
+            restored: self.restored,
         }
     }
 
@@ -1434,6 +1437,7 @@ impl PickerState {
             inline_error: None,
             archive_state: archive::ArchiveState::default(),
             archived: HashSet::new(),
+            restored: None,
             expanded_thread_id: None,
             transcript_previews: HashMap::new(),
             transcript_cells: HashMap::new(),
@@ -2028,7 +2032,11 @@ impl PickerState {
                 self.handle_archive_result(thread_id, result);
             }
             BackgroundEvent::Unarchive { thread_id, result } => {
-                return Ok(self.handle_unarchive_result(thread_id, result));
+                let selection = self.handle_unarchive_result(thread_id, result);
+                if let Some(SessionSelection::Resume(target)) = &selection {
+                    self.restored = Some((target.backend_id, target.thread_id));
+                }
+                return Ok(selection);
             }
         }
         Ok(None)

@@ -352,6 +352,11 @@ async fn failed_back_does_not_restore_a_sent_prompt_after_new_session() -> Resul
 }
 
 fn saved_conversation_in_test_project(app: &mut App) -> Result<ThreadId> {
+    trust_test_project(app)?;
+    super::external_writer_fork_tests::saved_conversation(app)
+}
+
+fn trust_test_project(app: &mut App) -> Result<()> {
     // The saved rollout uses the filesystem root. Resume in the test project without a directory picker.
     app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
     crate::legacy_core::config::set_project_trust_level(
@@ -360,7 +365,7 @@ fn saved_conversation_in_test_project(app: &mut App) -> Result<ThreadId> {
         codex_protocol::config_types::TrustLevel::Trusted,
     )
     .map_err(std::io::Error::other)?;
-    super::external_writer_fork_tests::saved_conversation(app)
+    Ok(())
 }
 
 async fn restore_archived_conversation(
@@ -392,6 +397,183 @@ async fn restore_archived_conversation(
 #[tokio::test]
 async fn picker_restore_keeps_the_new_attachment_when_archive_broadcasts_arrive_late() -> Result<()>
 {
+    Box::pin(picker_restore_across_focus_change(
+        /*back_before_broadcasts*/ false,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn picker_restore_preserves_forward_and_fresh_answer_after_immediate_back() -> Result<()> {
+    Box::pin(picker_restore_across_focus_change(
+        /*back_before_broadcasts*/ true,
+    ))
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(app_server_instance)]
+async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Result<()> {
+    use crate::app_server_instance::AppServerInstance;
+    use crate::app_server_instance::isolated_instance_launch;
+    use crate::app_server_session::ThreadParamsMode;
+    use crate::backend_id::BackendId;
+
+    let home = tempdir()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[tui]\napp_server_mode = \"instance_child\"\n",
+    )?;
+    let (mut original, mut original_events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let (mut restoring, mut restoring_events, _other_ops) =
+        Box::pin(make_test_app_with_channels()).await;
+    trust_test_project(&mut restoring)?;
+    let id = ThreadId::from_string(
+        &app_test_support::create_fake_rollout(
+            home.path(),
+            "2026-01-01T00-00-00",
+            "2026-01-01T00:00:00Z",
+            "Shared conversation",
+            Some(original.config.model_provider_id.as_str()),
+            None,
+        )
+        .expect("shared rollout"),
+    )?;
+    let started = AppServerInstance::start(isolated_instance_launch(home.path())?).await?;
+    let backend = BackendId::new();
+    let mut second = AppServerSession::new(
+        backend,
+        crate::connect_remote_app_server(started.supervisor.endpoint().clone()).await?,
+        ThreadParamsMode::Embedded,
+    );
+    let mut first =
+        AppServerSession::new_instance_child(backend, started.client, started.supervisor);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let opened = Box::pin(first.resume_thread(
+        &original.local_settings,
+        original.config.clone(),
+        id,
+        original.resume_model_settings(),
+    ))
+    .await?;
+    original
+        .enqueue_primary_thread_session(opened.session, opened.turns)
+        .await?;
+    drain_app_events(&mut original, &mut tui, &mut first, &mut original_events).await?;
+    original.record_conversation(backend);
+    super::session_lifecycle_requests::type_question_answer(&mut original, id);
+    assert!(
+        original
+            .chat_widget
+            .capture_thread_input_state()
+            .unwrap()
+            .questions
+            .is_some()
+    );
+
+    let current = second.start_thread(&restoring.config).await?;
+    let other_id = current.session.thread_id;
+    restoring
+        .enqueue_primary_thread_session(current.session, current.turns)
+        .await?;
+    restoring.record_conversation(backend);
+    let outcome = Box::pin(crate::resume_picker::archive_then_restore_in_picker(
+        &second,
+        &restoring.config,
+        other_id,
+        id,
+    ))
+    .await?;
+    Box::pin(restoring.apply_resume_picker_outcome(&mut tui, &mut second, outcome)).await?;
+    drain_app_events(&mut restoring, &mut tui, &mut second, &mut restoring_events).await?;
+    restoring.record_conversation(backend);
+    assert_eq!(restoring.current_displayed_thread_id(), Some(id));
+    super::session_lifecycle_requests::type_question_answer(&mut restoring, id);
+    // The old connection can see a loaded thread without owning its new subscription.
+    assert_ne!(
+        first.thread_read(id, false).await?.status,
+        codex_app_server_protocol::ThreadStatus::NotLoaded
+    );
+    for unarchive in [false, true] {
+        let old = next_removal_broadcast(&mut first, id, unarchive).await?;
+        let new = next_removal_broadcast(&mut second, id, unarchive).await?;
+        Box::pin(original.handle_backend_event(&first, old)).await;
+        Box::pin(restoring.handle_backend_event(&second, new)).await;
+        assert_eq!(
+            original.thread_event_channels[&id].attachment(),
+            ThreadEventAttachment::ReplayOnly
+        );
+        assert_eq!(
+            restoring.thread_event_channels[&id].attachment(),
+            ThreadEventAttachment::Live
+        );
+        assert!(
+            original
+                .chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .questions
+                .is_none()
+        );
+        assert!(
+            restoring
+                .chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .questions
+                .is_some()
+        );
+    }
+    Box::pin(original.handle_event(&mut tui, &mut first, AppEvent::NewSession { name: None }))
+        .await?;
+    drain_app_events(&mut original, &mut tui, &mut first, &mut original_events).await?;
+    let fresh = original.current_displayed_thread_id().expect("new session");
+    assert_ne!(fresh, id);
+    let mut backends = BackendSessions::new(first);
+    Box::pin(navigate_with_key(
+        &mut original,
+        &mut tui,
+        &mut backends,
+        &mut original_events,
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+    ))
+    .await?;
+    assert_eq!(original.current_displayed_thread_id(), Some(fresh));
+    second.shutdown().await?;
+    backends.shutdown().await?;
+    Ok(())
+}
+
+async fn next_removal_broadcast(
+    server: &mut AppServerSession,
+    id: ThreadId,
+    unarchive: bool,
+) -> Result<crate::app_server_session::AppServerSessionEvent> {
+    let id = id.to_string();
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = server.next_event().await.expect("live backend");
+            let codex_app_server_client::AppServerEvent::ServerNotification(notification) =
+                &event.event
+            else {
+                continue;
+            };
+            let restored = match notification.as_ref() {
+                ServerNotification::ThreadArchived(notice) if notice.thread_id == id => false,
+                ServerNotification::ThreadUnarchived(notice) if notice.thread_id == id => true,
+                _ => continue,
+            };
+            assert_eq!(restored, unarchive);
+            assert_eq!(event.backend_id, server.backend_id());
+            break event;
+        }
+    })
+    .await?;
+    Ok(event)
+}
+
+async fn picker_restore_across_focus_change(back_before_broadcasts: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let saved = saved_conversation_in_test_project(&mut app)?;
@@ -441,61 +623,42 @@ async fn picker_restore_keeps_the_new_attachment_when_archive_broadcasts_arrive_
     super::session_lifecycle_requests::type_question_answer(&mut app, saved);
     let before = app.chat_widget.capture_thread_input_state().unwrap();
     assert!(before.questions.is_some());
-    // Both replies were consumed by the picker. Deliver the original backend's broadcasts only now.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut archived = false;
-        loop {
-            let event = server.next_event().await.expect("live backend");
-            let codex_app_server_client::AppServerEvent::ServerNotification(notification) =
-                &event.event
-            else {
-                continue;
-            };
-            let restored = match notification.as_ref() {
-                ServerNotification::ThreadArchived(notice)
-                    if notice.thread_id == saved.to_string() =>
-                {
-                    false
-                }
-                ServerNotification::ThreadUnarchived(notice)
-                    if notice.thread_id == saved.to_string() =>
-                {
-                    true
-                }
-                _ => continue,
-            };
-            assert_eq!(event.backend_id, backend);
-            assert_eq!(restored, archived);
-            Box::pin(app.handle_backend_event(&server, event)).await;
-            assert_eq!(
-                app.thread_event_channels[&saved].attachment(),
-                ThreadEventAttachment::Live
-            );
-            assert!(
-                app.agent_navigation
-                    .visible_threads()
-                    .iter()
-                    .any(|(id, _)| *id == saved)
-            );
-            assert!(!app.agents_overview.removed_threads.contains(&saved));
-            assert_eq!(
-                app.chat_widget.capture_thread_input_state().as_ref(),
-                Some(&before)
-            );
-            if restored {
-                break;
-            }
-            archived = true;
-        }
-    })
-    .await?;
     let mut backends = BackendSessions::new(server);
     let slot = backends.displayed;
-    for (key, expected, draft) in [
+    for (step, (key, expected, draft)) in [
         ('h', first_id, "unrelated draft"),
         ('h', first_id, "unrelated draft"),
         ('l', saved, "new lifetime"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if step == usize::from(back_before_broadcasts) {
+            let server = backends.session_at_mut(slot);
+            for unarchive in [false, true] {
+                let event = next_removal_broadcast(server, saved, unarchive).await?;
+                Box::pin(app.handle_backend_event(server, event)).await;
+                assert!(!app.agents_overview.removed_threads.contains(&saved));
+                if back_before_broadcasts {
+                    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+                } else {
+                    assert_eq!(
+                        app.thread_event_channels[&saved].attachment(),
+                        ThreadEventAttachment::Live
+                    );
+                    assert!(
+                        app.agent_navigation
+                            .visible_threads()
+                            .iter()
+                            .any(|(id, _)| *id == saved)
+                    );
+                    assert_eq!(
+                        app.chat_widget.capture_thread_input_state().as_ref(),
+                        Some(&before)
+                    );
+                }
+            }
+        }
         Box::pin(navigate_with_key(
             &mut app,
             &mut tui,
@@ -518,6 +681,24 @@ async fn picker_restore_keeps_the_new_attachment_when_archive_broadcasts_arrive_
             ThreadEventAttachment::Live
         );
     }
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("Original answer"));
+    let server = backends.session_at_mut(slot);
+    server.thread_archive(saved).await?;
+    let event = next_removal_broadcast(server, saved, /*unarchive*/ false).await?;
+    Box::pin(app.handle_backend_event(server, event)).await;
+    assert_eq!(
+        app.thread_event_channels[&saved].attachment(),
+        ThreadEventAttachment::ReplayOnly
+    );
+    assert!(
+        app.chat_widget
+            .capture_thread_input_state()
+            .unwrap()
+            .questions
+            .is_none()
+    );
     backends.shutdown().await?;
     Ok(())
 }
