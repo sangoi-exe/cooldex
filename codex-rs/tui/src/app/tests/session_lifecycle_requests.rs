@@ -778,26 +778,44 @@ async fn replay_does_not_release_a_newer_turn_queue_on_late_completion() {
 
 #[tokio::test]
 async fn removal_discards_channel_answers_without_discarding_the_main_draft() -> Result<()> {
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
-    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let id = ThreadId::new();
-    let session = test_thread_session(id, app.config.cwd.to_path_buf());
-    app.chat_widget.handle_thread_session(session.clone());
+    let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let parent = server.start_thread(&app.config).await?;
+    let id = parent.session.thread_id;
+    app.enqueue_primary_thread_session(parent.session, parent.turns)
+        .await?;
     app.chat_widget.insert_str("Keep the main draft");
     type_question_answer(&mut app, id);
     let mut expected = app.chat_widget.capture_thread_input_state().unwrap();
-    let parked_id = ThreadId::new();
-    for owner in [id, parked_id] {
-        let channel = app.ensure_thread_channel(owner);
-        let mut store = channel.store.lock().await;
-        store.input_state = Some(expected.clone());
-        store.push_notification(question_notification(owner, "source-question"));
-    }
+    assert!(expected.questions.is_some());
+    app.thread_event_channels[&id]
+        .store
+        .lock()
+        .await
+        .push_notification(question_notification(id, "source-question"));
+    let side = ThreadId::new();
+    let channel = ThreadEventChannel::new_with_session(
+        THREAD_EVENT_CHANNEL_CAPACITY,
+        test_thread_session(side, app.config.cwd.to_path_buf()),
+        Vec::new(),
+    );
+    app.thread_event_channels.insert(side, channel);
+    app.side_threads.insert(side, SideThreadState::new(id));
+    Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(side));
+    assert_eq!(
+        app.thread_event_channels[&id]
+            .store
+            .lock()
+            .await
+            .input_state
+            .as_ref(),
+        Some(&expected)
+    );
     expected.questions = None;
     for notification in [
-        ServerNotification::ThreadDeleted(codex_app_server_protocol::ThreadDeletedNotification {
-            thread_id: parked_id.to_string(),
-        }),
         ServerNotification::ThreadArchived(ThreadArchivedNotification {
             thread_id: id.to_string(),
         }),
@@ -812,11 +830,7 @@ async fn removal_discards_channel_answers_without_discarding_the_main_draft() ->
         .await;
     }
     assert_eq!(
-        app.chat_widget.capture_thread_input_state().as_ref(),
-        Some(&expected)
-    );
-    assert_eq!(
-        app.thread_event_channels[&parked_id]
+        app.thread_event_channels[&id]
             .store
             .lock()
             .await
@@ -824,12 +838,9 @@ async fn removal_discards_channel_answers_without_discarding_the_main_draft() ->
             .as_ref(),
         Some(&expected)
     );
-    let mut snapshot = app.thread_event_channels[&id].store.lock().await.snapshot();
-    assert_eq!(snapshot.input_state.as_ref(), Some(&expected));
-    snapshot.session = Some(session);
-    let (widget, _tx, _rx, mut ops) = make_chatwidget_manual_with_sender().await;
-    app.chat_widget = widget;
-    app.replay_thread_snapshot(snapshot, true);
+    Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(id));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
         "Keep the main draft"
@@ -841,6 +852,20 @@ async fn removal_discards_channel_answers_without_discarding_the_main_draft() ->
             .questions
             .is_none()
     );
+    // A later capture must not repopulate a deleted conversation from its visible editor.
+    type_question_answer(&mut app, id);
+    let mut visible = app.chat_widget.capture_thread_input_state().unwrap();
+    assert!(visible.questions.take().is_some());
+    app.handle_app_server_event(
+        &server,
+        AppServerEvent::ServerNotification(Box::new(ServerNotification::ThreadDeleted(
+            codex_app_server_protocol::ThreadDeletedNotification {
+                thread_id: id.to_string(),
+            },
+        ))),
+    )
+    .await;
+    assert_eq!(app.chat_widget.capture_thread_input_state(), Some(visible));
     assert!(
         !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
     );
