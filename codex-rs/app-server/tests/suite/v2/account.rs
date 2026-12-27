@@ -81,7 +81,7 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 
 // Merge-safety anchor: credential selection must come from the fixture, not the operator's shell.
-const ISOLATED_AUTH_ENV: &[(&str, Option<&str>)] = &[
+pub(super) const ISOLATED_AUTH_ENV: &[(&str, Option<&str>)] = &[
     ("OPENAI_API_KEY", None),
     ("CODEX_API_KEY", None),
     ("CODEX_ACCESS_TOKEN", None),

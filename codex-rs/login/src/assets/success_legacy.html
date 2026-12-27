@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Sign into Codex</title>
+    <title>Browser authorization complete</title>
     <link
       rel="icon"
       href='data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="32" height="32" fill="none" viewBox="0 0 32 32"%3E%3Cpath stroke="%23000" stroke-linecap="round" stroke-width="2.484" d="M22.356 19.797H17.17M9.662 12.29l1.979 3.576a.511.511 0 0 1-.005.504l-1.974 3.409M30.758 16c0 8.15-6.607 14.758-14.758 14.758-8.15 0-14.758-6.607-14.758-14.758C1.242 7.85 7.85 1.242 16 1.242c8.15 0 14.758 6.608 14.758 14.758Z"/%3E%3C/svg%3E'
@@ -32,7 +32,7 @@
           sans-serif;
       }
       .inner-container {
-        width: 400px;
+        width: min(100%, 400px);
         flex-direction: column;
         justify-content: flex-start;
         align-items: center;
@@ -52,6 +52,7 @@
         position: relative;
       }
       .title {
+        margin: 0;
         text-align: center;
         color: var(--text-primary, #0d0d0d);
         font-size: 32px;
@@ -59,8 +60,13 @@
         line-height: 40px;
         word-wrap: break-word;
       }
+      .close-box {
+        display: none;
+        text-align: center;
+      }
       .setup-box {
-        width: 600px;
+        box-sizing: border-box;
+        width: min(640px, 95vw);
         padding: 16px 20px;
         background: var(--bg-primary, white);
         box-shadow: 0px 4px 16px rgba(0, 0, 0, 0.05);
@@ -70,12 +76,13 @@
         justify-content: flex-start;
         align-items: center;
         gap: 16px;
-        display: inline-flex;
+        display: none;
       }
       .setup-content {
         flex: 1 1 0;
         justify-content: flex-start;
         align-items: center;
+        flex-wrap: wrap;
         gap: 24px;
         display: flex;
       }
@@ -163,12 +170,13 @@
               ></path>
             </svg>
           </div>
-          <div class="title">Signed in to Codex</div>
+          <!-- Merge-safety anchor: account selection is verified after the browser callback returns. -->
+          <h1 class="title">Browser authorization complete</h1>
         </div>
-        <div class="close-box" style="display: none">
-          <div class="setup-description">You may now close this page</div>
+        <div class="close-box">
+          <div class="setup-description">Return to Codex to check your sign-in status. You can close this tab.</div>
         </div>
-        <div class="setup-box" style="display: none">
+        <div class="setup-box">
           <div class="setup-content">
             <div class="setup-text">
               <div class="setup-title">

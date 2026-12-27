@@ -6,7 +6,6 @@ use codex_analytics::AppServerRpcTransport;
 use codex_login::default_client::SetOriginatorError;
 use codex_login::default_client::USER_AGENT_SUFFIX;
 use codex_login::default_client::get_codex_user_agent;
-use codex_login::default_client::set_default_client_residency_requirement;
 use codex_login::default_client::set_default_originator;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
@@ -190,7 +189,7 @@ impl InitializeRequestProcessor {
             originator,
             self.rpc_transport,
         );
-        set_default_client_residency_requirement(self.config.enforce_residency.value());
+        // Merge-safety anchor: startup and account transitions own process residency. A new connection must not restore the startup snapshot.
         if mutates_global_identity && let Ok(mut suffix) = USER_AGENT_SUFFIX.lock() {
             *suffix = Some(user_agent_suffix);
         }

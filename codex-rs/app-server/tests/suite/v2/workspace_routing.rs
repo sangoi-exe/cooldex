@@ -61,7 +61,8 @@ async fn config(home: &TempDir, backend: &MockServer) -> Result<()> {
 async fn start(home: &TempDir) -> Result<TestAppServer> {
     TestAppServer::builder()
         .with_codex_home(home.path())
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        // Merge-safety anchor: only the fixture's saved or explicit login may select routing.
+        .with_env_overrides(super::account::ISOLATED_AUTH_ENV)
         .build_initialized_with_timeout(READ_TIMEOUT)
         .await
 }

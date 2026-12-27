@@ -185,8 +185,9 @@ async fn workspace_switch_validates_and_preserves_managed_login(
     let issuer = backend.uri();
     let mut app = TestAppServer::builder()
         .with_codex_home(home.path())
+        // Merge-safety anchor: exercise the saved managed session, not host credentials.
+        .with_env_overrides(ISOLATED_AUTH_ENV)
         .with_env_overrides(&[
-            ("OPENAI_API_KEY", None),
             (
                 codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
                 Some(refresh_url.as_str()),

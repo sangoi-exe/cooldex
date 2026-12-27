@@ -257,6 +257,57 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_callback_reports_authorization_before_account_verification() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let (issuer, _issuer_handle) = start_mock_issuer(WORKSPACE_ID_ALLOWED);
+    let client = HttpClientBuilder::new().build_direct()?;
+    for streamlined in [false, true] {
+        let home = tempdir()?;
+        // Merge-safety anchor: a fallback save can complete OAuth while the preferred store is unreadable.
+        std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
+        let auth = codex_login::AuthConfig {
+            codex_home: home.path().to_path_buf(),
+            auth_credentials_store_mode: AuthCredentialsStoreMode::Auto,
+            keyring_backend_kind: AuthKeyringBackendKind::Secrets,
+            forced_login_method: None,
+            forced_chatgpt_workspace_id: None,
+            chatgpt_base_url: None,
+            managed_auth_policy: Default::default(),
+            auth_route_config: codex_login::test_support::transport_default_auth_route_config(),
+        };
+        let mut opts = ServerOptions::new(
+            auth.codex_home.clone(),
+            codex_login::CLIENT_ID.to_string(),
+            None,
+            auth.auth_credentials_store_mode,
+            auth.keyring_backend_kind,
+            auth.auth_route_config.clone(),
+        );
+        opts.issuer = format!("http://{issuer}");
+        opts.port = 0;
+        opts.open_browser = false;
+        opts.force_state = Some("browser".into());
+        opts.codex_streamlined_login = streamlined;
+        let server = run_login_server(opts)?;
+        let callback = format!(
+            "http://127.0.0.1:{}/auth/callback?code=abc&state=browser",
+            server.actual_port
+        );
+        let response = client.get(callback).send().await?;
+        assert!(response.status().is_success());
+        let body = response.text().await?;
+        assert!(body.contains("Browser authorization complete"));
+        assert!(body.contains("Return to Codex to check your sign-in status."));
+        assert_eq!(body.contains("id=\"open-codex\""), streamlined);
+        let saved = server.block_until_done().await?;
+        assert!(home.path().join("auth.json").is_file());
+        assert!(auth.verify_login(saved).await.is_err());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn hosted_login_redirects_to_configured_open_app_url() -> Result<()> {
     skip_if_no_network!(Ok(()));

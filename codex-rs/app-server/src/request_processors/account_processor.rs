@@ -496,6 +496,7 @@ impl AccountRequestProcessor {
                     &self.config_manager,
                     &self.auth_manager,
                     &self.config,
+                    &self.model_catalog,
                     saved,
                 )
                 .await
@@ -512,9 +513,6 @@ impl AccountRequestProcessor {
             .await
             .map(|()| LoginAccountResponse::ApiKey {});
         let logged_in = result.is_ok();
-        if logged_in {
-            self.model_catalog.invalidate().await;
-        }
         self.outgoing.send_result(request_id, result).await;
 
         if logged_in {
@@ -606,6 +604,7 @@ impl AccountRequestProcessor {
                 &self.config_manager,
                 &self.auth_manager,
                 &self.config,
+                &self.model_catalog,
                 saved,
             )
             .await
@@ -1009,6 +1008,7 @@ impl AccountRequestProcessor {
                 &self.config_manager,
                 &self.auth_manager,
                 &self.config,
+                &self.model_catalog,
                 saved,
             )
             .await
@@ -1021,7 +1021,6 @@ impl AccountRequestProcessor {
                 if auth_changes.borrow().owner_generation != owner_generation {
                     Some("account changed before sign-in completed".into())
                 } else {
-                    self.model_catalog.invalidate().await;
                     None
                 }
             }
@@ -1569,6 +1568,7 @@ async fn activate_saved_login(
     config_manager: &ConfigManager,
     auth_manager: &Arc<AuthManager>,
     config: &Config,
+    model_catalog: &ModelCatalog,
     saved: SavedLogin,
 ) -> Result<u64, &'static str> {
     // Merge-safety anchor: readback can reject the saved login while selecting a different verified owner whose requirements still apply.
@@ -1581,6 +1581,7 @@ async fn activate_saved_login(
     config_manager
         .sync_default_client_residency_requirement()
         .await;
+    model_catalog.invalidate().await;
     activation
         .map(|()| owner_generation)
         .map_err(|_| "could not verify updated credentials")
@@ -1671,6 +1672,8 @@ mod tests {
     use codex_backend_client::TokenUsageProfileStats;
     use codex_config::types::AuthCredentialsStoreMode;
     use codex_login::AuthKeyringBackendKind;
+    use codex_models_manager::manager::ModelCatalogSettings;
+    use codex_models_manager::manager::RefreshStrategy;
     use http::StatusCode;
     use pretty_assertions::assert_eq;
     use wiremock::Mock;
@@ -1683,23 +1686,75 @@ mod tests {
     async fn rejected_login_applies_verified_winners_requirements() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let backend = MockServer::start().await;
+        let requirements = format!(
+            "model_provider = 'gateway'\n[model_providers.gateway]\nname = 'Gateway'\nrequires_openai_auth = true\nbase_url = '{0}/v1'\nmodel_catalog_url = '{0}/v1/models'",
+            backend.uri(),
+        );
         Mock::given(path("/backend-api/wham/config/bundle"))
             .and(header("authorization", "Bearer winner-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "requirements_toml": {"enterprise_managed": [{
                     "id": "winner", "name": "Winner",
-                    "contents": "model_provider = 'gateway'\n[model_providers.gateway]\nname = 'Gateway'\nbase_url = 'https://example.test'",
+                    "contents": requirements,
                 }]}
             })))
             .expect(1..)
             .mount(&backend)
             .await;
-        let manager = ConfigManager::without_managed_config_for_tests(home.path().to_path_buf());
-        let mut config = manager.load_latest_config(None).await?;
-        config.chatgpt_base_url = format!("{}/backend-api", backend.uri());
+        let mut model = codex_models_manager::bundled_models_response()?
+            .models
+            .remove(0);
+        model.slug = "winner-gateway-model".into();
+        model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+        Mock::given(path("/v1/models"))
+            .and(header("authorization", "Bearer winner-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": [model]})),
+            )
+            .expect(1..)
+            .mount(&backend)
+            .await;
+        let manager = ConfigManager::new_for_tests(
+            home.path().to_path_buf(),
+            vec![(
+                "chatgpt_base_url".into(),
+                format!("{}/backend-api", backend.uri()).into(),
+            )],
+            codex_config::LoaderOverrides::without_managed_config_for_tests(),
+            codex_config::CloudConfigBundleLoader::default(),
+        );
+        let config = Arc::new(manager.load_latest_config(None).await?);
         let auth = AuthManager::from_auth_for_testing_with_home(
             CodexAuth::from_api_key("previous"),
             home.path().to_path_buf(),
+        );
+        let startup = codex_core::build_startup_models(
+            &config,
+            Arc::clone(&auth),
+            Uuid::new_v4().to_string(),
+            Arc::new(ModelCatalogSettings::disk(home.path().to_path_buf())),
+        );
+        let threads = Arc::new(ThreadManager::new(
+            &config,
+            startup,
+            codex_core::CodexAppsToolsCache::default(),
+            codex_protocol::protocol::SessionSource::Exec,
+            Arc::new(EnvironmentManager::default_for_tests()),
+            codex_extension_api::empty_extension_registry(),
+            Arc::new(codex_core::test_support::EmptyUserInstructionsProvider),
+            /*analytics_events_client*/ None,
+            codex_core::passthrough_image_store(),
+            codex_core::ThreadStoreBuilder::from_config(&config, /*state_db*/ None).build(),
+            /*agent_graph_store*/ None,
+            /*attestation_provider*/ None,
+            /*external_time_provider*/ None,
+        ));
+        let catalog = ModelCatalog::new(manager.clone(), None, Arc::clone(&config), threads);
+        let initial = catalog.list_models(RefreshStrategy::InMemory).await?;
+        assert!(
+            !initial
+                .iter()
+                .any(|model| model.id == "winner-gateway-model")
         );
         let saved = login_with_api_key(
             home.path(),
@@ -1717,14 +1772,19 @@ mod tests {
                 .chatgpt_account_id("account-a"),
             AuthCredentialsStoreMode::Ephemeral,
         )?;
-        let result = activate_saved_login(&manager, &auth, &config, saved).await;
+        let result = activate_saved_login(&manager, &auth, &config, &catalog, saved).await;
         assert_eq!(result, Err("could not verify updated credentials"));
         assert_eq!(
             auth.auth_cached().unwrap().get_account_id().as_deref(),
             Some("account-a")
         );
-        let current = manager.load_latest_config(None).await?;
-        assert_eq!(current.model_provider_id, "gateway");
+        assert_eq!(catalog.current().await?.0.model_provider_id, "gateway");
+        let current = catalog.list_models(RefreshStrategy::Online).await?;
+        assert!(
+            current
+                .iter()
+                .any(|model| model.id == "winner-gateway-model")
+        );
         codex_login::logout(
             home.path(),
             AuthCredentialsStoreMode::Ephemeral,

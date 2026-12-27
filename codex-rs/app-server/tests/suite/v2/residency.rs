@@ -12,14 +12,106 @@ use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time::timeout;
 
+use super::account::ISOLATED_AUTH_ENV;
+use super::connection_handling_websocket::WsClient;
+use super::connection_handling_websocket::connect_websocket;
+use super::connection_handling_websocket::create_config_toml;
+use super::connection_handling_websocket::read_notification_for_method;
+use super::connection_handling_websocket::read_response_for_id;
+use super::connection_handling_websocket::send_initialize_request;
+use super::connection_handling_websocket::send_request;
+use super::connection_handling_websocket::spawn_websocket_server_with_setup;
+use super::connection_handling_websocket::start_thread;
+
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const PROVIDER_RESIDENCY_ENV_VAR: &str = "CODEX_TEST_RESIDENCY_HEADER";
+
+#[tokio::test]
+async fn second_connection_preserves_residency_selected_after_startup() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let backend = responses::start_mock_server().await;
+    let requests = responses::mount_sse_sequence(
+        &backend,
+        ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                responses::sse(vec![
+                    responses::ev_response_created(id),
+                    responses::ev_assistant_message(id, "done"),
+                    responses::ev_completed(id),
+                ])
+            })
+            .collect(),
+    )
+    .await;
+    let home = TempDir::new()?;
+    create_config_toml(home.path(), &backend.uri(), "never")?;
+    let (mut process, address) =
+        spawn_websocket_server_with_setup(home.path(), "ws://127.0.0.1:0", &[], |cmd| {
+            cmd.current_dir(home.path())
+                .env_remove("CODEX_SQLITE_HOME")
+                .env_remove("CODEX_APP_SERVER_DISABLE_MANAGED_CONFIG")
+                .env(
+                    "CODEX_APP_SERVER_MANAGED_CONFIG_PATH",
+                    home.path().join("managed_config.toml"),
+                );
+            for (name, _) in ISOLATED_AUTH_ENV {
+                cmd.env_remove(name);
+            }
+        })
+        .await?;
+    let mut first = connect_websocket(address).await?;
+    send_initialize_request(&mut first, 1, "first_client").await?;
+    read_response_for_id(&mut first, 1).await?;
+    // Login picks up the new requirement, but the immutable startup config still has none.
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        "enforce_residency = 'us'\n",
+    )?;
+    send_request(
+        &mut first,
+        "account/login/start",
+        2,
+        Some(json!({"type": "apiKey", "apiKey": "synthetic-key"})),
+    )
+    .await?;
+    read_response_for_id(&mut first, 2).await?;
+    async fn run_turn(client: &mut WsClient) -> Result<()> {
+        let thread_id = start_thread(client, 3).await?;
+        send_request(
+            client,
+            "turn/start",
+            4,
+            Some(json!({"threadId": thread_id, "input": [{"type": "text", "text": "hello"}]})),
+        )
+        .await?;
+        read_response_for_id(client, 4).await?;
+        read_notification_for_method(client, "turn/completed").await?;
+        Ok(())
+    }
+    run_turn(&mut first).await?;
+    let mut second = connect_websocket(address).await?;
+    send_initialize_request(&mut second, 1, "second_client").await?;
+    read_response_for_id(&mut second, 1).await?;
+    run_turn(&mut second).await?;
+    process.kill().await?;
+    assert_eq!(
+        requests
+            .requests()
+            .iter()
+            .map(|request| request.header(RESIDENCY_HEADER_NAME))
+            .collect::<Vec<_>>(),
+        vec![Some("us".to_string()), Some("us".to_string())]
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum ModelTransport {

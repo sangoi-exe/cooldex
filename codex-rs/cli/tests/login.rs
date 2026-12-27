@@ -10,6 +10,7 @@ use app_test_support::write_chatgpt_auth;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::CLIENT_ID;
+use codex_login::CLIENT_ID_OVERRIDE_ENV_VAR;
 use codex_login::CODEX_ACCESS_TOKEN_ENV_VAR;
 use codex_login::REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR;
 use codex_login::login_with_bedrock_access_keys;
@@ -438,6 +439,7 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
     // Fail before touching the real keyring; the subprocess owns this isolated home.
     std::fs::write(home.path().join("mcp-oauth-locks"), "not a directory")?;
     for enabled in [false, true] {
+        // Merge-safety anchor: both logout paths must select the fixture account, not a host workload.
         codex_command(home.path())?
             .current_dir(home.path())
             .env("NO_PROXY", "127.0.0.1,localhost")
@@ -445,6 +447,8 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
             .env_remove("CODEX_API_KEY")
             .env_remove("OPENAI_API_KEY")
             .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+            .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+            .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
             .args([
                 "-c",
                 &format!("features.use_xaa={enabled}"),
@@ -468,6 +472,8 @@ async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Resul
         .env_remove("CODEX_API_KEY")
         .env_remove("OPENAI_API_KEY")
         .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+        .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+        .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
         .args(["logout"])
         .assert()
         .success()
@@ -624,6 +630,8 @@ async fn exercise_device_login(unreadable_preferred_store: bool) -> Result<()> {
     )
     .env("NO_PROXY", "127.0.0.1,localhost")
     .env("no_proxy", "127.0.0.1,localhost")
+    // Merge-safety anchor: the mock revoke request must use the default OAuth client.
+    .env_remove(CLIENT_ID_OVERRIDE_ENV_VAR)
     .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
     .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
     .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
