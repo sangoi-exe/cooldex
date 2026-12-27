@@ -2619,7 +2619,8 @@ impl AuthManager {
     #[instrument(level = "trace", skip_all)]
     pub async fn auth(&self) -> Option<CodexAuth> {
         if self.has_external_auth() {
-            let _ = self.try_reload().await;
+            // Merge-safety anchor: another forwarding future here overflows Core's Send proof.
+            let _ = self.reload_active(ManagedRead::Ordinary).await;
             return self.auth_cached();
         }
 
@@ -2837,12 +2838,9 @@ impl AuthManager {
 
     /// Reloads auth from the active source. Returns whether the auth value changed.
     pub async fn reload(&self) -> bool {
-        self.try_reload().await.unwrap_or(false)
-    }
-
-    /// Reload from the active source without publishing failed reads as logout.
-    pub async fn try_reload(&self) -> std::io::Result<bool> {
-        self.reload_active(ManagedRead::Ordinary).await
+        self.reload_active(ManagedRead::Ordinary)
+            .await
+            .unwrap_or(false)
     }
 
     /// Verify active account authority without accepting an unreadable preferred store.

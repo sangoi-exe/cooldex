@@ -142,7 +142,7 @@ async fn auth_refresh_read_failure_is_transient_and_preserves_network_permit() {
     let revisions = manager.auth_change_receiver();
     let revision = *revisions.borrow();
     assert!(!manager.reload().await);
-    assert!(manager.try_reload().await.is_err());
+    assert!(manager.reload_active(ManagedRead::Ordinary).await.is_err());
     assert_eq!(
         manager.auth_cached().unwrap().get_token_data().unwrap(),
         initial_tokens
@@ -152,7 +152,7 @@ async fn auth_refresh_read_failure_is_transient_and_preserves_network_permit() {
     assert_eq!(permit.check(), Ok(()));
 
     std::fs::remove_dir(auth_path).unwrap();
-    assert!(manager.try_reload().await.unwrap());
+    assert!(manager.reload_active(ManagedRead::Ordinary).await.unwrap());
     assert!(manager.auth_cached().is_none());
     assert_eq!(
         changes.borrow().owner_generation,
@@ -255,7 +255,7 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
     std::fs::create_dir_all(&preferred)?;
     assert!(manager.reload_account_authority().await.is_err());
     assert_eq!(manager.auth_cached().unwrap().api_key(), Some("first"));
-    manager.try_reload().await?;
+    manager.reload_active(ManagedRead::Ordinary).await?;
     assert_eq!(manager.auth_cached().unwrap().api_key(), Some("fallback"));
     assert!(manager.activate_login().await.is_err());
     assert!(manager.auth_cached().is_none());
