@@ -4,7 +4,7 @@ use codex_core::UserMessageAdmission;
 use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
 use codex_core::UserMessageRouting;
-use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ImageReference;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputMode;
@@ -251,9 +251,8 @@ fi"#,
         .await;
     assert!(matches!(
         refused,
-        Err(UserMessageAdmissionError::Admission(
-            CodexErr::InvalidRequest(_)
-        ))
+        Err(UserMessageAdmissionError::Admission(error))
+            if matches!(error.details(), CodexErrorDetails::InvalidRequest(_))
     ));
     assert_eq!(responses.requests().len(), 1);
     std::fs::remove_file(hold)?;
