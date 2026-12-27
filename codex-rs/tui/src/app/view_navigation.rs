@@ -138,14 +138,27 @@ impl App {
     pub(super) fn take_ready_navigation(
         &mut self,
         events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+        waiting_for_initial_session_configured: bool,
     ) -> Option<Direction> {
-        if !events.is_empty() {
+        self.navigation.pending?;
+        if waiting_for_initial_session_configured
+            || self.pending_startup_thread_start
+            || !self.active_keymap_contexts().allows_view_navigation()
+        {
+            self.navigation.pending = None;
             return None;
         }
-        let direction = self.navigation.pending.take()?;
-        self.active_keymap_contexts()
-            .allows_view_navigation()
-            .then_some(direction)
+        // Let the normal active-event dispatcher handle completions and side failover.
+        // A completion can enqueue an unaddressed submission for the outgoing widget.
+        if !events.is_empty()
+            || self
+                .active_thread_rx
+                .as_ref()
+                .is_some_and(|rx| !rx.is_empty())
+        {
+            return None;
+        }
+        self.navigation.pending.take()
     }
 
     pub(super) async fn navigate_views(

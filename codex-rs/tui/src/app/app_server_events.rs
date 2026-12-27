@@ -454,6 +454,18 @@ impl App {
 
         match server_notification_thread_target(&notification) {
             ServerNotificationThreadTarget::Thread(thread_id) => {
+                // Merge-safety anchor: disposal also owns retained channels and the displayed editor. A later capture or replay must not republish their answers.
+                if matches!(
+                    &notification,
+                    ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_)
+                ) {
+                    if self.current_displayed_thread_id() == Some(thread_id) {
+                        self.chat_widget.discard_question_editor();
+                    }
+                    if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+                        channel.store.lock().await.discard_questions();
+                    }
+                }
                 if self.current_displayed_thread_id() != Some(thread_id)
                     && let ServerNotification::ItemCompleted(item) = &notification
                     && let ThreadItemPayload::UserMessage {

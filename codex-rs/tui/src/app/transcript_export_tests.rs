@@ -166,9 +166,6 @@ fn markdown_transcript_preserves_messages_and_formats_activity() {
         Arc::new(PlainHistoryCell::new(vec![
             "• Copy unconfirmed; /export saves chat".into(),
         ])),
-        Arc::new(PlainHistoryCell::new(vec![
-            "• Saved loaded messages only to notes.md".into(),
-        ])),
         user("", vec!["image.png".into()]),
         user("[Image #1] describe this", vec!["image.png".into()]),
     ];

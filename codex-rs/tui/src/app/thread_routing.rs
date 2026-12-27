@@ -1231,6 +1231,11 @@ impl App {
         } else if is_thread_closed {
             if live {
                 self.clear_pending_model_default_for_thread(Some(thread_id));
+                // Merge-safety anchor: parked ephemeral sides have no foreground receiver to retire their visits. Active sides still need foreground failover.
+                if notification.is_none() && self.side_threads.contains_key(&thread_id) {
+                    self.discard_closed_side_thread(thread_id).await;
+                    return Ok(());
+                }
             }
             self.mark_agent_picker_thread_closed(thread_id);
         } else if turn_stopped {
@@ -1715,9 +1720,14 @@ impl App {
         }
         snapshot.session = Some(session);
         snapshot.turns = turns;
-        snapshot.events.retain_mut(|event| {
-            ThreadEventStore::event_survives_session_refresh(event, &snapshot.turns)
-        });
+        let settled = ThreadEventStore::settle_refreshed_questions(
+            &snapshot.turns,
+            snapshot.events.iter(),
+            snapshot.input_state.as_mut(),
+        );
+        snapshot
+            .events
+            .retain_mut(|event| ThreadEventStore::event_survives_session_refresh(event, &settled));
     }
 
     /// Opens the `/subagents` picker after refreshing cached labels for known threads.

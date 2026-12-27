@@ -6,6 +6,13 @@ use crate::bottom_pane::QuestionSubmission;
 use codex_protocol::items::AsyncUserInputQuestion;
 
 impl ChatWidget {
+    pub(crate) fn discard_question_editor(&mut self) {
+        self.bottom_pane.questions = None;
+        self.clear_resolved_question_notification();
+        self.refresh_pending_input_preview();
+        self.request_redraw();
+    }
+
     pub(crate) fn restore_question_state(
         &mut self,
         questions: Option<crate::bottom_pane::QuestionState>,

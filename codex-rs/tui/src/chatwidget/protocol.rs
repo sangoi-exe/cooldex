@@ -6,6 +6,25 @@ impl ChatWidget {
         notification: ServerNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        // Merge-safety anchor: live notifications and buffered events share turn ownership. Historical turns render directly through handle_turn_completed_notification.
+        let terminal_owner = match &notification {
+            ServerNotification::TurnCompleted(done) => Some(done.turn.id.as_str()),
+            ServerNotification::Error(error) if !error.will_retry => Some(error.turn_id.as_str()),
+            _ => None,
+        };
+        if let Some(owner) = terminal_owner
+            && self.last_turn_id().is_some_and(|id| id != owner)
+        {
+            if let ServerNotification::Error(error) = &notification
+                && let Some(info @ AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. }) =
+                    &error.error.codex_error_info
+            {
+                self.handle_app_server_steer_rejected_error(info);
+            } else {
+                self.retire_questions(Some(owner));
+            }
+            return;
+        }
         // Ignore stale or replayed phase-only traffic before it can restore a retry header.
         if let ServerNotification::ContextCompactionProgress(progress) = &notification
             && (replay_kind.is_some() || !self.accepts_context_compaction_progress(progress))
@@ -440,15 +459,6 @@ impl ChatWidget {
         notification: TurnCompletedNotification,
         replay_kind: Option<ReplayKind>,
     ) {
-        // Merge-safety anchor: a late terminal must not finalize the newer turn or release its queue.
-        if replay_kind.is_none()
-            && self
-                .last_turn_id()
-                .is_some_and(|id| id != notification.turn.id)
-        {
-            self.retire_questions(Some(&notification.turn.id));
-            return;
-        }
         // User-message dedupe only suppresses the app-server echo of a prompt
         // this TUI already rendered locally. Once that turn ends, another
         // client can submit the same text and it still needs its own user cell.

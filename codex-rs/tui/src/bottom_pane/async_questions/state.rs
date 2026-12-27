@@ -60,7 +60,14 @@ impl QuestionState {
         current_answered
     }
 
-    fn retire(&mut self, turn_id: Option<&str>) {
+    pub(crate) fn retire(&mut self, turn_id: Option<&str>) {
+        if self
+            .pending
+            .get(self.current_idx)
+            .is_some_and(|q| q.live_for(turn_id))
+        {
+            self.expanded = false;
+        }
         let keep = |q: &PendingQuestion| !q.live_for(turn_id) || !q.draft.text.trim().is_empty();
         let retained_before_current = self
             .pending

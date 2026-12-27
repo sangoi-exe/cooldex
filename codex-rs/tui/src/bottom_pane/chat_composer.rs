@@ -30,7 +30,7 @@
 //! Confirmed `$` picker selections inform future ordering within each match tier.
 //! A cached plugin skill keeps its ranking when its installed version changes.
 //!
-//! Ordinary undo restores a complete draft, including shell mode, paste payloads, mentions and images. Contiguous typing and Backspaces group separately. Paste detection keeps the transaction open through a timed display and its trailing newline or indentation. Explicit pastes and startup transfers each form one edit. Vim shares the history but keeps command-level grouping. Submitting or externally replacing a draft clears its history; deferred slash commands retain it until accepted.
+//! Ordinary undo restores a complete draft, including shell mode, paste payloads, mentions and images. Contiguous typing and Backspaces group separately. Paste detection keeps the transaction open through a timed display and its trailing newline or indentation. Explicit pastes and startup transfers each form one edit. Vim shares the history but keeps command-level grouping. Submitting or externally replacing a draft clears its history. Recognizing an inline slash command leaves the draft editable until argument preparation or the dedicated goal handler consumes it.
 //!
 //! # Key Event Routing
 //!
@@ -3172,18 +3172,17 @@ impl ChatComposer {
     }
 
     fn finish_dispatched_edit(&mut self, result: &InputResult) {
-        if matches!(result, InputResult::Command(command) | InputResult::CommandWithArgs(command, _, _)
-            if command.requires_dispatch_validation())
+        if matches!(result, InputResult::Command(command) if command.requires_dispatch_validation())
         {
             return;
         }
+        // Merge-safety anchor: CommandWithArgs still holds the raw draft; expanded arguments can fail validation.
         if matches!(
             result,
             InputResult::Submitted { .. }
                 | InputResult::Queued { .. }
                 | InputResult::Command(_)
                 | InputResult::ServiceTierCommand(_)
-                | InputResult::CommandWithArgs(_, _, _)
         ) {
             if self.config.reset_vim_on_submission {
                 self.reset_vim_mode();
@@ -3414,7 +3413,7 @@ impl ChatComposer {
             slash_input::args_elements(prepared_rest, prepared_rest_offset, &prepared_elements);
         let trimmed_rest = prepared_rest.trim();
         args_elements = Self::trim_text_elements(prepared_rest, trimmed_rest, args_elements);
-        // Merge-safety anchor: deferred /fork validation leaves history intact until its arguments are consumed.
+        // Merge-safety anchor: retire inline edits only after consumption, including deferred /fork.
         self.reset_vim_mode();
         Some((trimmed_rest.to_string(), args_elements))
     }
@@ -6147,10 +6146,6 @@ mod tests {
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         assert!(needs_redraw);
-        assert_eq!(
-            composer.vim_mode_indicator_span(),
-            Some("Vim: Insert".green())
-        );
         match result {
             InputResult::CommandWithArgs(cmd, args, text_elements) => {
                 assert_eq!(cmd, SlashCommand::Rename);
@@ -6162,6 +6157,10 @@ mod tests {
         composer
             .prepare_inline_args_submission(/*record_history*/ false)
             .unwrap();
+        assert_eq!(
+            composer.vim_mode_indicator_span(),
+            Some("Vim: Insert".green())
+        );
         for code in [KeyCode::Char('x'), KeyCode::Esc, KeyCode::Char('.')] {
             composer.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE));
         }

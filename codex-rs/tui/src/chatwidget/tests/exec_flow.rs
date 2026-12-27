@@ -836,7 +836,7 @@ async fn unified_exec_wait_before_streamed_agent_message_snapshot() {
     terminal_interaction(&mut chat, "call-wait-stream-stdin", "proc-1", "");
 
     handle_agent_message_delta(&mut chat, "Streaming response.");
-    handle_turn_completed(&mut chat, "turn-wait-1", /*duration_ms*/ None);
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
 
     let cells = drain_insert_history_transcript_normalized(&mut rx);
     let combined = cells

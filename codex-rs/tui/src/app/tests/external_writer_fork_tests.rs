@@ -116,13 +116,10 @@ async fn external_writer_fork_shortcut_respects_input_ownership() -> Result<()> 
     Ok(())
 }
 
-pub(super) fn saved_conversation(app: &mut App) -> Result<(tempfile::TempDir, ThreadId)> {
-    let codex_home = tempdir()?;
-    app.config.codex_home = codex_home.path().to_path_buf().abs();
-    app.config.sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().abs());
-    let thread_id = ThreadId::from_string(
+pub(super) fn saved_conversation(app: &App) -> Result<ThreadId> {
+    Ok(ThreadId::from_string(
         &create_fake_rollout(
-            codex_home.path(),
+            app.config.codex_home.as_path(),
             "2026-01-01T00-00-00",
             "2026-01-01T00:00:00Z",
             "Saved user message",
@@ -130,14 +127,13 @@ pub(super) fn saved_conversation(app: &mut App) -> Result<(tempfile::TempDir, Th
             /*git_info*/ None,
         )
         .expect("create source rollout"),
-    )?;
-    Ok((codex_home, thread_id))
+    )?)
 }
 
 #[tokio::test]
 async fn external_writer_fork_navigates_back_and_forward_with_source_locked() -> Result<()> {
     let (mut app, mut events, _operations) = Box::pin(make_test_app_with_channels()).await;
-    let (_home, source) = saved_conversation(&mut app)?;
+    let source = saved_conversation(&app)?;
     let mut owner = crate::start_embedded_app_server_for_picker(&app.config).await?;
     owner
         .resume_thread(
@@ -203,7 +199,7 @@ async fn external_writer_fork_navigates_back_and_forward_with_source_locked() ->
 #[tokio::test]
 async fn external_writer_fork_opens_editable_thread_without_taking_source_lease() -> Result<()> {
     let (mut app, mut events, _operations) = make_test_app_with_channels().await;
-    let (_home, thread_id) = saved_conversation(&mut app)?;
+    let thread_id = saved_conversation(&app)?;
     let mut owner = crate::start_embedded_app_server_for_picker(&app.config).await?;
     owner
         .resume_thread(

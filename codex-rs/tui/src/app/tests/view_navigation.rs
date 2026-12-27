@@ -1,3 +1,5 @@
+use super::session_lifecycle_requests::recorded_params;
+use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
 use crate::app::backend_sessions::BackendSessions;
 use crate::app::view_navigation::Direction;
@@ -15,21 +17,37 @@ pub(super) async fn navigate_with_key(
         .await?;
     loop {
         app.record_conversation(backends.displayed_owner());
-        if let Some(direction) = app.take_ready_navigation(events) {
-            Box::pin(app.navigate_views(tui, backends, direction)).await?;
-            app.record_conversation(backends.displayed_owner());
-            return Ok(());
+        if let Some(control) = app
+            .run_foreground_continuation(
+                tui, backends, events, /*waiting_for_initial_session_configured*/ false,
+            )
+            .await?
+        {
+            assert!(matches!(control, AppRunControl::Continue));
+            if app.navigation.pending.is_none() {
+                app.record_conversation(backends.displayed_owner());
+                return Ok(());
+            }
+        } else if let Ok(event) = events.try_recv() {
+            Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+        } else {
+            let event = app
+                .active_thread_rx
+                .as_mut()
+                .expect("active receiver")
+                .try_recv()?;
+            Box::pin(app.handle_active_thread_event(tui, backends.session_at_mut(slot), event))
+                .await?;
         }
-        let event = events.try_recv()?;
-        Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
     }
 }
 
-#[tokio::test]
-async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> Result<()> {
-    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+async fn open_two_conversations(
+    app: &mut App,
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> Result<(ThreadId, ThreadId)> {
     let older = server.start_thread(&app.config).await?;
     let older_id = older.session.thread_id;
     app.agents_overview
@@ -38,9 +56,26 @@ async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> R
     app.enqueue_primary_thread_session(older.session, older.turns)
         .await?;
     app.record_conversation(server.backend_id());
-    Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::NewSession { name: None })).await?;
-    assert_ne!(app.primary_thread_id, Some(older_id));
-    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    Box::pin(app.handle_event(tui, server, AppEvent::NewSession { name: None })).await?;
+    let current = app.primary_thread_id.expect("fresh conversation");
+    assert_ne!(current, older_id);
+    drain_app_events(app, tui, server, events).await?;
+    app.record_conversation(server.backend_id());
+    Ok((older_id, current))
+}
+
+#[tokio::test]
+async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let (older_id, _) = Box::pin(open_two_conversations(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+    ))
+    .await?;
     app.transcript_cells
         .push(Arc::new(crate::history_cell::new_user_prompt(
             "outgoing message".into(),
@@ -70,9 +105,183 @@ async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> R
 }
 
 #[tokio::test]
+async fn back_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, requests, proxy) =
+        Box::pin(start_recording_app_server(&app.config, None, None)).await?;
+    let (older, source) = Box::pin(open_two_conversations(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+    ))
+    .await?;
+    app.enqueue_thread_notification(source, turn_started_notification(source, "running"))
+        .await?;
+    let started = app
+        .active_thread_rx
+        .as_mut()
+        .expect("source receiver")
+        .try_recv()?;
+    Box::pin(app.handle_active_thread_event(&mut tui, &mut server, started)).await?;
+    app.chat_widget
+        .apply_external_edit("only on source".to_string());
+    app.chat_widget.handle_key_event(KeyCode::Tab.into());
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        ["only on source"]
+    );
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    app.enqueue_thread_notification(
+        source,
+        turn_completed_notification(source, "running", TurnStatus::Completed),
+    )
+    .await?;
+    assert!(
+        !app.active_thread_rx
+            .as_ref()
+            .expect("source receiver")
+            .is_empty()
+    );
+    let mut backends = BackendSessions::new(server);
+    let slot = backends.displayed;
+    for (key, displayed) in [('h', older), ('l', source)] {
+        Box::pin(navigate_with_key(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+        ))
+        .await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(displayed));
+        drain_app_events(
+            &mut app,
+            &mut tui,
+            backends.session_at_mut(slot),
+            &mut events,
+        )
+        .await?;
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        let turns = recorded_params(&requests, "turn/start");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["threadId"], source.to_string());
+        assert_eq!(turns[0]["input"][0]["text"], "only on source");
+        assert!(recorded_params(&requests, "turn/steer").is_empty());
+    }
+    backends.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_worktree_start_checks_the_source_before_back() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let older_cwd = tempdir()?;
+    let mut older_config = app.config.clone();
+    older_config.cwd = older_cwd.path().abs();
+    let older = server.start_thread(&older_config).await?;
+    let older_id = older.session.thread_id;
+    assert_ne!(older.session.cwd, app.config.cwd);
+    app.agents_overview
+        .blank_sessions
+        .insert(older_id, older.clone());
+    app.enqueue_primary_thread_session(older.session, older.turns)
+        .await?;
+    app.record_conversation(server.backend_id());
+    let current = server.start_thread(&app.config).await?;
+    let source = current.session.thread_id;
+    Box::pin(app.replace_chat_widget_with_app_server_thread(
+        &mut tui,
+        current,
+        crate::app::session_lifecycle::ThreadAttachPresentation::Fresh,
+        None,
+    ))
+    .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    app.record_conversation(server.backend_id());
+    // Reject at source admission, before any Git or worktree allocation.
+    app.config.active_project.trust_level =
+        Some(codex_protocol::config_types::TrustLevel::Untrusted);
+    let source_cwd = app.config.cwd.clone();
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::StartManagedWorktree {
+            mode: crate::app_event::ManagedWorktreeMode::New,
+            name: None,
+        },
+    ))
+    .await?;
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT)),
+    )
+    .await?;
+    let mut backends = BackendSessions::new(server);
+    assert!(matches!(
+        app.run_foreground_continuation(
+            &mut tui,
+            &mut backends,
+            &events,
+            /*waiting_for_initial_session_configured*/ false
+        )
+        .await?,
+        Some(AppRunControl::Continue)
+    ));
+    assert_eq!(app.navigation.pending, Some(Direction::Back));
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert_eq!(app.config.cwd, source_cwd);
+    assert!(app.pending_start_managed_worktree.is_none());
+    assert!(next_history_message(&mut events).contains("explicitly untrusted source"));
+    backends.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ineligible_back_is_canceled_even_with_buffered_active_events() -> Result<()> {
+    let (mut app, events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let source = ThreadId::new();
+    app.enqueue_primary_thread_session(
+        test_thread_session(source, app.config.cwd.to_path_buf()),
+        Vec::new(),
+    )
+    .await?;
+    app.enqueue_thread_notification(source, turn_started_notification(source, "pending"))
+        .await?;
+    for (waiting, offline) in [(true, false), (false, true), (false, false)] {
+        app.navigation.pending = Some(Direction::Back);
+        app.reconnect.offline = offline;
+        if !waiting && !offline {
+            app.chat_widget.show_selection_view(SelectionViewParams {
+                items: vec![SelectionItem {
+                    name: "Stay here".into(),
+                    ..Default::default()
+                }],
+                ..SelectionViewParams::picker()
+            });
+        }
+        assert_eq!(app.take_ready_navigation(&events, waiting), None);
+        assert_eq!(app.navigation.pending, None);
+    }
+    assert!(
+        !app.active_thread_rx
+            .as_ref()
+            .expect("source receiver")
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_back_does_not_restore_a_sent_prompt_after_new_session() -> Result<()> {
     let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
-    let (_home, source) = super::external_writer_fork_tests::saved_conversation(&mut app)?;
+    let source = super::external_writer_fork_tests::saved_conversation(&app)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let missing = ThreadId::new();
@@ -138,6 +347,60 @@ async fn failed_back_does_not_restore_a_sent_prompt_after_new_session() -> Resul
     assert!(
         !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
     );
+    backends.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn back_skips_a_parked_side_closed_by_live_notification() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let (older, parent) = Box::pin(open_two_conversations(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+    ))
+    .await?;
+    let side = ThreadId::new();
+    let channel = ThreadEventChannel::new_with_session(
+        THREAD_EVENT_CHANNEL_CAPACITY,
+        test_thread_session(side, app.config.cwd.to_path_buf()),
+        Vec::new(),
+    );
+    app.thread_event_channels.insert(side, channel);
+    app.side_threads.insert(side, SideThreadState::new(parent));
+    app.chat_widget.insert_str("parent draft");
+    for thread_id in [side, parent] {
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, thread_id)).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+        app.record_conversation(server.backend_id());
+    }
+    assert_eq!(app.side_thread_for_parent(parent), Some(side));
+    Box::pin(app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            thread_closed_notification(side),
+        )),
+    ))
+    .await;
+    assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
+    assert_eq!(app.side_thread_for_parent(parent), None);
+    assert!(!app.thread_event_channels.contains_key(&side));
+    let mut backends = BackendSessions::new(server);
+    Box::pin(navigate_with_key(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+    ))
+    .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(older));
+    assert!(!app.thread_event_channels.contains_key(&side));
     backends.shutdown().await?;
     Ok(())
 }

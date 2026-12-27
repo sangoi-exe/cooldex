@@ -276,7 +276,6 @@ fn render_markdown_transcript(cells: &[Arc<dyn HistoryCell>]) -> Result<String, 
                     let text = line.to_string();
                     [
                         "• Saved conversation to ",
-                        "• Saved loaded messages only to ",
                         "• Copied conversation to clipboard",
                         "• Copy unconfirmed; /export saves chat",
                         "■ Export failed: ",

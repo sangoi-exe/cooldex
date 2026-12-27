@@ -83,6 +83,54 @@ async fn question_turn_end_retains_open_drafts_and_ignores_stale_completion() {
 }
 
 #[tokio::test]
+async fn stale_snapshot_completion_and_errors_leave_the_active_question_and_queue_alone() {
+    for replay in [Some(ReplayKind::ThreadSnapshot), None] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(None).await;
+        let id = ThreadId::new();
+        chat.thread_id = Some(id);
+        chat.handle_server_notification(
+            ServerNotification::TurnStarted(TurnStartedNotification {
+                thread_id: id.to_string(),
+                turn: app_server_turn("turn", AppServerTurnStatus::InProgress, None, None),
+            }),
+            replay,
+        );
+        questions(&mut chat, "current", "Still running?");
+        chat.input_queue
+            .queued_user_messages
+            .push_back(UserMessage::from("queued").into());
+        for stale in [
+            ServerNotification::TurnCompleted(TurnCompletedNotification {
+                thread_id: id.to_string(),
+                turn: app_server_turn("previous", AppServerTurnStatus::Completed, None, None),
+            }),
+            ServerNotification::Error(ErrorNotification {
+                thread_id: id.to_string(),
+                turn_id: "previous".into(),
+                will_retry: false,
+                error: AppServerTurnError {
+                    message: "Previous turn failed".into(),
+                    codex_error_info: None,
+                    additional_details: None,
+                    misalignment: None,
+                },
+            }),
+        ] {
+            chat.handle_server_notification(stale, replay);
+            assert!(chat.turn_lifecycle.agent_turn_running);
+            assert_eq!(chat.last_turn_id(), Some("turn"));
+            assert_eq!(chat.bottom_pane.question_editor().live_count(), 1);
+            assert_eq!(chat.queued_user_message_texts(), vec!["queued"]);
+            assert!(ops.try_recv().is_err());
+        }
+        handle_error(&mut chat, "Current turn failed", None);
+        assert_eq!(chat.bottom_pane.question_editor().live_count(), 0);
+        assert!(matches!(ops.try_recv().unwrap(), Op::UserTurn { .. }));
+        assert!(ops.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn supersession_and_snapshot_completion_retire_only_their_own_requests() {
     let (mut chat, _rx, mut ops) = make_chatwidget_manual(None).await;
     chat.thread_id = Some(ThreadId::new());

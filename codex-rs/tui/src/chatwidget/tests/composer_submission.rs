@@ -14,6 +14,50 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
+async fn inline_rename_keeps_rejected_paste_editable_until_consumed() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
+    chat.handle_paste("/rename ".into());
+    chat.handle_paste("investigation".into());
+    let payload = "x".repeat(codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS + 1);
+    chat.handle_paste(payload.clone());
+    chat.handle_key_event(KeyCode::Left.into());
+    let cursor = chat.bottom_pane.composer_cursor();
+    let expanded = format!("/rename investigation{payload}");
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_eq!(chat.bottom_pane.composer_cursor(), cursor);
+    assert_eq!(chat.composer_text_with_pending(), expanded);
+    assert_eq!(chat.bottom_pane.composer_pending_pastes().len(), 1);
+    let mut rejected = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AppEvent::CodexOp(Op::SetThreadName { .. }) => panic!("oversized rename dispatched"),
+            AppEvent::InsertHistoryCell(cell) => {
+                rejected |= cell.display_lines(80).iter().any(|line| {
+                    line.to_string()
+                        .contains("Message exceeds the maximum length")
+                });
+            }
+            _ => {}
+        }
+    }
+    assert!(rejected);
+
+    let undo = KeyEvent::from(KeyCode::F(7));
+    let redo = KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT);
+    chat.handle_key_event(undo);
+    assert_eq!(chat.composer_text_with_pending(), "/rename investigation");
+    chat.handle_key_event(redo);
+    assert_eq!(chat.composer_text_with_pending(), expanded);
+    chat.handle_key_event(undo);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::CodexOp(Op::SetThreadName { name })) if name == "investigation");
+    for key in [redo, undo] {
+        chat.handle_key_event(key);
+        assert_eq!(chat.composer_text_with_pending(), "");
+    }
+}
+
+#[tokio::test]
 async fn named_fork_retires_edit_history_only_after_dispatch_validation() {
     for picker in [false, true] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;

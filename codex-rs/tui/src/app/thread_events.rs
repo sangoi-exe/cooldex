@@ -88,9 +88,66 @@ pub(super) struct ThreadEventStore {
 }
 
 impl ThreadEventStore {
+    pub(super) fn discard_questions(&mut self) {
+        if let Some(input) = &mut self.input_state {
+            input.questions = None;
+        }
+        // A buffered live item can reopen its editor even when no input snapshot remains.
+        for event in &mut self.buffer {
+            if let ThreadBufferedEvent::Notification(notification) = event
+                && let ServerNotification::ItemCompleted(item) = notification.as_mut()
+                && let ThreadItemPayload::AgentMessage { questions, .. } = &mut item.item.payload
+            {
+                *questions = None;
+            }
+        }
+    }
+
+    // Merge-safety anchor: capture explicit terminals before discarding buffered events. An absent turn in a bounded page is not a terminal.
+    pub(super) fn settle_refreshed_questions<'a>(
+        turns: &[Turn],
+        events: impl Iterator<Item = &'a ThreadBufferedEvent>,
+        input: Option<&mut ThreadInputState>,
+    ) -> HashSet<String> {
+        let buffered = events.filter_map(|event| {
+            let ThreadBufferedEvent::Notification(notification) = event else {
+                return None;
+            };
+            match notification.as_ref() {
+                ServerNotification::TurnCompleted(done)
+                    if done.turn.status != TurnStatus::InProgress =>
+                {
+                    Some(done.turn.id.clone())
+                }
+                ServerNotification::Error(error)
+                    if !error.will_retry
+                        && !matches!(
+                            error.error.codex_error_info,
+                            Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+                        ) =>
+                {
+                    Some(error.turn_id.clone())
+                }
+                _ => None,
+            }
+        });
+        let settled = turns
+            .iter()
+            .filter(|turn| turn.status != TurnStatus::InProgress)
+            .map(|turn| turn.id.clone())
+            .chain(buffered)
+            .collect::<HashSet<_>>();
+        if let Some(questions) = input.and_then(|input| input.questions.as_mut()) {
+            for owner in &settled {
+                questions.retire(Some(owner));
+            }
+        }
+        settled
+    }
+
     pub(super) fn event_survives_session_refresh(
         event: &mut ThreadBufferedEvent,
-        turns: &[Turn],
+        settled: &HashSet<String>,
     ) -> bool {
         if let ThreadBufferedEvent::Notification(notification) = event
             && let ServerNotification::ItemCompleted(notification) = notification.as_mut()
@@ -100,10 +157,7 @@ impl ThreadEventStore {
                 ..
             } = &mut notification.item.payload
         {
-            // Merge-safety anchor: a bounded refresh can omit the owner. Only an explicit terminal settles it.
-            if turns.iter().any(|turn| {
-                turn.id == notification.turn_id && turn.status != TurnStatus::InProgress
-            }) {
+            if settled.contains(&notification.turn_id) {
                 return false;
             }
             // Refreshed turns contain the text; retain only the live question state.
@@ -161,8 +215,13 @@ impl ThreadEventStore {
     }
 
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
+        let settled = Self::settle_refreshed_questions(
+            &self.turns,
+            self.buffer.iter(),
+            self.input_state.as_mut(),
+        );
         self.buffer
-            .retain_mut(|event| Self::event_survives_session_refresh(event, &self.turns));
+            .retain_mut(|event| Self::event_survives_session_refresh(event, &settled));
         self.buffered_agent_message_delta_bytes = 0;
     }
 

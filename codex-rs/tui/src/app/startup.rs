@@ -308,6 +308,79 @@ impl App {
             && !self.chat_widget.has_pending_protected_request()
     }
 
+    // Merge-safety anchor: deferred foreground work owns the displayed thread and cwd before a visit can replace either.
+    pub(super) async fn run_foreground_continuation(
+        &mut self,
+        tui: &mut tui::Tui,
+        backends: &mut super::backend_sessions::BackendSessions,
+        events: &mpsc::UnboundedReceiver<AppEvent>,
+        waiting_for_initial_session_configured: bool,
+    ) -> Result<Option<AppRunControl>> {
+        let displayed_session = backends.displayed;
+        if self.pending_open_resume_picker {
+            self.pending_open_resume_picker = false;
+            match Box::pin(self.open_resume_picker_for_backends(tui, backends)).await {
+                Ok(AppRunControl::Continue) => {}
+                Ok(AppRunControl::Exit(reason)) => return Ok(Some(AppRunControl::Exit(reason))),
+                Err(err) if self.recover_transport_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+            return Ok(Some(AppRunControl::Continue));
+        }
+        if let Some(pending) = self.pending_working_directory_change.take() {
+            Box::pin(self.finish_working_directory_change(
+                tui,
+                backends.session_at_mut(displayed_session),
+                pending,
+            ))
+            .await;
+            return Ok(Some(AppRunControl::Continue));
+        }
+        if let Some((mode, name)) = self.pending_start_managed_worktree.take() {
+            Box::pin(self.start_managed_worktree(
+                backends.session_at_mut(displayed_session),
+                mode,
+                name,
+            ))
+            .await;
+            return Ok(Some(AppRunControl::Continue));
+        }
+        // Complete the fork and widget attachment on separate fresh loop iterations.
+        if let Some(attach) = self.pending_managed_worktree_attach.take() {
+            Box::pin(self.attach_working_directory(
+                tui,
+                backends.session_at_mut(displayed_session),
+                *attach,
+            ))
+            .await;
+            return Ok(Some(AppRunControl::Continue));
+        }
+        if let Some(transition) = self.pending_managed_worktree_transition.take() {
+            if let Err(error) = Box::pin(self.switch_to_managed_worktree(
+                tui,
+                backends.session_at_mut(displayed_session),
+                *transition,
+            ))
+            .await
+            {
+                self.chat_widget.add_error_message(error.to_string());
+            }
+            return Ok(Some(AppRunControl::Continue));
+        }
+        if let Some(created) = self.pending_managed_worktree_created.take() {
+            Box::pin(self.finish_managed_worktree(*created)).await;
+            return Ok(Some(AppRunControl::Continue));
+        }
+        if let Some(direction) =
+            self.take_ready_navigation(events, waiting_for_initial_session_configured)
+        {
+            return Box::pin(self.navigate_views(tui, backends, direction))
+                .await
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
         tui: &mut tui::Tui,
@@ -1387,13 +1460,6 @@ See the Codex keymap documentation for supported actions and examples."
                 let displayed_owner = backends.displayed_owner();
                 // Merge-safety anchor: inline history follows the selected backend, not a picker or overlay.
                 app.record_conversation(displayed_owner);
-                if let Some(direction) = app.take_ready_navigation(&app_event_rx) {
-                    match Box::pin(app.navigate_views(tui, &mut backends, direction)).await {
-                        Ok(AppRunControl::Continue) => continue,
-                        Ok(AppRunControl::Exit(reason)) => break Ok(reason),
-                        Err(error) => break Err(error),
-                    }
-                }
                 let multi_backend = app.config.features.enabled(Feature::TuiMultiBackend);
                 let next_backend = if multi_backend && app.can_cycle_conversation_backend() {
                     backends.next_listening_backend(displayed_owner)
@@ -1416,59 +1482,19 @@ See the Codex keymap documentation for supported actions and examples."
                         break Err(err.into());
                     }
                 }
-                if app.pending_open_resume_picker {
-                    app.pending_open_resume_picker = false;
-                    match Box::pin(app.open_resume_picker_for_backends(tui, &mut backends)).await {
-                        Ok(AppRunControl::Continue) => {}
-                        Ok(AppRunControl::Exit(reason)) => break Ok(reason),
-                        Err(err) if app.recover_transport_error(&err) => {}
-                        Err(err) => break Err(err),
-                    }
-                    continue;
-                }
-                if let Some(pending) = app.pending_working_directory_change.take() {
-                    Box::pin(app.finish_working_directory_change(
+                match app
+                    .run_foreground_continuation(
                         tui,
-                        backends.session_at_mut(displayed_session),
-                        pending,
-                    ))
-                    .await;
-                    continue;
-                }
-                if let Some((mode, name)) = app.pending_start_managed_worktree.take() {
-                    Box::pin(app.start_managed_worktree(
-                        backends.session_at_mut(displayed_session),
-                        mode,
-                        name,
-                    ))
-                    .await;
-                    continue;
-                }
-                // Complete the fork and widget attachment on separate fresh loop iterations.
-                if let Some(attach) = app.pending_managed_worktree_attach.take() {
-                    Box::pin(app.attach_working_directory(
-                        tui,
-                        backends.session_at_mut(displayed_session),
-                        *attach,
-                    ))
-                    .await;
-                    continue;
-                }
-                if let Some(transition) = app.pending_managed_worktree_transition.take() {
-                    if let Err(error) = Box::pin(app.switch_to_managed_worktree(
-                        tui,
-                        backends.session_at_mut(displayed_session),
-                        *transition,
-                    ))
+                        &mut backends,
+                        &app_event_rx,
+                        waiting_for_initial_session_configured,
+                    )
                     .await
-                    {
-                        app.chat_widget.add_error_message(error.to_string());
-                    }
-                    continue;
-                }
-                if let Some(created) = app.pending_managed_worktree_created.take() {
-                    Box::pin(app.finish_managed_worktree(*created)).await;
-                    continue;
+                {
+                    Ok(Some(AppRunControl::Continue)) => continue,
+                    Ok(Some(AppRunControl::Exit(reason))) => break Ok(reason),
+                    Ok(None) => {}
+                    Err(error) => break Err(error),
                 }
                 if app.reconnect.offline && !app.reconnect.failed && reconnect.is_none() {
                     let presentation = app.reconnect.presentation;

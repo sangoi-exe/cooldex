@@ -630,7 +630,12 @@ const COMMITTED_ANSWER: &str = r#"<send_user_message_question_reply>{"questionIt
 
 #[tokio::test]
 async fn refreshed_snapshot_replays_only_unsettled_questions() {
-    for status in [TurnStatus::InProgress, TurnStatus::Completed] {
+    for (status, buffered_terminal, live) in [
+        (Some(TurnStatus::InProgress), false, true),
+        (Some(TurnStatus::Completed), false, false),
+        (None, true, false),
+        (None, false, true),
+    ] {
         let mut app = make_test_app().await;
         let id = ThreadId::new();
         let session = test_thread_session(id, app.config.cwd.to_path_buf());
@@ -638,14 +643,23 @@ async fn refreshed_snapshot_replays_only_unsettled_questions() {
         let mut snapshot = {
             let mut store = channel.store.lock().await;
             store.push_notification(question_notification(id, "source-question"));
+            if buffered_terminal {
+                store.push_notification(turn_completed_notification(
+                    id,
+                    "source-turn",
+                    TurnStatus::Completed,
+                ));
+            }
             store.snapshot()
         };
-        let live = status == TurnStatus::InProgress;
         app.apply_refreshed_snapshot_thread(
             id,
             AppServerStartedThread {
                 session,
-                turns: vec![test_turn("source-turn", status, vec![])],
+                turns: status
+                    .into_iter()
+                    .map(|status| test_turn("source-turn", status, vec![]))
+                    .collect(),
                 blocks_direct_input: false,
                 task_tools_available: false,
             },
@@ -668,6 +682,170 @@ async fn refreshed_snapshot_replays_only_unsettled_questions() {
             live
         );
     }
+}
+
+#[tokio::test]
+async fn omitted_terminal_retires_captured_answers_in_store_and_snapshot() {
+    let mut app = make_test_app().await;
+    let id = ThreadId::new();
+    let session = test_thread_session(id, app.config.cwd.to_path_buf());
+    type_question_answer(&mut app, id);
+    app.chat_widget
+        .handle_server_notification(question_notification(id, "blank"), None);
+    let input = app.chat_widget.capture_thread_input_state().unwrap();
+    let mut snapshot = {
+        let mut store = app.ensure_thread_channel(id).store.lock().await;
+        store.input_state = Some(input);
+        store.push_notification(turn_completed_notification(
+            id,
+            "source-turn",
+            TurnStatus::Interrupted,
+        ));
+        store.snapshot()
+    };
+    app.apply_refreshed_snapshot_thread(
+        id,
+        AppServerStartedThread {
+            session,
+            turns: vec![],
+            blocks_direct_input: false,
+            task_tools_available: false,
+        },
+        &mut snapshot,
+    )
+    .await;
+    let stored = app.thread_event_channels[&id].store.lock().await.snapshot();
+    assert_eq!(stored.input_state, snapshot.input_state);
+    let (widget, _tx, _rx, mut ops) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = widget;
+    app.replay_thread_snapshot(snapshot, true);
+    let summary = render_bottom_popup(&app.chat_widget, 80);
+    assert!(summary.contains("1 answer draft"), "{summary}");
+    assert!(!summary.contains("1 question"), "{summary}");
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("Original answer"));
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+}
+
+#[tokio::test]
+async fn replay_does_not_release_a_newer_turn_queue_on_late_completion() {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    let session = test_thread_session(id, app.config.cwd.to_path_buf());
+    app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget
+        .handle_server_notification(turn_started_notification(id, "source-turn"), None);
+    app.chat_widget.apply_external_edit("queued".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Tab));
+    let mut store = ThreadEventStore::new_with_session(8, session, vec![]);
+    store.input_state = app.chat_widget.capture_thread_input_state();
+    store.push_notification(turn_started_notification(id, "source-turn"));
+    store.push_notification(question_notification(id, "current"));
+    store.push_notification(turn_completed_notification(
+        id,
+        "previous",
+        TurnStatus::Completed,
+    ));
+    let (widget, _tx, _rx, mut ops) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = widget;
+    app.replay_thread_snapshot(store.snapshot(), true);
+    assert!(app.chat_widget.is_user_turn_pending_or_running());
+    assert_eq!(app.chat_widget.queued_user_message_texts(), vec!["queued"]);
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("1 question"));
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(id, "source-turn", TurnStatus::Completed),
+        None,
+    );
+    let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+        unreachable!()
+    };
+    assert_eq!(
+        items,
+        vec![AppServerUserInput::Text {
+            text: "queued".into(),
+            text_elements: vec![]
+        }]
+    );
+    assert!(ops.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn removal_discards_channel_answers_without_discarding_the_main_draft() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let id = ThreadId::new();
+    let session = test_thread_session(id, app.config.cwd.to_path_buf());
+    app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget.insert_str("Keep the main draft");
+    type_question_answer(&mut app, id);
+    let mut expected = app.chat_widget.capture_thread_input_state().unwrap();
+    let parked_id = ThreadId::new();
+    for owner in [id, parked_id] {
+        let channel = app.ensure_thread_channel(owner);
+        let mut store = channel.store.lock().await;
+        store.input_state = Some(expected.clone());
+        store.push_notification(question_notification(owner, "source-question"));
+    }
+    expected.questions = None;
+    for notification in [
+        ServerNotification::ThreadDeleted(codex_app_server_protocol::ThreadDeletedNotification {
+            thread_id: parked_id.to_string(),
+        }),
+        ServerNotification::ThreadArchived(ThreadArchivedNotification {
+            thread_id: id.to_string(),
+        }),
+        ServerNotification::ThreadUnarchived(ThreadUnarchivedNotification {
+            thread_id: id.to_string(),
+        }),
+    ] {
+        app.handle_app_server_event(
+            &server,
+            AppServerEvent::ServerNotification(Box::new(notification)),
+        )
+        .await;
+    }
+    assert_eq!(
+        app.chat_widget.capture_thread_input_state().as_ref(),
+        Some(&expected)
+    );
+    assert_eq!(
+        app.thread_event_channels[&parked_id]
+            .store
+            .lock()
+            .await
+            .input_state
+            .as_ref(),
+        Some(&expected)
+    );
+    let mut snapshot = app.thread_event_channels[&id].store.lock().await.snapshot();
+    assert_eq!(snapshot.input_state.as_ref(), Some(&expected));
+    snapshot.session = Some(session);
+    let (widget, _tx, _rx, mut ops) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = widget;
+    app.replay_thread_snapshot(snapshot, true);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "Keep the main draft"
+    );
+    assert!(
+        app.chat_widget
+            .capture_thread_input_state()
+            .unwrap()
+            .questions
+            .is_none()
+    );
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    server.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]
