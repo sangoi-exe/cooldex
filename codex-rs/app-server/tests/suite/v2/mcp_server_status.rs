@@ -246,14 +246,16 @@ http_headers = {{ Authorization = "Bearer fixed-test-token" }}"#,
         .without_auto_env()
         .build_initialized()
         .await?;
-    let thread = app
-        .start_thread(ThreadStartParams {
-            cwd: Some(initial.path().to_string_lossy().into_owned()),
-            environments: Some(vec![]),
-            ..Default::default()
+    let ThreadStartResponse { thread, .. } = app
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                cwd: Some(initial.path().to_string_lossy().into_owned()),
+                environments: Some(vec![]),
+                ..Default::default()
+            },
         })
-        .await?
-        .thread;
+        .await?;
     let completed = timeout(
         DEFAULT_READ_TIMEOUT,
         app.start_turn_and_wait_for_completion(TurnStartParams {
