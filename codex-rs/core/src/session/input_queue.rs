@@ -1,5 +1,6 @@
 use crate::agent::api::AgentControl;
 use crate::agent_communication::PENDING_MAILBOX_MESSAGES;
+use crate::hook_runtime::HookRuntimeOutcome;
 use crate::state::ActiveTurn;
 use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
@@ -130,6 +131,10 @@ impl TurnInput {
 #[derive(Default)]
 pub(crate) struct TurnInputQueue {
     items: Vec<TurnInput>,
+    /// Only the first surviving prompt needs inspection before deciding to continue.
+    approved_prompt: Option<HookRuntimeOutcome>,
+    notified_injection: bool,
+    unclaimed_start_mail: usize,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
     sampling: Weak<SamplingInput>,
@@ -342,6 +347,55 @@ impl InputQueue {
         (items, start_options)
     }
 
+    // Merge-safety anchor: an attachment can still be refused after installation. Keep
+    // queue-only envelopes in the session until the opener survives its prompt hook.
+    pub(crate) async fn install_mailbox_input(
+        &self,
+        turn_state: &Mutex<TurnState>,
+        await_attachment: bool,
+    ) {
+        let mut state = turn_state.lock().await;
+        let mut pending = self.mailbox_pending_mails.lock().await;
+        self.read_mailbox(&mut pending);
+        if await_attachment
+            && !pending.iter().any(|mail| {
+                mail.communication.trigger_turn || mail.communication.terminal_error_wake
+            })
+        {
+            state.pending_input.unclaimed_start_mail = pending.len();
+        } else {
+            state.pending_input.items.extend(
+                pending
+                    .drain(..)
+                    .map(|mail| TurnInput::InterAgentCommunication(mail.communication)),
+            );
+        }
+    }
+
+    pub(super) async fn claim_start_mail(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) {
+        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
+            return;
+        };
+        let mut state = state.lock().await;
+        let queue = &mut state.pending_input;
+        let count = std::mem::take(&mut queue.unclaimed_start_mail);
+        if count > 0 {
+            // Mail already waiting at installation precedes steers. Later mail retains
+            // its ordinary opportunity to preempt at a reasoning or commentary boundary.
+            let mut pending = self.mailbox_pending_mails.lock().await;
+            queue.items.splice(
+                0..0,
+                pending
+                    .drain(..count)
+                    .map(|mail| TurnInput::InterAgentCommunication(mail.communication)),
+            );
+        }
+    }
+
     pub(crate) async fn turn_state_for_sub_id(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
@@ -439,6 +493,12 @@ impl InputQueue {
             turn_state.pending_input.notified_activity =
                 turn_state.pending_input.notified_activity.max(activity);
             let queue = &mut turn_state.pending_input;
+            // Injected response items request a follow-up. Context fragments prepended
+            // to a submitted prompt depend on that prompt surviving its hook.
+            queue.notified_injection |= activity == Some(InputQueueActivity::Steer)
+                && input
+                    .iter()
+                    .all(|item| matches!(item, TurnInput::ResponseItem(_)));
             let first_new = queue.items.len();
             queue.items.extend(input);
             queue.signal_sampling(&queue.items[first_new..]);
@@ -461,8 +521,8 @@ impl InputQueue {
     pub(crate) async fn take_pending_input_for_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-    ) -> Vec<TurnInput> {
-        std::mem::take(&mut turn_state.lock().await.pending_input).items
+    ) -> (Vec<TurnInput>, Option<HookRuntimeOutcome>) {
+        std::mem::take(&mut turn_state.lock().await.pending_input).into_batch()
     }
 
     // Merge-safety anchor: ActiveTurn owns both task identity and pending-input metadata so late
@@ -474,7 +534,7 @@ impl InputQueue {
     pub(crate) async fn get_pending_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-    ) -> (Vec<TurnInput>, TurnStartOptions) {
+    ) -> (Vec<TurnInput>, Option<HookRuntimeOutcome>) {
         let (pending_input, accepts_mailbox_delivery, active_turn_metadata) = {
             let active_turn = active_turn.lock().await;
             match active_turn.as_ref() {
@@ -486,9 +546,9 @@ impl InputQueue {
                     let accepts_mailbox_delivery =
                         turn_state.accepts_mailbox_delivery_for_current_turn();
                     let pending_input = if accepts_mailbox_delivery {
-                        std::mem::take(&mut turn_state.pending_input).items
+                        std::mem::take(&mut turn_state.pending_input)
                     } else {
-                        Vec::new()
+                        TurnInputQueue::default()
                     };
                     (
                         pending_input,
@@ -496,11 +556,11 @@ impl InputQueue {
                         active_turn_metadata,
                     )
                 }
-                None => (Vec::new(), true, None),
+                None => (TurnInputQueue::default(), true, None),
             }
         };
         if !accepts_mailbox_delivery {
-            return (pending_input, TurnStartOptions::default());
+            return pending_input.into_batch();
         }
         let (mailbox_items, start_options) = self.drain_mailbox_input_items().await;
         if let Some(active_turn_metadata) = active_turn_metadata
@@ -509,13 +569,9 @@ impl InputQueue {
         {
             active_turn_metadata.set_root_turn_id(root_turn_id.clone());
         }
-        if pending_input.is_empty() {
-            (mailbox_items, start_options)
-        } else {
-            let mut pending_input = pending_input;
-            pending_input.extend(mailbox_items);
-            (pending_input, start_options)
-        }
+        let (mut items, approved_prompt) = pending_input.into_batch();
+        items.extend(mailbox_items);
+        (items, approved_prompt)
     }
 
     #[expect(
@@ -587,17 +643,45 @@ impl TurnInputQueue {
         self.items.iter().any(TurnInput::is_human_input)
     }
 
-    /// A completed task checks late attachments before it prepares another request.
-    /// Leave the session mailbox alone until there is work to resume.
-    pub(super) fn take_late_media_batch(
-        &mut self,
-        admissions: &crate::user_message_admission::PendingUserMessageAdmissions,
-    ) -> Vec<TurnInput> {
-        if self.items.iter().any(|item| admissions.is_attachment(item)) {
-            std::mem::take(self).items
-        } else {
-            Vec::new()
+    fn into_batch(self) -> (Vec<TurnInput>, Option<HookRuntimeOutcome>) {
+        (self.items, self.approved_prompt)
+    }
+
+    // Merge-safety anchor: inspect prompts in FIFO order without draining the session
+    // mailbox. A genuine injection or tool result needs the next request independently.
+    pub(super) fn take_conditional_batch(&mut self) -> Option<Vec<TurnInput>> {
+        if self.notified_injection
+            || self.approved_prompt.is_some()
+            || self.items.iter().any(|item| match item {
+                TurnInput::FunctionCallOutput(_) => true,
+                TurnInput::InterAgentCommunication(mail) => {
+                    mail.trigger_turn || mail.terminal_error_wake
+                }
+                // The recorder strips disabled audio before inspecting the remaining prompt.
+                TurnInput::UserInput { .. } => {
+                    super::turn::turn_input_has_uploaded_audio_file(item)
+                }
+                TurnInput::ResponseItem(_) => false,
+            })
+            || !self
+                .items
+                .iter()
+                .any(|item| matches!(item, TurnInput::UserInput { .. }))
+        {
+            return None;
         }
+        Some(std::mem::take(self).items)
+    }
+
+    pub(super) fn restore_approved_batch(
+        &mut self,
+        mut batch: Vec<TurnInput>,
+        hook: HookRuntimeOutcome,
+    ) {
+        batch.append(&mut self.items);
+        self.items = batch;
+        self.approved_prompt = Some(hook);
+        self.notified_activity = Some(InputQueueActivity::Steer);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -828,7 +912,8 @@ mod tests {
         assert_eq!(
             input_queue
                 .take_pending_input_for_turn_state(&turn_state)
-                .await,
+                .await
+                .0,
             vec![answer, steer]
         );
     }

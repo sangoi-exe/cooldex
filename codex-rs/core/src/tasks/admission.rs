@@ -88,10 +88,12 @@ impl Session {
         input.extend(
             self.input_queue
                 .take_pending_input_for_turn_state(turn_state)
-                .await,
+                .await
+                .0,
         );
         if abort_reason != Some(&TurnAbortReason::Interrupted) {
-            return record_unsampled_inputs(self, context, input, PersistContext::Standard).await;
+            return record_unsampled_inputs(self, context, (input, None), PersistContext::Standard)
+                .await;
         }
 
         let model_info = context.capture_current_model_info();

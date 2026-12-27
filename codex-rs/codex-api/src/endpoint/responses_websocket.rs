@@ -67,6 +67,7 @@ struct WsStream {
 enum WsCommand {
     Send {
         message: Message,
+        dispatched: Option<Arc<OnceLock<()>>>,
         tx_result: oneshot::Sender<Result<(), WsError>>,
     },
 }
@@ -86,9 +87,13 @@ impl WsStream {
                             break;
                         };
                         match command {
-                            WsCommand::Send { message, tx_result } => {
+                            WsCommand::Send { message, dispatched, tx_result } => {
                                 let result = inner.send(message).await;
                                 let should_break = result.is_err();
+                                // Merge-safety anchor: the consuming write outlives a dropped stream or acknowledgement receiver.
+                                if result.is_ok() && let Some(dispatched) = dispatched {
+                                    let _ = dispatched.set(());
+                                }
                                 let _ = tx_result.send(result);
                                 if should_break {
                                     break;
@@ -160,9 +165,18 @@ impl WsStream {
         Err(WsError::ConnectionClosed)
     }
 
-    async fn send(&mut self, message: Message, preserve_pending: bool) -> Result<(), WsError> {
+    async fn send(
+        &mut self,
+        message: Message,
+        preserve_pending: bool,
+        dispatched: Option<Arc<OnceLock<()>>>,
+    ) -> Result<(), WsError> {
         self.request(
-            |tx_result| WsCommand::Send { message, tx_result },
+            |tx_result| WsCommand::Send {
+                message,
+                dispatched,
+                tx_result,
+            },
             preserve_pending,
         )
         .await
@@ -270,6 +284,7 @@ impl ResponsesWebsocketConnection {
         request: ResponsesWsRequest<'_>,
         connection_reused: bool,
         turn_state: Option<Arc<OnceLock<String>>>,
+        request_dispatched: Option<Arc<OnceLock<()>>>,
     ) -> Result<ResponseStream, ApiError> {
         let (tx_event, rx_event) =
             mpsc::channel::<std::result::Result<ResponseEvent, ApiError>>(1600);
@@ -369,6 +384,7 @@ impl ResponsesWebsocketConnection {
                         idle_timeout,
                         telemetry,
                         turn_state.as_deref(),
+                        request_dispatched,
                         &timing_log_context,
                         interrupt.clone(),
                         &mut completion,
@@ -793,6 +809,7 @@ async fn run_websocket_response_stream(
     idle_timeout: Duration,
     telemetry: Option<Arc<dyn WebsocketTelemetry>>,
     turn_state: Option<&OnceLock<String>>,
+    request_dispatched: Option<Arc<OnceLock<()>>>,
     timing_log_context: &ResponsesWebsocketTimingLogContext,
     interrupt: impl Future<Output = ResponseInterrupt> + Clone + Unpin,
     completion: &mut Option<ResponseEvent>,
@@ -813,6 +830,7 @@ async fn run_websocket_response_stream(
         telemetry.as_ref(),
         timing_log_context.connection_reused,
         /*preserve_pending*/ false,
+        request_dispatched,
     )
     .await?;
 
@@ -841,6 +859,7 @@ async fn run_websocket_response_stream(
                     /*telemetry*/ None,
                     timing_log_context.connection_reused,
                     matches!(request, ResponseInterrupt::Drain),
+                    /*request_dispatched*/ None,
                 ).await {
                     if matches!(&error, ApiError::WebsocketClosed(_)) && matches!(request, ResponseInterrupt::Drain) {
                         // Merge-safety anchor: a buffered provider reply takes precedence over a plain WebSocket close during Lite Drain. Keep that close distinct from provider errors for Core.
@@ -1072,11 +1091,16 @@ async fn send_websocket_request(
     telemetry: Option<&Arc<dyn WebsocketTelemetry>>,
     connection_reused: bool,
     preserve_pending: bool,
+    request_dispatched: Option<Arc<OnceLock<()>>>,
 ) -> Result<(), ApiError> {
     let request_start = Instant::now();
     let result = tokio::time::timeout(
         idle_timeout,
-        ws_stream.send(Message::Text(request_text.into()), preserve_pending),
+        ws_stream.send(
+            Message::Text(request_text.into()),
+            preserve_pending,
+            request_dispatched,
+        ),
     )
     .await
     .map_err(|_| ApiError::Stream("idle timeout sending websocket request".into()))
@@ -1114,11 +1138,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    // Merge-safety anchor: direct payload parity covers the bounded-generation field on the
-    // `response.create` transport.
-    #[test]
-    fn direct_serialization_preserves_websocket_request_payload() {
-        let mut api_request = ResponsesApiRequest {
+    fn websocket_test_request() -> ResponsesApiRequest {
+        ResponsesApiRequest {
             model: "gpt-test".to_string(),
             input: vec![ResponseItem::Message {
                 status: None,
@@ -1160,7 +1181,59 @@ mod tests {
                 "traceparent".to_string(),
                 "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01".to_string(),
             )])),
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_websocket_pump_returns_stream_metadata_without_dispatch() {
+        // The connection was selected, but its pump has exited before response.create.
+        let (tx_command, _) = mpsc::channel(1);
+        let (_, rx_message) = mpsc::unbounded_channel();
+        let connection = ResponsesWebsocketConnection {
+            routing_affinity: None,
+            stream: Arc::new(Mutex::new(Some(WsStream {
+                routing_affinity: None,
+                tx_command,
+                rx_message,
+                pending_messages: VecDeque::new(),
+                pump_task: tokio::spawn(async {}),
+            }))),
+            idle_timeout: Duration::from_secs(5),
+            server_reasoning_included: true,
+            server_model: Some("gpt-test".into()),
+            telemetry: None,
         };
+        let dispatched = Arc::new(OnceLock::new());
+        let api_request = websocket_test_request();
+        let mut stream = connection
+            .stream_request(
+                ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest::from(&api_request)),
+                /*connection_reused*/ true,
+                /*turn_state*/ None,
+                Some(Arc::clone(&dispatched)),
+            )
+            .await
+            .expect("stream construction succeeds");
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ResponseEvent::ServerModel(_)))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(Ok(ResponseEvent::ServerReasoningIncluded(true)))
+        ));
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(ApiError::WebsocketClosed(_)))
+        ));
+        assert_eq!(dispatched.get(), None);
+    }
+
+    // Merge-safety anchor: direct payload parity covers the bounded-generation field on the
+    // `response.create` transport.
+    #[test]
+    fn direct_serialization_preserves_websocket_request_payload() {
+        let mut api_request = websocket_test_request();
         let request = ResponsesWsRequest::ResponseCreate(ResponseCreateWsRequest {
             previous_response_id: Some("resp-1".to_string()),
             generate: Some(false),

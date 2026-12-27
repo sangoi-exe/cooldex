@@ -1982,6 +1982,10 @@ impl ResponsesHttpExecutor<'_> {
 
             match stream_result {
                 Ok(stream) => {
+                    // Merge-safety anchor: HTTP opening confirms dispatch, unlike WebSocket stream construction.
+                    if let Some(dispatched) = &prompt.request_dispatched {
+                        let _ = dispatched.set(());
+                    }
                     return Ok(map_response_stream(
                         stream,
                         request_session_telemetry,
@@ -2289,6 +2293,11 @@ impl ModelClientSession {
                     ws_request,
                     self.websocket_session.connection_reused(),
                     Some(Arc::clone(&self.turn_state.token)),
+                    if warmup {
+                        None
+                    } else {
+                        prompt.request_dispatched.clone()
+                    },
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {

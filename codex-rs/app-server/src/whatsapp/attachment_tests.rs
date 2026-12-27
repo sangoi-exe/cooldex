@@ -32,6 +32,8 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexBuilder;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixListener;
 use tokio::time::timeout;
 
 fn question(caption: &str) -> Answer {
@@ -215,6 +217,126 @@ print(json.dumps({"decision":"block", "reason":"rejected by test"}))
     let path = std::fs::read_to_string(test.home.path().join("observed"))?;
     assert!(!Path::new(&path).exists());
     assert_eq!(documents.0.lock().unwrap().bytes, 0);
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_document_during_post_request_preserves_answer_and_stop() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mut answer = responses::ev_assistant_message("final", "Original answer");
+    answer["item"]["phase"] = serde_json::json!("final_answer");
+    responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("response"),
+            answer,
+            responses::ev_completed("response"),
+        ]),
+    )
+    .await;
+    let test = core_test_support::test_codex::test_codex()
+        .with_pre_build_hook(|home| {
+            let script = home.join("observe.py");
+            std::fs::write(&script, r#"import json, socket, sys
+from pathlib import Path
+home = Path(__file__).parent
+event = json.load(sys.stdin)
+kind = event["hook_event_name"]
+if kind == "PostModelRequest":
+    assert event["status"] == "completed"
+    with socket.socket(socket.AF_UNIX) as gate:
+        gate.settimeout(20)
+        gate.connect(str(home / "post.sock"))
+        assert gate.recv(1) == b"1"
+elif kind == "UserPromptSubmit" and event["prompt"].startswith("Attached document: "):
+    first, caption = event["prompt"].split("\n", 1)
+    path = Path(first.removeprefix("Attached document: "))
+    assert caption == "refused caption" and path.read_bytes() == b"notes"
+    (home / "observed").write_text(str(path))
+    print(json.dumps({"decision":"block", "reason":"rejected by test"}))
+elif kind == "Stop":
+    with (home / "stops").open("a") as stops:
+        print(event["last_assistant_message"], file=stops)
+"#).unwrap();
+            let handler = serde_json::json!([{"hooks": [{
+                "type": "command", "command": format!("python3 {}", script.display()), "async": false
+            }]}]);
+            let hooks = serde_json::json!({"hooks": {
+                "PostModelRequest": handler, "UserPromptSubmit": handler, "Stop": handler
+            }});
+            std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+        })
+        .with_config(core_test_support::hooks::trust_discovered_hooks)
+        .build(&server)
+        .await?;
+    let home = test.home.path();
+    let listener = UnixListener::bind(home.join("post.sock"))?;
+    let config =
+        ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
+    let mut original = question("original request");
+    original.question = None;
+    original.thread_id = test.session_configured.thread_id.to_string();
+    original.publisher_id = install_publisher(&test.codex);
+    admit_answer(
+        Arc::downgrade(&test.thread_manager),
+        config.clone(),
+        TurnAdmission::default(),
+        original.clone(),
+    )
+    .await?;
+    let (mut post, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+    drop(listener);
+    let turn_id = test.codex.installed_turn_id().await.unwrap();
+    let mut reply = denied_reply(&original);
+    reply.turn_id = turn_id.clone();
+    reply.attachment.as_mut().unwrap().filename = Some("notes.txt".into());
+    // Admission drops its permit after routing, before awaiting the recording decision.
+    let routed = route_while_gated(
+        Arc::downgrade(&test.thread_manager),
+        config,
+        TurnAdmission::default(),
+        reply,
+    )
+    .await;
+    post.write_all(b"1").await?;
+    let error = timeout(Duration::from_secs(10), routed?)
+        .await?
+        .expect_err("hook must refuse the pending document");
+    assert_eq!(error.to_string(), "reply was not recorded");
+    let path = std::fs::read_to_string(home.join("observed"))?;
+    assert!(!Path::new(&path).exists());
+    let documents = test
+        .codex
+        .thread_extension_data()
+        .get_or_init(Documents::default);
+    assert_eq!(documents.0.lock().unwrap().bytes, 0);
+
+    let terminal = core_test_support::wait_for_event(&test.codex, |event| {
+        if let EventMsg::UserMessage(message) = event {
+            assert_eq!(message.message, original.text);
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(completed) = terminal else {
+        unreachable!()
+    };
+    assert_eq!(completed.turn_id, turn_id);
+    assert!(completed.error.is_none());
+    assert_eq!(
+        completed.last_agent_message.as_deref(),
+        Some("Original answer")
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("stops"))?,
+        "Original answer\n"
+    );
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].body_contains_text(&original.text));
+    assert!(!requests[0].body_contains_text("refused caption"));
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }

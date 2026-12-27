@@ -2019,7 +2019,7 @@ async fn refused_attachment_never_signals_a_pending_steer(mail: bool) {
         mail.then_some(InputQueueActivity::Mailbox)
     );
     assert_eq!(
-        queue.take_pending_input_for_turn_state(&state).await,
+        queue.take_pending_input_for_turn_state(&state).await.0,
         vec![survivor]
     );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;

@@ -14,7 +14,9 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::TurnLifecycleContributor;
 use codex_extension_api::TurnStartPhase;
+use codex_features::Feature;
 use codex_history::RolloutItem;
+use codex_protocol::AgentPath;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ImageReference;
@@ -25,8 +27,12 @@ use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::turn_input::TurnInputMode;
 use codex_protocol::user_input::UserInput;
+use core_test_support::ThreadIdle;
 use core_test_support::responses;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
@@ -40,7 +46,9 @@ use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use test_case::test_case;
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -198,6 +206,173 @@ async fn refused_photo_with_additional_context_does_not_start_sampling() -> Resu
     assert!(request.body_contains_text("current tab title"));
     assert!(!request.body_contains_text("refused photo caption"));
     assert!(request.message_input_image_urls("user").is_empty());
+    Ok(())
+}
+
+struct FirstCompletion {
+    entered: Notify,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl TurnLifecycleContributor for FirstCompletion {
+    fn on_turn_stop<'a>(
+        &'a self,
+        _: codex_extension_api::TurnStopInput<'a>,
+    ) -> ExtensionFuture<'a, ()> {
+        let release = self.release.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(release) = release {
+                self.entered.notify_one();
+                let _ = release.await;
+            }
+        })
+    }
+}
+
+#[test_case(false; "capability_refused_photo")]
+#[test_case(true; "hook_blocked_document")]
+#[tokio::test]
+async fn refused_idle_opener_preserves_deferred_mail(block_by_hook: bool) -> Result<()> {
+    let server = start_mock_server().await;
+    let answer = |id, text| {
+        responses::sse(vec![
+            ev_response_created(id),
+            responses::ev_assistant_message(id, text),
+            ev_completed(id),
+        ])
+    };
+    let requests = responses::mount_sse_sequence(
+        &server,
+        vec![
+            answer("first", "Original answer"),
+            responses::sse(vec![
+                ev_response_created("next"),
+                responses::ev_reasoning_item("reading", &["Reading the prompt"], &[]),
+                ev_completed("next"),
+            ]),
+            answer("delivery", "Received mail"),
+        ],
+    )
+    .await;
+    let (release, held) = oneshot::channel();
+    let completion = Arc::new(FirstCompletion {
+        entered: Notify::new(),
+        release: Mutex::new(Some(held)),
+    });
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(completion.clone());
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let mut builder = text_only_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .unwrap();
+        });
+    if block_by_hook {
+        builder = builder
+            .with_pre_build_hook(|home| {
+                let script = home.join("block.py");
+                std::fs::write(
+                    &script,
+                    r#"import json, sys
+if json.load(sys.stdin)["prompt"].startswith("refused document caption"):
+    print(json.dumps({"decision":"block", "reason":"blocked document"}))
+"#,
+                )
+                .unwrap();
+                let hooks = serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
+                    "type": "command", "command": format!("python3 {}", script.display())
+                }]}]}});
+                std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+            })
+            .with_config(core_test_support::hooks::trust_discovered_hooks);
+    }
+    let test = builder.build(&server).await?;
+    let thread = &test.codex;
+    thread
+        .start_or_steer_turn(persisted_user_input_request("first prompt", "first-id"))
+        .await?;
+    // Queue mail after the first answer is settled but before the turn completes.
+    timeout(Duration::from_secs(10), completion.entered.notified()).await?;
+    thread
+        .submit(Op::InterAgentCommunication {
+            communication: InterAgentCommunication::new(
+                AgentPath::try_from("/root/worker").unwrap(),
+                AgentPath::root(),
+                Vec::new(),
+                "deferred update".into(),
+                /*trigger_turn*/ false,
+            ),
+            start_options: Default::default(),
+        })
+        .await?;
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    release.send(()).expect("first completion is paused");
+    wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
+    assert_eq!(requests.requests().len(), 1);
+
+    let (request, attachment) = if block_by_hook {
+        let path = test.cwd_path().join("document.txt");
+        std::fs::write(&path, "notes")?;
+        (
+            persisted_user_input_request(
+                &format!("refused document caption\nDocument: {}", path.display()),
+                "document-id",
+            ),
+            UserMessageAttachment::LocalDocument(path),
+        )
+    } else {
+        (photo_request(), UserMessageAttachment::Image)
+    };
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(request, TurnInputMode::StartIfIdle, Some(attachment))
+        .await
+        .expect("route idle opener")
+    else {
+        panic!("expected an idle recording waiter");
+    };
+    let refusal = timeout(Duration::from_secs(10), receipt).await?;
+    if block_by_hook {
+        assert!(matches!(
+            refusal,
+            Err(UserMessageAdmissionError::RejectedByHook)
+        ));
+    } else {
+        assert!(matches!(
+            refusal,
+            Err(UserMessageAdmissionError::Admission(_))
+        ));
+    }
+    wait_for_event_match(thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_)).then_some(())
+    })
+    .await;
+    ThreadIdle::wait(thread).await;
+    assert_eq!(requests.requests().len(), 1);
+
+    test.submit_text_turn("next prompt").await?;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].body_contains_text("next prompt"));
+    assert!(requests[1].inputs_of_type("agent_message").is_empty());
+    let messages = requests[2].inputs_of_type("agent_message");
+    let [message] = messages.as_slice() else {
+        panic!("expected one deferred message, got {messages:?}");
+    };
+    assert_eq!(message["author"], "/root/worker");
+    assert_eq!(
+        message["content"],
+        serde_json::json!([{"type":"input_text","text":"deferred update"}])
+    );
+    for request in &requests[1..] {
+        assert!(!request.body_contains_text("refused photo caption"));
+        assert!(!request.body_contains_text("refused document caption"));
+    }
     Ok(())
 }
 

@@ -1,6 +1,5 @@
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
-use crate::hook_runtime::HookRuntimeOutcome;
 use crate::session::TurnInput;
 use crate::session::step_context::StepSelection;
 use crate::session::turn_context::TurnContext;
@@ -118,7 +117,6 @@ struct PendingUserMessageAdmission {
     sender: oneshot::Sender<Result<UserMessageAdmission, UserMessageAdmissionError>>,
     target: AdmissionTarget,
     steer_step: Option<StepSelection>,
-    approved_hook: Option<HookRuntimeOutcome>,
     state: PendingUserMessageAdmissionState,
 }
 
@@ -156,7 +154,6 @@ impl PendingUserMessageAdmissions {
                     sender,
                     target,
                     steer_step: None,
-                    approved_hook: None,
                     state,
                 },
             );
@@ -245,16 +242,6 @@ impl PendingUserMessageAdmissions {
 
     pub(crate) fn take_steer_step(&self, input: &TurnInput) -> Option<StepSelection> {
         self.with_input(input, |entry| entry.steer_step.take())
-            .flatten()
-    }
-
-    pub(crate) fn approve_reopen(&self, input: &TurnInput, hook: HookRuntimeOutcome) -> bool {
-        self.with_input(input, |entry| entry.approved_hook = Some(hook))
-            .is_some()
-    }
-
-    pub(crate) fn take_approved_hook(&self, input: &TurnInput) -> Option<HookRuntimeOutcome> {
-        self.with_input(input, |entry| entry.approved_hook.take())
             .flatten()
     }
 

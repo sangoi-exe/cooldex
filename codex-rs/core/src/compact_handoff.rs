@@ -133,6 +133,7 @@ impl PreCompactHandoffSource {
             output_schema_strict: true,
             max_output_tokens: None,
             cyber_access_program: self.settings.cyber_access_program,
+            request_dispatched: None,
         }
     }
 }

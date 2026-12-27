@@ -1130,8 +1130,14 @@ impl Session {
             // Merge-safety anchor: a notified steer can already stop a stream or wake a wait.
             // Commit the checked selection with this input before publishing any of those effects.
             if let Some(selection) = selection {
-                let Ok(selection) = selection else {
-                    return Err(SteerInputError::NoActiveTurn(retained_input));
+                // A previous attachment may have been recorded before its request was sent.
+                // Both must fit the same step even if the operator has since changed models.
+                let selection = match active_turn_context.pending_attachment() {
+                    Some(pending) => pending.selection.clone(),
+                    None => match selection {
+                        Ok(selection) => selection,
+                        Err(_) => return Err(SteerInputError::NoActiveTurn(retained_input)),
+                    },
                 };
                 if !self.pending_user_message_admissions.accepts_input(
                     &turn_input,

@@ -1,6 +1,7 @@
 //! Request-scoped settings and capabilities, with live grants bound to the originating turn.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::agents_md::LoadedAgentsMd;
 use crate::config::TokenBudgetConfig;
@@ -25,6 +26,21 @@ pub(crate) struct StepSelection {
     pub(super) settings: Arc<ResolvedStepSettings>,
     pub(super) environments: TurnEnvironmentSnapshot,
     pub(super) inherited_environments: TurnEnvironmentSnapshot,
+}
+
+// Merge-safety anchor: recording releases the media receipt, not the consuming selection.
+// Only a successful HTTP open or WebSocket create write retires this recording's marker.
+pub(super) struct RecordedAttachment {
+    pub(super) selection: StepSelection,
+    pub(super) dispatched: Arc<OnceLock<()>>,
+}
+
+impl TurnContext {
+    pub(super) fn pending_attachment(&self) -> Option<Arc<RecordedAttachment>> {
+        self.extension_data
+            .get::<RecordedAttachment>()
+            .filter(|attachment| attachment.dispatched.get().is_none())
+    }
 }
 
 /// Request-scoped state that may change between model sampling requests.

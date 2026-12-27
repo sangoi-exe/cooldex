@@ -13,6 +13,7 @@ use futures::Stream;
 use serde_json::Value;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::task::Context;
 use std::task::Poll;
 use tokio::sync::mpsc;
@@ -44,6 +45,9 @@ pub struct Prompt {
     pub(crate) max_output_tokens: Option<u32>,
 
     pub(crate) cyber_access_program: Option<codex_protocol::turn_input::CyberAccessProgram>,
+
+    /// Merge-safety anchor: local evidence of dispatch for recorded media, never part of the wire request.
+    pub(crate) request_dispatched: Option<Arc<OnceLock<()>>>,
 }
 
 impl Default for Prompt {
@@ -57,6 +61,7 @@ impl Default for Prompt {
             output_schema_strict: true,
             max_output_tokens: None,
             cyber_access_program: None,
+            request_dispatched: None,
         }
     }
 }

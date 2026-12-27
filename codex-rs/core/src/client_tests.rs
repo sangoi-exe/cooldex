@@ -91,6 +91,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -1393,7 +1394,9 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
     let output = output_with_tool_result_metadata(ToolResultMetadata::new(&json!({
         "private": "raw-result-metadata",
     })));
+    let dispatched = Arc::new(OnceLock::new());
     let prompt = Prompt {
+        request_dispatched: Some(Arc::clone(&dispatched)),
         input: vec![output.clone()],
         base_instructions: BaseInstructions {
             text: String::new(),
@@ -1421,6 +1424,7 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
             &InferenceTraceContext::disabled(),
         )
         .await?;
+    assert_eq!(dispatched.get(), Some(&()));
     let mut completed = false;
     while let Some(event) = stream.next().await {
         if let ResponseEvent::Completed { response_id, .. } = event? {
@@ -1683,6 +1687,77 @@ fn websocket_test_client(uri: &str) -> (ModelClient, CodexResponsesMetadata) {
         TestCodexResponsesRequestKind::Turn,
     );
     (client, metadata)
+}
+
+#[tokio::test]
+async fn websocket_dispatch_marks_generation_before_output_but_not_prewarm() -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let completed = responses::ev_completed("generated");
+    let server = responses::start_websocket_server(vec![vec![
+        vec![responses::ev_completed("warm")],
+        vec![completed.clone()],
+    ]])
+    .await;
+    let release = server.gate_response_event(&completed);
+    let (client, metadata) = websocket_test_client(server.uri());
+    let mut session = client.new_session();
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let dispatched = Arc::new(OnceLock::new());
+    let mut prompt = Prompt {
+        request_dispatched: Some(Arc::clone(&dispatched)),
+        base_instructions: BaseInstructions {
+            text: String::new(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    session
+        .prewarm_websocket(
+            &prompt,
+            &model,
+            &telemetry,
+            None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            None,
+            &metadata,
+        )
+        .await?;
+    assert_eq!(dispatched.get(), None);
+    prompt.input.push(output_message("first", "after prewarm"));
+    let mut stream = session
+        .stream(
+            &prompt,
+            &model,
+            &telemetry,
+            None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            None,
+            &metadata,
+            &InferenceTraceContext::disabled(),
+        )
+        .await?;
+    let request =
+        tokio::time::timeout(Duration::from_secs(5), server.wait_for_request(0, 1)).await?;
+    assert_eq!(request.body_json()["type"], "response.create");
+    assert_eq!(
+        request.body_json()["input"][0]["content"][0]["text"],
+        "after prewarm"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while dispatched.get().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    release.send(()).expect("release first generation event");
+    while let Some(event) = stream.next().await {
+        event?;
+    }
+    server.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

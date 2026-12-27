@@ -475,11 +475,14 @@ impl Session {
         let span_name = task.span_name();
         let cancellation_token = CancellationToken::new();
         let done = Arc::new(Notify::new());
-        // Merge-safety anchor: mailbox transfer and task installation share the reservation lock; tasks that ignore mailbox input leave it queued for the next regular turn.
+        // Merge-safety anchor: reserve mailbox delivery under the installation lock.
+        // Refusable attachment openers claim queue-only mail only after recording.
         if task.consumes_mailbox_input() {
-            let pending_items = self.input_queue.drain_mailbox_input_items().await.0;
+            let await_attachment = input
+                .iter()
+                .any(|item| self.pending_user_message_admissions.is_attachment(item));
             self.input_queue
-                .extend_pending_input_for_turn_state(turn_state.as_ref(), pending_items)
+                .install_mailbox_input(turn_state.as_ref(), await_attachment)
                 .await;
         }
         turn_state.lock().await.token_usage_at_turn_start = token_usage_at_turn_start;
@@ -713,7 +716,7 @@ impl Session {
                             .as_ref()
                             .filter(|turn| turn.matches_reservation(&sub_id, &turn_state))
                     {
-                        let mut input = self
+                        let (mut input, _) = self
                             .input_queue
                             .take_pending_input_for_turn_state(turn.turn_state.as_ref())
                             .await;
@@ -730,9 +733,13 @@ impl Session {
                     return;
                 };
                 // Merge-safety anchor: rejected recipient policy records the claimed original mail through native input hooks without starting a task.
-                let _ =
-                    record_unsampled_inputs(self, &turn_context, input, PersistContext::Standard)
-                        .await;
+                let _ = record_unsampled_inputs(
+                    self,
+                    &turn_context,
+                    (input, None),
+                    PersistContext::Standard,
+                )
+                .await;
                 let error_event = error.to_error_event(None);
                 self.send_event(&turn_context, EventMsg::Error(error_event.clone()))
                     .await;

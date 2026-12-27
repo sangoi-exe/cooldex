@@ -15669,7 +15669,8 @@ async fn abort_empty_active_turn_preserves_pending_input() {
     assert_eq!(
         sess.input_queue
             .take_pending_input_for_turn_state(turn_state.as_ref())
-            .await,
+            .await
+            .0,
         vec![TurnInput::ResponseItem(pending_item.into())]
     );
 }

@@ -97,7 +97,9 @@ impl SessionTask for RegularTask {
         .await;
         let prewarmed_client_session = match prewarmed_client_session {
             SessionStartupPrewarmResolution::Cancelled => {
-                let _ = record_unsampled_inputs(&sess, &ctx, input, PersistContext::Standard).await;
+                let _ =
+                    record_unsampled_inputs(&sess, &ctx, (input, None), PersistContext::Standard)
+                        .await;
                 return Ok(None);
             }
             SessionStartupPrewarmResolution::Unavailable { .. } => None,
