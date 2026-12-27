@@ -390,21 +390,22 @@ async fn steered_input_checkpoint_controls_next_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
+    let mut answers = vec![("first", "original answer")];
+    if !refuse_photo {
+        answers.push(("second", "answer to the steer"));
+    }
     let responses = responses::mount_sse_sequence(
         &server,
-        [
-            ("first", "original answer"),
-            ("second", "answer to the steer"),
-        ]
-        .into_iter()
-        .map(|(id, answer)| {
-            responses::sse(vec![
-                responses::ev_response_created(id),
-                responses::ev_assistant_message(id, answer),
-                responses::ev_completed(id),
-            ])
-        })
-        .collect(),
+        answers
+            .into_iter()
+            .map(|(id, answer)| {
+                responses::sse(vec![
+                    responses::ev_response_created(id),
+                    responses::ev_assistant_message(id, answer),
+                    responses::ev_completed(id),
+                ])
+            })
+            .collect(),
     )
     .await;
     let (checkpoints, _checkpoint_requests) = mpsc::unbounded_channel();
