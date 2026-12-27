@@ -2328,7 +2328,7 @@ impl EnvVarGuard {
         Self { key, original }
     }
 
-    fn remove(key: &'static str) -> Self {
+    pub(super) fn remove(key: &'static str) -> Self {
         let original = env::var_os(key);
         unsafe {
             env::remove_var(key);

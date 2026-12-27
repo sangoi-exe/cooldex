@@ -272,8 +272,14 @@ async fn auto_authority_requires_confirmed_absence_before_file_fallback() -> std
 #[serial_test::serial(codex_auth_env)]
 async fn standalone_login_verifies_the_saved_identity_against_auto_authority() -> std::io::Result<()>
 {
+    use super::tests::EnvVarGuard;
+    use codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR;
+    use codex_protocol::shell_environment::OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR;
+
     let _access_token = super::tests::remove_access_token_env_var();
-    let _api_key = super::tests::EnvVarGuard::set(CODEX_API_KEY_ENV_VAR, "");
+    let _workload_rule = EnvVarGuard::remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR);
+    let _identity_file = EnvVarGuard::remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR);
+    let _api_key = EnvVarGuard::set(CODEX_API_KEY_ENV_VAR, "ignored-by-login-status");
     let home = tempfile::tempdir()?;
     let mut config = AuthConfig {
         codex_home: home.path().to_path_buf(),
@@ -306,7 +312,7 @@ async fn standalone_login_verifies_the_saved_identity_against_auto_authority() -
     );
     std::fs::remove_dir(preferred)?;
     {
-        let _alternate = super::tests::EnvVarGuard::set(CODEX_API_KEY_ENV_VAR, "different-key");
+        let _alternate = EnvVarGuard::set(OPENAI_FEDERATION_RULE_ID_ENV_VAR, "synthetic-rule");
         let error = config
             .verify_login(SavedLogin::chatgpt(&saved))
             .await

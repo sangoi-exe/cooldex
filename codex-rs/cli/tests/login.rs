@@ -544,20 +544,20 @@ async fn debug_prompt_input_follows_authenticated_attribution_setting() -> Resul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_login_revokes_existing_auth_before_requesting_new_tokens() -> Result<()> {
-    exercise_device_login(/*override_saved_login*/ false).await
+    exercise_device_login(/*unreadable_preferred_store*/ false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn device_login_rejects_saved_login_shadowed_by_active_api_key() -> Result<()> {
-    exercise_device_login(/*override_saved_login*/ true).await
+async fn device_login_rejects_fallback_when_preferred_store_is_unreadable() -> Result<()> {
+    exercise_device_login(/*unreadable_preferred_store*/ true).await
 }
 
-async fn exercise_device_login(override_saved_login: bool) -> Result<()> {
+async fn exercise_device_login(unreadable_preferred_store: bool) -> Result<()> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/oauth/revoke"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
+        .expect(u64::from(!unreadable_preferred_store))
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -592,7 +592,16 @@ async fn exercise_device_login(override_saved_login: bool) -> Result<()> {
         .await;
 
     let codex_home = TempDir::new()?;
-    write_file_auth_config(codex_home.path())?;
+    if unreadable_preferred_store {
+        // Fail before real keyring access on both the pre-login check and the OAuth save.
+        std::fs::create_dir_all(codex_home.path().join("secrets/codex_auth.age"))?;
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            "cli_auth_credentials_store = \"auto\"\n[features]\nsecret_auth_storage = true\n",
+        )?;
+    } else {
+        write_file_auth_config(codex_home.path())?;
+    }
     std::fs::write(
         codex_home.path().join("auth.json"),
         serde_json::to_vec(&json!({
@@ -621,9 +630,8 @@ async fn exercise_device_login(override_saved_login: bool) -> Result<()> {
     .env_remove("CODEX_API_KEY")
     .env_remove("OPENAI_API_KEY")
     .args(["login", "--device-auth", "--experimental_issuer", &issuer]);
-    if override_saved_login {
-        cmd.env("CODEX_API_KEY", "synthetic-selected-key")
-            .assert()
+    if unreadable_preferred_store {
+        cmd.assert()
             .failure()
             .stderr(contains("could not verify updated credentials"));
     } else {
@@ -637,25 +645,25 @@ async fn exercise_device_login(override_saved_login: bool) -> Result<()> {
         .await
         .context("failed to read mock OAuth requests")?;
     let paths: Vec<&str> = requests.iter().map(|request| request.url.path()).collect();
-    assert_eq!(
-        paths,
-        vec![
-            "/oauth/revoke",
-            "/api/accounts/deviceauth/usercode",
-            "/api/accounts/deviceauth/token",
-            "/oauth/token",
-        ]
-    );
-    assert_eq!(
-        requests[0]
-            .body_json::<Value>()
-            .context("revoke request should be JSON")?,
-        json!({
-            "token": "old-refresh",
-            "token_type_hint": "refresh_token",
-            "client_id": CLIENT_ID,
-        })
-    );
+    let mut expected = vec![
+        "/api/accounts/deviceauth/usercode",
+        "/api/accounts/deviceauth/token",
+        "/oauth/token",
+    ];
+    if !unreadable_preferred_store {
+        expected.insert(0, "/oauth/revoke");
+        assert_eq!(
+            requests[0]
+                .body_json::<Value>()
+                .context("revoke request should be JSON")?,
+            json!({
+                "token": "old-refresh",
+                "token_type_hint": "refresh_token",
+                "client_id": CLIENT_ID,
+            })
+        );
+    }
+    assert_eq!(paths, expected);
 
     let auth = read_auth_json(codex_home.path())?;
     assert_eq!(auth["tokens"]["refresh_token"], "new-refresh");

@@ -1381,11 +1381,12 @@ impl AuthConfig {
         .await
     }
 
-    /// Verify the login selected by the standalone client, including policy and environment precedence.
+    /// Merge-safety anchor: match the standalone login command's selection, not the API-key-enabled plugin and MCP commands.
     pub async fn verify_login(&self, saved: SavedLogin) -> std::io::Result<()> {
-        if let Ok(Some(auth)) = self
-            .load_account_authority(/*enable_codex_api_key_env*/ true)
-            .await
+        if !super::is_workload_identity_selected()
+            && let Ok(Some(auth)) = self
+                .load_account_authority(/*enable_codex_api_key_env*/ false)
+                .await
             && saved.matches(&auth)
         {
             return Ok(());
