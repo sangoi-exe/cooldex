@@ -852,17 +852,13 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
         tui.pause_events();
         app.open_agents_overview(&app_server);
         if action == AgentsOverviewAction::Archive {
-            let rollout = app_server
-                .thread_read(id, /*include_turns*/ false)
-                .await?
-                .path
-                .expect("saved root history");
+            // Merge-safety anchor: resuming the root converts its flat history to a segmented branch.
+            // Block the collection itself so the archive also fails when only the child resumed.
             let blocked_archive = app
                 .config
                 .codex_home
-                .join("archived_sessions")
-                .join(rollout.file_name().unwrap());
-            std::fs::create_dir_all(&blocked_archive)?;
+                .join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR);
+            std::fs::File::create_new(&blocked_archive)?;
             Box::pin(app.run_agents_overview_action(&mut tui, &mut app_server, id, action)).await?;
             assert_eq!(
                 (app.primary_thread_id, app.chat_widget.thread_id()),
@@ -885,7 +881,7 @@ async fn lifecycle_removes_background_and_current_tasks_without_losing_the_dashb
                     .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
                     .is_some()
             );
-            std::fs::remove_dir(&blocked_archive)?;
+            std::fs::remove_file(&blocked_archive)?;
             let resumed = Box::pin(app_server.resume_thread(
                 &app.local_settings,
                 app.config.clone(),
