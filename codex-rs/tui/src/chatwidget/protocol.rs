@@ -6,13 +6,14 @@ impl ChatWidget {
         notification: ServerNotification,
         replay_kind: Option<ReplayKind>,
     ) {
-        // Merge-safety anchor: live notifications and buffered events share turn ownership. Historical turns render directly through handle_turn_completed_notification.
+        // Merge-safety anchor: only a running turn owns finalization. A pre-start refusal can carry a fresh submission ID after the last turn finished.
         let terminal_owner = match &notification {
             ServerNotification::TurnCompleted(done) => Some(done.turn.id.as_str()),
             ServerNotification::Error(error) if !error.will_retry => Some(error.turn_id.as_str()),
             _ => None,
         };
-        if let Some(owner) = terminal_owner
+        if self.turn_lifecycle.agent_turn_running
+            && let Some(owner) = terminal_owner
             && self.last_turn_id().is_some_and(|id| id != owner)
         {
             if let ServerNotification::Error(error) = &notification
@@ -22,6 +23,15 @@ impl ChatWidget {
                 self.handle_app_server_steer_rejected_error(info);
             } else {
                 self.retire_questions(Some(owner));
+                if let ServerNotification::Error(error) = notification
+                    && error.error.codex_error_info
+                        != Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation)
+                {
+                    // A failed operation can report a diagnostic without owning the active exec or its stream.
+                    self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+                        history_cell::new_error_event(error.error.message),
+                    )));
+                }
             }
             return;
         }

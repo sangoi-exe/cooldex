@@ -83,9 +83,48 @@ async fn question_turn_end_retains_open_drafts_and_ignores_stale_completion() {
 }
 
 #[tokio::test]
+async fn compact_refusal_with_fresh_id_after_completion_restores_input_and_reports_error() {
+    let (mut chat, mut history, mut ops) = make_chatwidget_manual(None).await;
+    let id = ThreadId::new();
+    chat.thread_id = Some(id);
+    handle_turn_started(&mut chat, "completed");
+    handle_turn_completed(&mut chat, "completed", None);
+    chat.dispatch_command(SlashCommand::Compact);
+    assert!(
+        std::iter::from_fn(|| history.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::CodexOp(Op::Compact)))
+    );
+    assert!(chat.is_user_turn_pending_or_running());
+    assert!(chat.bottom_pane.status_indicator_visible());
+    chat.handle_server_notification(
+        ServerNotification::Error(ErrorNotification {
+            thread_id: id.to_string(),
+            turn_id: "compact-submission".into(),
+            will_retry: false,
+            error: AppServerTurnError {
+                message: "Cannot compact this conversation".into(),
+                codex_error_info: Some(CodexErrorInfo::BadRequest),
+                additional_details: None,
+                misalignment: None,
+            },
+        }),
+        None,
+    );
+    assert!(!chat.is_user_turn_pending_or_running());
+    assert!(!chat.bottom_pane.status_indicator_visible());
+    assert!(drain_insert_history(&mut history).iter().any(|lines| {
+        lines_to_single_string(lines).contains("Cannot compact this conversation")
+    }));
+    chat.apply_external_edit("continue".into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert!(matches!(ops.try_recv(), Ok(Op::UserTurn { .. })));
+    assert!(chat.queued_user_message_texts().is_empty());
+}
+
+#[tokio::test]
 async fn stale_snapshot_completion_and_errors_leave_the_active_question_and_queue_alone() {
     for replay in [Some(ReplayKind::ThreadSnapshot), None] {
-        let (mut chat, _rx, mut ops) = make_chatwidget_manual(None).await;
+        let (mut chat, mut history, mut ops) = make_chatwidget_manual(None).await;
         let id = ThreadId::new();
         chat.thread_id = Some(id);
         chat.handle_server_notification(
@@ -123,6 +162,11 @@ async fn stale_snapshot_completion_and_errors_leave_the_active_question_and_queu
             assert_eq!(chat.queued_user_message_texts(), vec!["queued"]);
             assert!(ops.try_recv().is_err());
         }
+        assert!(
+            drain_insert_history(&mut history)
+                .iter()
+                .any(|lines| lines_to_single_string(lines).contains("Previous turn failed"))
+        );
         handle_error(&mut chat, "Current turn failed", None);
         assert_eq!(chat.bottom_pane.question_editor().live_count(), 0);
         assert!(matches!(ops.try_recv().unwrap(), Op::UserTurn { .. }));

@@ -3,6 +3,7 @@
 use super::ServerNotification;
 use super::ThreadBufferedEvent;
 use super::ThreadEventStore;
+use super::TurnStatus;
 use std::borrow::Cow;
 
 // Keep merged text finite so continued streaming still reaches bounded replay eviction.
@@ -59,17 +60,32 @@ impl ThreadEventStore {
                 break;
             };
             match removed {
-                ThreadBufferedEvent::Notification(notification) => {
-                    if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref() {
+                ThreadBufferedEvent::Notification(notification) => match *notification {
+                    ServerNotification::AgentMessageDelta(delta) => {
                         self.buffered_agent_message_delta_bytes = self
                             .buffered_agent_message_delta_bytes
                             .saturating_sub(delta.delta.len());
-                    } else if let ServerNotification::TurnStarted(started) = *notification
-                        && self.active_turn_id() == Some(&started.turn.id)
+                    }
+                    ServerNotification::TurnStarted(started)
+                        if self.active_turn_id() == Some(&started.turn.id) =>
                     {
                         self.evicted_active_turn = Some(Box::new(started.turn));
                     }
-                }
+                    ServerNotification::TurnCompleted(done)
+                        if done.turn.status != TurnStatus::InProgress =>
+                    {
+                        // Merge-safety anchor: once the terminal leaves the buffer, the original header must not reclaim a newer turn's replay. Keep its loaded items and paging boundary.
+                        if let Some(header) = self.turns.iter_mut().find(|turn| {
+                            turn.id == done.turn.id && turn.status == TurnStatus::InProgress
+                        }) {
+                            header.status = done.turn.status;
+                            header.error = done.turn.error;
+                            header.completed_at = done.turn.completed_at;
+                            header.duration_ms = done.turn.duration_ms;
+                        }
+                    }
+                    _ => {}
+                },
                 ThreadBufferedEvent::Request(request) => self
                     .pending_interactive_replay
                     .note_evicted_server_request(request.as_ref()),

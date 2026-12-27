@@ -545,7 +545,10 @@ impl App {
         self.abort_thread_event_listener(thread_id);
         self.thread_event_channels.remove(&thread_id);
         self.agents_overview.activity.remove(&thread_id);
-        self.side_threads.remove(&thread_id);
+        // Merge-safety anchor: switching roots from a side can also park its editor in overview state.
+        if self.side_threads.remove(&thread_id).is_some() {
+            self.agents_overview.input_states.remove(&thread_id);
+        }
         self.agent_navigation.remove(thread_id);
         if self.active_thread_id == Some(thread_id) {
             self.clear_active_thread().await;

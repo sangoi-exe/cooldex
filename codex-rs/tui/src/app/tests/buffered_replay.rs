@@ -852,6 +852,57 @@ async fn pending_precaution_blocks_input_only_when_latest_before_paging() {
 }
 
 #[tokio::test]
+async fn evicted_completion_keeps_loaded_history_without_restarting_the_old_turn() {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    let old = test_turn(
+        "old",
+        TurnStatus::InProgress,
+        vec![ThreadItemPayload::UserMessage {
+            id: "prompt".into(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "Original prompt".into(),
+                text_elements: vec![],
+            }],
+        }],
+    );
+    let mut store = ThreadEventStore::new_with_session(
+        /*capacity*/ 1,
+        test_thread_session(id, app.config.cwd.to_path_buf()),
+        vec![old],
+    );
+    store.push_notification(turn_completed_notification(
+        id,
+        "old",
+        TurnStatus::Completed,
+    ));
+    store.push_notification(turn_started_notification(id, "new"));
+    let ServerNotification::ItemCompleted(answer) = completed(&id.to_string()) else {
+        unreachable!();
+    };
+    store.push_notification(ServerNotification::TurnCompleted(
+        TurnCompletedNotification {
+            thread_id: id.to_string(),
+            turn: test_turn("new", TurnStatus::Completed, vec![answer.item.payload]),
+        },
+    ));
+    assert_eq!(store.buffer.len(), 1);
+    app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ true);
+    assert!(!app.chat_widget.is_user_turn_pending_or_running());
+    let text = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.display_lines(80)))
+            }
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(text.matches("Original prompt").count(), 1, "{text}");
+    assert_eq!(text.matches("Final answer").count(), 1, "{text}");
+}
+
+#[tokio::test]
 async fn misalignment_replay_blocks_when_turn_start_was_evicted() {
     let thread_id = ThreadId::new();
     let error = AppServerTurnError {
@@ -896,13 +947,27 @@ async fn misalignment_replay_blocks_when_turn_start_was_evicted() {
             }),
         ),
     ] {
-        for saw_start in [false, true] {
+        for (saw_start, old_running) in [(false, false), (true, false), (true, true)] {
+            let mut initial = stored_turn.clone();
+            if old_running {
+                if initial.status != TurnStatus::Completed {
+                    continue;
+                }
+                initial.status = TurnStatus::InProgress;
+            }
             let mut app = make_test_app().await;
             let mut store = ThreadEventStore::new_with_session(
                 /*capacity*/ 1,
                 test_thread_session(thread_id, app.config.cwd.to_path_buf()),
-                vec![stored_turn.clone()],
+                vec![initial],
             );
+            if old_running {
+                store.push_notification(turn_completed_notification(
+                    thread_id,
+                    "old-turn",
+                    TurnStatus::Completed,
+                ));
+            }
             if saw_start {
                 store.push_notification(turn_started_notification(thread_id, "new-turn"));
             }

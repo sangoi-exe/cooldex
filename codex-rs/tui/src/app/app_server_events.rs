@@ -508,10 +508,12 @@ impl App {
                 let background_voice = self.background_voice.as_ref().is_some_and(|owner| {
                     owner.thread_id() == Some(thread_id) && owner.realtime_conversation_is_running()
                 });
-                if self.primary_thread_id.is_none()
-                    && !self.pending_startup_thread_start
-                    && !background_voice
-                {
+                // Merge-safety anchor: a retained side can close in the overview. Its shutdown never belongs to the next primary session.
+                let closing_side = matches!(notification, ServerNotification::ThreadClosed(_))
+                    && self.side_threads.contains_key(&thread_id);
+                let awaiting_primary =
+                    self.primary_thread_id.is_none() && !background_voice && !closing_side;
+                if awaiting_primary && !self.pending_startup_thread_start {
                     return;
                 }
                 let untracked_thread =
@@ -523,7 +525,7 @@ impl App {
                 {
                     return;
                 }
-                let result = if self.primary_thread_id.is_none() && !background_voice {
+                let result = if awaiting_primary {
                     self.enqueue_primary_thread_notification(notification).await
                 } else {
                     self.enqueue_thread_notification(thread_id, notification)

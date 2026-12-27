@@ -176,6 +176,10 @@ impl ChatWidget {
             self.transcript.last_status_copy_targets = None;
         }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
+            // Merge-safety anchor: only a consumed live bare command owns cleanup. Raw inline arguments and queued commands do not own the editable draft.
+            if source == SlashCommandDispatchSource::Live && !cmd.requires_dispatch_validation() {
+                self.bottom_pane.drain_pending_submission_state();
+            }
             return;
         }
         if self.slash_command_blocked_by_active_task(cmd, source) {
@@ -1370,9 +1374,6 @@ impl ChatWidget {
             "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
             cmd.command()
         ));
-        if !cmd.requires_dispatch_validation() {
-            self.bottom_pane.drain_pending_submission_state();
-        }
         false
     }
 }

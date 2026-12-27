@@ -14,6 +14,80 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
+async fn side_rejected_inline_rename_preserves_rich_draft_through_undo_and_redo() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(None).await;
+    chat.set_side_conversation_active(true);
+    let mention = MentionBinding {
+        sigil: '$',
+        mention: "file".into(),
+        path: "/skills/file/SKILL.md".into(),
+    };
+    chat.bottom_pane.set_composer_text_with_mention_bindings(
+        "/rename $file ".into(),
+        Vec::new(),
+        Vec::new(),
+        vec![mention.clone()],
+        crate::bottom_pane::ShellPrefixHandling::Interpret,
+    );
+    chat.set_remote_image_urls(vec!["https://example.com/remote.png".into()]);
+    chat.handle_paste("x".repeat(1500));
+    let before_image = chat.bottom_pane.composer_text();
+    let path = PathBuf::from("rename.png");
+    chat.bottom_pane.attach_image(path.clone());
+    let draft = chat.bottom_pane.composer_draft_snapshot();
+    assert_eq!(draft.local_images[0].path, path);
+    assert_eq!(draft.local_images[0].placeholder, "[Image #2]");
+    assert_eq!(draft.mention_bindings, vec![mention]);
+    assert_eq!(draft.pending_pastes.len(), 1);
+
+    chat.handle_key_event(KeyCode::Enter.into());
+    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    assert!(events.iter().any(|event| matches!(event, AppEvent::InsertHistoryCell(cell)
+        if lines_to_single_string(&cell.display_lines(80)).contains("'/rename' is unavailable in side conversations"))));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AppEvent::CodexOp(Op::SetThreadName { .. })))
+    );
+    assert!(op_rx.try_recv().is_err());
+
+    let assert_draft = |chat: &ChatWidget| {
+        let current = chat.bottom_pane.composer_draft_snapshot();
+        assert_eq!(current.text, draft.text);
+        assert_eq!(current.cursor, draft.cursor);
+        assert_eq!(current.text_elements, draft.text_elements);
+        assert_eq!(chat.bottom_pane.composer_local_images(), draft.local_images);
+        assert_eq!(current.remote_image_urls, draft.remote_image_urls);
+        assert_eq!(current.mention_bindings, draft.mention_bindings);
+        assert_eq!(current.pending_pastes, draft.pending_pastes);
+    };
+    assert_draft(&chat);
+    chat.handle_key_event(KeyCode::F(7).into());
+    assert_eq!(chat.bottom_pane.composer_text(), before_image);
+    assert!(chat.bottom_pane.composer_local_images().is_empty());
+    chat.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+    assert_draft(&chat);
+}
+
+#[tokio::test]
+async fn side_rejected_bare_command_clears_only_its_own_attachments() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
+    chat.set_side_conversation_active(true);
+    chat.handle_paste("/new".into());
+    let images = vec!["https://example.com/remote.png".to_string()];
+    chat.set_remote_image_urls(images.clone());
+    chat.handle_key_event(KeyCode::Esc.into());
+    let _ = chat.submit_queued_slash_prompt(UserMessage::from("/new").into());
+    assert!(drain_insert_history(&mut rx).iter().any(|cell| {
+        lines_to_single_string(cell).contains("'/new' is unavailable in side conversations")
+    }));
+    assert_eq!(chat.remote_image_urls(), images);
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+    assert!(chat.remote_image_urls().is_empty());
+}
+
+#[tokio::test]
 async fn inline_rename_keeps_rejected_paste_editable_until_consumed() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
     chat.handle_paste("/rename ".into());

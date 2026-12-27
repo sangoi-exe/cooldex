@@ -616,7 +616,7 @@ fn question_notification(thread_id: ThreadId, id: &str) -> ServerNotification {
     ))
 }
 
-fn type_question_answer(app: &mut App, thread_id: ThreadId) {
+pub(super) fn type_question_answer(app: &mut App, thread_id: ThreadId) {
     app.chat_widget
         .handle_server_notification(question_notification(thread_id, "source-question"), None);
     app.chat_widget
@@ -777,8 +777,99 @@ async fn replay_does_not_release_a_newer_turn_queue_on_late_completion() {
 }
 
 #[tokio::test]
+async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Result<()> {
+    for (parked, terminal) in [(true, true), (true, false), (false, true)] {
+        let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+        let id = create_history_rollout(&app.config, "Saved conversation")?;
+        let (mut server, requests, proxy) =
+            Box::pin(start_recording_app_server(&app.config, None, None)).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        app.app_server_target = AppServerTarget::InstanceChild;
+        app.enqueue_primary_thread_session(
+            test_thread_session(id, app.config.cwd.to_path_buf()),
+            Vec::new(),
+        )
+        .await?;
+        type_question_answer(&mut app, id);
+        app.chat_widget
+            .handle_server_notification(question_notification(id, "blank"), None);
+        let countdown_sample = std::time::Instant::now() + Duration::from_secs(15);
+        app.ensure_thread_channel(id).mark_replay_only();
+        if parked {
+            let side = ThreadId::new();
+            app.thread_event_channels.insert(
+                side,
+                ThreadEventChannel::new_with_session(
+                    THREAD_EVENT_CHANNEL_CAPACITY,
+                    test_thread_session(side, app.config.cwd.to_path_buf()),
+                    Vec::new(),
+                ),
+            );
+            app.side_threads.insert(side, SideThreadState::new(id));
+            Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+            assert_eq!(app.current_displayed_thread_id(), Some(side));
+        }
+        if terminal {
+            app.enqueue_thread_notification(
+                id,
+                turn_completed_notification(id, "source-turn", TurnStatus::Interrupted),
+            )
+            .await?;
+        }
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(id));
+        let channel = &app.thread_event_channels[&id];
+        assert_eq!(channel.attachment(), ThreadEventAttachment::Live);
+        assert!(
+            channel
+                .store
+                .lock()
+                .await
+                .turns
+                .iter()
+                .all(|turn| turn.id != "source-turn")
+        );
+        let summary = render_bottom_popup(&app.chat_widget, 80);
+        let mut editor = crate::bottom_pane::AsyncQuestions::new(
+            app.app_event_tx.clone(),
+            /*has_input_focus*/ true,
+            /*enhanced_keys_supported*/ true,
+            /*disable_paste_burst*/ true,
+            app.keymap.clone(),
+        );
+        editor.restore(
+            app.chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .questions
+                .unwrap(),
+        );
+        if terminal {
+            assert!(summary.contains("1 answer draft"), "{summary}");
+            assert_eq!(editor.live_count(), 0);
+            assert_eq!(editor.unanswered_count(), 1);
+            assert_eq!(editor.countdown(countdown_sample), None);
+        } else {
+            assert!(summary.contains("2 questions"), "{summary}");
+            assert_eq!(editor.live_count(), 2);
+            assert!(editor.countdown(countdown_sample).is_some());
+        }
+        app.chat_widget
+            .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert!(render_bottom_popup(&app.chat_widget, 80).contains("Original answer"));
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(recorded_params(&requests, "turn/start").is_empty());
+        assert!(recorded_params(&requests, "turn/steer").is_empty());
+        server.shutdown().await?;
+        proxy.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn removal_discards_channel_answers_without_discarding_the_main_draft() -> Result<()> {
-    let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let parent = server.start_thread(&app.config).await?;
@@ -867,7 +958,14 @@ async fn removal_discards_channel_answers_without_discarding_the_main_draft() ->
     .await;
     assert_eq!(app.chat_widget.capture_thread_input_state(), Some(visible));
     assert!(
-        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::CodexOp(Op::UserTurn { .. })
+                | AppEvent::SubmitThreadOp {
+                    op: Op::UserTurn { .. },
+                    ..
+                }
+        ))
     );
     server.shutdown().await?;
     Ok(())

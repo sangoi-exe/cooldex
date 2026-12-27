@@ -498,9 +498,17 @@ impl App {
         self.agents_overview.activity.remove(&thread_id);
         let recap_progress =
             if live_attached && let Some(channel) = self.thread_event_channels.remove(&thread_id) {
-                let store = channel.store.lock().await;
-                if let Some(input) = store.input_state.clone() {
+                let mut store = channel.store.lock().await;
+                if let Some(input) = store.input_state.take() {
                     self.agents_overview.input_states.insert(thread_id, input);
+                }
+                // Merge-safety anchor: a bounded resume can omit a terminal still known to the outgoing replay channel.
+                if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
+                    ThreadEventStore::settle_refreshed_questions(
+                        &turns,
+                        store.buffer.iter(),
+                        Some(input),
+                    );
                 }
                 store.recap_progress()
             } else {
@@ -658,7 +666,10 @@ impl App {
             }
             self.active_thread_rx = Some(receiver);
         }
-        self.store_active_thread_receiver().await;
+        // Same-thread retries parked their input before attachment. A second capture would overwrite settled answers.
+        if previous_thread_id != Some(thread_id) {
+            self.store_active_thread_receiver().await;
+        }
         self.active_thread_id = None;
         let Some((receiver, mut snapshot)) = self.activate_thread_for_replay(thread_id).await
         else {
