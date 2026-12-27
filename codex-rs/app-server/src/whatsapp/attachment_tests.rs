@@ -246,15 +246,18 @@ async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -
     let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
     registry.turn_lifecycle_contributor(gate.clone());
     registry.turn_input_contributor(prepared.clone());
+    // A wildcard in the directory name makes the sandbox scan unrelated private directories in /tmp.
+    let directory = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let pattern = format!("{}/*.denied", directory.path().display());
     let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
     let test = core_test_support::test_codex::test_codex()
         .with_extensions(Arc::new(registry.build()))
-        .with_config(|config| {
+        .with_config(move |config| {
             let mut policy = FileSystemSandboxPolicy::default();
             policy.entries.push(FileSystemSandboxEntry {
-                path: FileSystemPath::GlobPattern {
-                    pattern: "/tmp/codex-whatsapp-*/*.denied".into(),
-                },
+                path: FileSystemPath::GlobPattern { pattern },
                 access: FileSystemAccessMode::Deny,
                 missing_path_behavior: None,
             });
@@ -275,6 +278,7 @@ async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -
         .codex
         .thread_extension_data()
         .get_or_init(Documents::default);
+    documents.0.lock().unwrap().directory = Some(directory);
     let config_manager =
         ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
     let admission = TurnAdmission::default();
