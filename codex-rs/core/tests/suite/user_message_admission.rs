@@ -24,6 +24,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::AdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind;
+use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
@@ -39,12 +40,14 @@ use core_test_support::responses::ev_response_created;
 use core_test_support::responses::start_mock_server;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -89,6 +92,36 @@ fn photo_request() -> TurnInputRequest {
     })
 }
 
+fn block_refused_prompt(home: &Path) {
+    let script = home.join("block.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+if json.load(sys.stdin)["prompt"].startswith("refused "):
+    print(json.dumps({"decision":"block", "reason":"blocked prompt"}))
+"#,
+    )
+    .unwrap();
+    let hooks = serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
+        "type": "command", "command": format!("python3 {}", script.display())
+    }]}]}});
+    std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+}
+
+fn refused_document(cwd: &Path) -> Result<(TurnInputRequest, UserMessageAttachment)> {
+    let path = cwd.join("document.txt");
+    std::fs::write(&path, "notes")?;
+    Ok((
+        persisted_user_input_request(
+            &format!("refused document caption\nDocument: {}", path.display()),
+            "document-id",
+        ),
+        UserMessageAttachment::LocalDocument(path),
+    ))
+}
+
+const RECOVERY_TURN: &str = "recovering-turn";
+
 #[derive(Default)]
 struct RecoveryStartup {
     entered: Notify,
@@ -102,28 +135,22 @@ impl TurnLifecycleContributor for RecoveryStartup {
 
     fn on_turn_start<'a>(
         &'a self,
-        _: codex_extension_api::TurnStartInput<'a>,
+        input: codex_extension_api::TurnStartInput<'a>,
     ) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
-            self.entered.notify_one();
-            self.release.notified().await;
+            if input.turn_id == RECOVERY_TURN {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
         })
     }
 }
 
-#[tokio::test]
-async fn refused_photo_during_startup_preserves_empty_input_recovery() -> Result<()> {
-    let server = start_mock_server().await;
-    let requests = responses::mount_sse_once(&server, responses::sse_completed("recovered")).await;
-    let startup = Arc::new(RecoveryStartup::default());
-    let mut registry = ExtensionRegistryBuilder::new();
-    registry.turn_lifecycle_contributor(startup.clone());
-    let test = text_only_codex()
-        .with_extensions(Arc::new(registry.build()))
-        .build_with_auto_env(&server)
-        .await?;
-    let thread = &test.codex;
-    let turn_id = "recovering-turn".to_string();
+async fn hold_recovery(
+    thread: &codex_core::CodexThread,
+    startup: &RecoveryStartup,
+) -> Result<String> {
+    let turn_id = RECOVERY_TURN.to_string();
     let submission = thread
         .recover_turn_if_idle(RecoverTurnRequest {
             turn_id: turn_id.clone(),
@@ -140,6 +167,77 @@ async fn refused_photo_during_startup_preserves_empty_input_recovery() -> Result
         }
     );
     timeout(Duration::from_secs(5), startup.entered.notified()).await?;
+    Ok(turn_id)
+}
+
+#[tokio::test]
+async fn blocked_document_during_startup_preserves_recovery_and_notified_input() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("recovered")).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    let test = test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_pre_build_hook(block_refused_prompt)
+        .with_config(core_test_support::hooks::trust_discovered_hooks)
+        .build(&server)
+        .await?;
+    let thread = &test.codex;
+    let turn_id = hold_recovery(thread, &startup).await?;
+    assert!(
+        thread
+            .inject_if_running(vec![responses::user_message_item("notified context")])
+            .await
+            .is_ok()
+    );
+    let (request, attachment) = refused_document(test.cwd_path())?;
+    let routing = timeout(
+        Duration::from_secs(5),
+        thread.submit_user_input_for_recording(
+            request,
+            TurnInputMode::Steer {
+                expected_turn_id: turn_id,
+            },
+            Some(attachment),
+        ),
+    )
+    .await;
+    startup.release.notify_one();
+    let UserMessageRouting::Pending(receipt) = routing?.expect("eligible document") else {
+        panic!("expected recording waiter");
+    };
+    assert!(matches!(
+        timeout(Duration::from_secs(10), receipt).await?,
+        Err(UserMessageAdmissionError::RejectedByHook)
+    ));
+    wait_for_successful_turn(thread).await;
+    let request = requests.single_request();
+    assert_eq!(
+        request
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| text.as_str() == "notified context")
+            .count(),
+        1
+    );
+    assert!(!request.body_contains_text("refused document caption"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_photo_during_startup_preserves_empty_input_recovery() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("recovered")).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    let test = text_only_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let turn_id = hold_recovery(thread, &startup).await?;
     let routing = timeout(
         Duration::from_secs(5),
         thread.submit_user_input_for_recording(
@@ -229,31 +327,130 @@ impl TurnLifecycleContributor for FirstCompletion {
     }
 }
 
-#[test_case(false; "capability_refused_photo")]
-#[test_case(true; "hook_blocked_document")]
-#[tokio::test]
-async fn refused_idle_opener_preserves_deferred_mail(block_by_hook: bool) -> Result<()> {
-    let server = start_mock_server().await;
-    let answer = |id, text| {
-        responses::sse(vec![
-            ev_response_created(id),
-            responses::ev_assistant_message(id, text),
-            ev_completed(id),
-        ])
+async fn queue_deferred_update(thread: &codex_core::CodexThread) -> Result<()> {
+    thread
+        .submit(Op::InterAgentCommunication {
+            communication: InterAgentCommunication::new(
+                AgentPath::try_from("/root/worker").unwrap(),
+                AgentPath::root(),
+                Vec::new(),
+                "deferred update".into(),
+                /*trigger_turn*/ false,
+            ),
+            start_options: Default::default(),
+        })
+        .await?;
+    // Fence the mailbox operation before admitting the next prompt.
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    Ok(())
+}
+
+async fn refuse_idle_opener(
+    thread: &codex_core::CodexThread,
+    request: TurnInputRequest,
+    attachment: Option<UserMessageAttachment>,
+) -> Result<UserMessageAdmissionError> {
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(request, TurnInputMode::StartIfIdle, attachment)
+        .await
+        .expect("route idle opener")
+    else {
+        panic!("expected an idle recording waiter");
     };
-    let requests = responses::mount_sse_sequence(
-        &server,
-        vec![
-            answer("first", "Original answer"),
-            responses::sse(vec![
-                ev_response_created("next"),
-                responses::ev_reasoning_item("reading", &["Reading the prompt"], &[]),
-                ev_completed("next"),
-            ]),
-            answer("delivery", "Received mail"),
-        ],
-    )
+    let refusal = timeout(Duration::from_secs(10), receipt)
+        .await?
+        .expect_err("the opener must not be recorded");
+    wait_for_event_match(thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_)).then_some(())
+    })
     .await;
+    ThreadIdle::wait(thread).await;
+    Ok(refusal)
+}
+
+fn deferred_delivery_responses() -> Vec<String> {
+    vec![
+        responses::sse(vec![
+            ev_response_created("next"),
+            responses::ev_reasoning_item("reading", &["Reading the prompt"], &[]),
+            ev_completed("next"),
+        ]),
+        responses::sse(vec![
+            ev_response_created("delivery"),
+            responses::ev_assistant_message("delivery", "Received mail"),
+            ev_completed("delivery"),
+        ]),
+    ]
+}
+
+async fn assert_deferred_delivery(
+    test: &TestCodex,
+    requests: &responses::ResponseMock,
+    prior: usize,
+) -> Result<()> {
+    assert_eq!(requests.requests().len(), prior);
+    let StartIfIdleSubmission::Started { turn_id, .. } = test
+        .codex
+        .start_turn_if_idle(persisted_user_input_request("next prompt", "next-id"))
+        .await?
+    else {
+        panic!("deferred mail must not reserve a turn before the next prompt");
+    };
+    wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(done) => {
+            assert_eq!(done.turn_id, turn_id);
+            assert!(done.error.is_none());
+            assert_eq!(done.last_agent_message.as_deref(), Some("Received mail"));
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let requests = requests.requests();
+    let [prompt, delivery] = &requests[prior..] else {
+        panic!("expected only next prompt and deferred delivery");
+    };
+    assert!(prompt.body_contains_text("next prompt"));
+    assert!(prompt.inputs_of_type("agent_message").is_empty());
+    let messages = delivery.inputs_of_type("agent_message");
+    let [message] = messages.as_slice() else {
+        panic!("expected one deferred message, got {messages:?}");
+    };
+    assert_eq!(message["author"], "/root/worker");
+    assert_eq!(
+        message["content"],
+        serde_json::json!([{"type":"input_text","text":"deferred update"}])
+    );
+    for request in [prompt, delivery] {
+        assert!(!request.body_contains_text("refused photo caption"));
+        assert!(!request.body_contains_text("refused document caption"));
+        assert!(!request.body_contains_text("refused ordinary text"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdleOpener {
+    Photo,
+    Document,
+    Text,
+}
+
+#[test_case(IdleOpener::Photo; "capability_refused_photo")]
+#[test_case(IdleOpener::Document; "hook_blocked_document")]
+#[test_case(IdleOpener::Text; "hook_blocked_text")]
+#[tokio::test]
+async fn refused_idle_opener_preserves_deferred_mail(opener: IdleOpener) -> Result<()> {
+    let server = start_mock_server().await;
+    let mut answers = vec![responses::sse(vec![
+        ev_response_created("first"),
+        responses::ev_assistant_message("first", "Original answer"),
+        ev_completed("first"),
+    ])];
+    answers.extend(deferred_delivery_responses());
+    let requests = responses::mount_sse_sequence(&server, answers).await;
     let (release, held) = oneshot::channel();
     let completion = Arc::new(FirstCompletion {
         entered: Notify::new(),
@@ -270,23 +467,9 @@ async fn refused_idle_opener_preserves_deferred_mail(block_by_hook: bool) -> Res
                 .disable(Feature::WakeOnAgentMessages)
                 .unwrap();
         });
-    if block_by_hook {
+    if opener != IdleOpener::Photo {
         builder = builder
-            .with_pre_build_hook(|home| {
-                let script = home.join("block.py");
-                std::fs::write(
-                    &script,
-                    r#"import json, sys
-if json.load(sys.stdin)["prompt"].startswith("refused document caption"):
-    print(json.dumps({"decision":"block", "reason":"blocked document"}))
-"#,
-                )
-                .unwrap();
-                let hooks = serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
-                    "type": "command", "command": format!("python3 {}", script.display())
-                }]}]}});
-                std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
-            })
+            .with_pre_build_hook(block_refused_prompt)
             .with_config(core_test_support::hooks::trust_discovered_hooks);
     }
     let test = builder.build(&server).await?;
@@ -296,84 +479,113 @@ if json.load(sys.stdin)["prompt"].startswith("refused document caption"):
         .await?;
     // Queue mail after the first answer is settled but before the turn completes.
     timeout(Duration::from_secs(10), completion.entered.notified()).await?;
-    thread
-        .submit(Op::InterAgentCommunication {
-            communication: InterAgentCommunication::new(
-                AgentPath::try_from("/root/worker").unwrap(),
-                AgentPath::root(),
-                Vec::new(),
-                "deferred update".into(),
-                /*trigger_turn*/ false,
-            ),
-            start_options: Default::default(),
-        })
-        .await?;
-    thread
-        .update_thread_settings(ThreadSettingsOverrides::default())
-        .await?;
+    queue_deferred_update(thread).await?;
     release.send(()).expect("first completion is paused");
     wait_for_successful_turn(thread).await;
     ThreadIdle::wait(thread).await;
     assert_eq!(requests.requests().len(), 1);
 
-    let (request, attachment) = if block_by_hook {
-        let path = test.cwd_path().join("document.txt");
-        std::fs::write(&path, "notes")?;
-        (
-            persisted_user_input_request(
-                &format!("refused document caption\nDocument: {}", path.display()),
-                "document-id",
-            ),
-            UserMessageAttachment::LocalDocument(path),
-        )
-    } else {
-        (photo_request(), UserMessageAttachment::Image)
+    let (request, attachment) = match opener {
+        IdleOpener::Document => {
+            let (request, attachment) = refused_document(test.cwd_path())?;
+            (request, Some(attachment))
+        }
+        IdleOpener::Photo => (photo_request(), Some(UserMessageAttachment::Image)),
+        IdleOpener::Text => (
+            persisted_user_input_request("refused ordinary text", "text-id"),
+            None,
+        ),
     };
-    let UserMessageRouting::Pending(receipt) = thread
-        .submit_user_input_for_recording(request, TurnInputMode::StartIfIdle, Some(attachment))
-        .await
-        .expect("route idle opener")
-    else {
-        panic!("expected an idle recording waiter");
-    };
-    let refusal = timeout(Duration::from_secs(10), receipt).await?;
-    if block_by_hook {
-        assert!(matches!(
-            refusal,
-            Err(UserMessageAdmissionError::RejectedByHook)
-        ));
+    let refusal = refuse_idle_opener(thread, request, attachment).await?;
+    if opener == IdleOpener::Photo {
+        assert!(matches!(refusal, UserMessageAdmissionError::Admission(_)));
     } else {
-        assert!(matches!(
-            refusal,
-            Err(UserMessageAdmissionError::Admission(_))
-        ));
+        assert!(matches!(refusal, UserMessageAdmissionError::RejectedByHook));
     }
+    assert_deferred_delivery(&test, &requests, /*prior*/ 1).await
+}
+
+#[tokio::test]
+async fn stopping_session_start_preserves_prequeued_mail_and_refuses_document() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_sequence(&server, deferred_delivery_responses()).await;
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_pre_build_hook(|home| {
+            let script = home.join("stop_startup.py");
+            std::fs::write(
+                &script,
+                r#"import json, sys
+from pathlib import Path
+source = json.load(sys.stdin)["source"]
+Path(__file__).with_name("stopped").write_text(source)
+print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
+"#,
+            )
+            .unwrap();
+            let hooks = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+                "type": "command", "command": format!("python3 {}", script.display())
+            }]}]}});
+            std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+        })
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .unwrap();
+            core_test_support::hooks::trust_discovered_hooks(config);
+        })
+        .build(&server)
+        .await?;
+    let thread = &test.codex;
+    queue_deferred_update(thread).await?;
+    let (request, attachment) = refused_document(test.cwd_path())?;
+    assert!(matches!(
+        refuse_idle_opener(thread, request, Some(attachment)).await?,
+        UserMessageAdmissionError::TaskEndedBeforePersistence
+    ));
+    assert_eq!(
+        std::fs::read_to_string(test.codex_home_path().join("stopped"))?,
+        "startup"
+    );
+    assert_deferred_delivery(&test, &requests, /*prior*/ 0).await
+}
+
+#[tokio::test]
+async fn refused_photo_does_not_release_interrupted_root_mail_with_wakes_enabled() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_sequence(&server, deferred_delivery_responses()).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = text_only_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::WakeOnAgentMessages)
+                .unwrap();
+        })
+        .build(&server)
+        .await?;
+    let thread = &test.codex;
+    hold_recovery(thread, &startup).await?;
+    thread.submit(Op::Interrupt).await?;
     wait_for_event_match(thread, |event| {
-        matches!(event, EventMsg::TurnComplete(_)).then_some(())
+        matches!(event, EventMsg::TurnAborted(_)).then_some(())
     })
     .await;
-    ThreadIdle::wait(thread).await;
-    assert_eq!(requests.requests().len(), 1);
-
-    test.submit_text_turn("next prompt").await?;
-    let requests = requests.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[1].body_contains_text("next prompt"));
-    assert!(requests[1].inputs_of_type("agent_message").is_empty());
-    let messages = requests[2].inputs_of_type("agent_message");
-    let [message] = messages.as_slice() else {
-        panic!("expected one deferred message, got {messages:?}");
-    };
-    assert_eq!(message["author"], "/root/worker");
-    assert_eq!(
-        message["content"],
-        serde_json::json!([{"type":"input_text","text":"deferred update"}])
-    );
-    for request in &requests[1..] {
-        assert!(!request.body_contains_text("refused photo caption"));
-        assert!(!request.body_contains_text("refused document caption"));
-    }
-    Ok(())
+    queue_deferred_update(thread).await?;
+    assert_eq!(thread.agent_status().await, AgentStatus::Interrupted);
+    assert!(matches!(
+        refuse_idle_opener(thread, photo_request(), Some(UserMessageAttachment::Image)).await?,
+        UserMessageAdmissionError::Admission(_)
+    ));
+    assert_eq!(thread.agent_status().await, AgentStatus::Interrupted);
+    assert_deferred_delivery(&test, &requests, /*prior*/ 0).await
 }
 
 async fn persisted_user_message_texts(codex: &codex_core::CodexThread) -> Result<Vec<String>> {

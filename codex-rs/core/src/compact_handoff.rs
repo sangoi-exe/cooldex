@@ -40,6 +40,7 @@ pub(crate) const PRE_COMPACT_HANDOFF_INSTRUCTIONS: &str = "Write a concise conti
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreCompactHandoffSettings {
     pub(crate) model_info: Arc<ModelInfo>,
+    pub(crate) undispatched_input_id: Option<ResponseItemId>,
     reasoning_effort: Option<ReasoningEffortConfig>,
     reasoning_summary: ReasoningSummaryConfig,
     service_tier: Option<String>,
@@ -51,6 +52,7 @@ impl PreCompactHandoffSettings {
         let settings = &step_context.settings;
         Self {
             model_info: Arc::clone(&settings.model_info.model),
+            undispatched_input_id: step_context.turn.undispatched_input_id(),
             reasoning_effort: settings.reasoning_effort().cloned(),
             reasoning_summary: settings.reasoning_summary,
             service_tier: settings.service_tier.clone(),
@@ -101,7 +103,7 @@ impl PreCompactHandoffSource {
 
     pub(crate) async fn is_current_for(&self, sess: &Session) -> CodexResult<bool> {
         let current = sess
-            .snapshot_pre_compact_handoff_input(&self.settings.model_info)
+            .snapshot_pre_compact_handoff_input(&self.settings)
             .await?;
         // The captured source, including existing goals, must remain an unchanged prefix; only native host-annotated goal updates may have been appended meanwhile.
         Ok(self.base_instructions == current.base_instructions
@@ -111,8 +113,14 @@ impl PreCompactHandoffSource {
                 .all(|item| crate::context::UserGoalUpdate::message_text(item).is_some()))
     }
 
-    fn synthesis_prompt(&self) -> Prompt {
-        let mut input = self.input.clone();
+    fn synthesis_prompt(&self) -> CodexResult<Prompt> {
+        // Merge-safety anchor: compare the entire admitted source, but synthesize only the recovered prefix.
+        let mut input = if let Some(id) = &self.settings.undispatched_input_id {
+            let end = crate::compact::undispatched_input_index(self.input.iter(), id)?;
+            self.input[..end].to_vec()
+        } else {
+            self.input.clone()
+        };
         input.push(ResponseItem::Message {
             encrypted_content: None,
             status: None,
@@ -124,7 +132,7 @@ impl PreCompactHandoffSource {
             phase: None,
             internal_chat_message_metadata_passthrough: None,
         });
-        Prompt {
+        Ok(Prompt {
             input,
             tools: Arc::default(),
             parallel_tool_calls: false,
@@ -134,7 +142,7 @@ impl PreCompactHandoffSource {
             max_output_tokens: None,
             cyber_access_program: self.settings.cyber_access_program,
             request_dispatched: None,
-        }
+        })
     }
 }
 
@@ -181,6 +189,10 @@ pub(crate) struct PreparedPreCompactHandoff {
 }
 
 impl PreparedPreCompactHandoff {
+    pub(crate) fn undispatched_input_id(&self) -> Option<&ResponseItemId> {
+        self.source.settings.undispatched_input_id.as_ref()
+    }
+
     pub(crate) fn source(&self) -> &PreCompactHandoffSource {
         &self.source
     }
@@ -214,9 +226,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
         return Err(CodexErr::TurnAborted);
     }
     let settings = PreCompactHandoffSettings::from_step_context(step_context);
-    let snapshot = sess
-        .snapshot_pre_compact_handoff_input(&settings.model_info)
-        .await?;
+    let snapshot = sess.snapshot_pre_compact_handoff_input(&settings).await?;
     let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
     let recovery_instructions = step_context
         .turn
@@ -236,7 +246,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
         });
     }
 
-    let prompt = source.synthesis_prompt();
+    let prompt = source.synthesis_prompt()?;
     let responses_metadata = sess
         .responses_metadata(step_context, CodexResponsesRequestKind::PreCompactHandoff)
         .await;

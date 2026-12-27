@@ -765,6 +765,7 @@ pub(crate) async fn record_pending_input(
     pending_input: TurnInput,
     additional_contexts: Vec<codex_hooks::HookContext>,
     persist_context: PersistContext,
+    on_user_recorded: impl FnOnce(codex_protocol::ResponseItemId),
 ) {
     match pending_input {
         TurnInput::UserInput {
@@ -778,15 +779,18 @@ pub(crate) async fn record_pending_input(
                 && let Some(target) = sess.pending_user_message_admissions.target(client_id)
             {
                 let active = sess.active_turn.lock().await;
-                sess.record_user_prompt_and_emit_turn_item(
-                    turn_context.as_ref(),
-                    model_info,
-                    content.as_slice(),
-                    Some(client_id.to_owned()),
-                    metadata,
-                    persist_context,
-                )
-                .await;
+                let id = sess
+                    .record_user_prompt_and_emit_turn_item(
+                        turn_context.as_ref(),
+                        model_info,
+                        content.as_slice(),
+                        Some(client_id.to_owned()),
+                        metadata,
+                        persist_context,
+                    )
+                    .await;
+                // Merge-safety anchor: publish the actual history boundary before releasing a recording receipt.
+                on_user_recorded(id);
                 if matches!(target, AdmissionTarget::Recorded(_)) {
                     // The live thread already references the attachment, including on
                     // ephemeral turns. A later rollout failure must not delete its file.
@@ -813,15 +817,17 @@ pub(crate) async fn record_pending_input(
                     .settle(client_id, result);
                 return;
             }
-            sess.record_user_prompt_and_emit_turn_item(
-                turn_context.as_ref(),
-                model_info,
-                content.as_slice(),
-                client_id,
-                metadata,
-                persist_context,
-            )
-            .await;
+            let id = sess
+                .record_user_prompt_and_emit_turn_item(
+                    turn_context.as_ref(),
+                    model_info,
+                    content.as_slice(),
+                    client_id,
+                    metadata,
+                    persist_context,
+                )
+                .await;
+            on_user_recorded(id);
         }
         TurnInput::ResponseItem(item) => {
             sess.record_annotated_conversation_items(turn_context, model_info, vec![item])

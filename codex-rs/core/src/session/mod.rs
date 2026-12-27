@@ -27,6 +27,7 @@ use crate::attestation::AttestationProvider;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreCompactHandoffInputSnapshot;
+use crate::compact_handoff::PreCompactHandoffSettings;
 use crate::compact_handoff::PreparedPreCompactHandoff;
 use crate::config::ManagedFeatures;
 use crate::context::BaseInstructionsFragment;
@@ -1341,9 +1342,15 @@ pub(crate) fn pre_compact_handoff_input_snapshot_from_parts(
     mut input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
     recovery_packet: Option<(PostCompactRecoveryIdentity, RecoveryProjection)>,
+    undispatched_input_id: Option<&ResponseItemId>,
 ) -> Result<PreCompactHandoffInputSnapshot, PostCompactRecoveryFailureClass> {
     if let Some((identity, packet)) = recovery_packet {
-        post_compact_recovery::insert_post_compact_recovery_packet(&mut input, &identity, packet)?;
+        post_compact_recovery::insert_post_compact_recovery_packet(
+            &mut input,
+            &identity,
+            packet,
+            undispatched_input_id,
+        )?;
     }
     // Merge-safety anchor: hidden handoff synthesis preserves the history-owned base declaration without sending a second top-level copy.
     let base_instructions = if input
@@ -1712,7 +1719,7 @@ impl Session {
     // overlays the current reminder and any cached directive without recall loading or state mutation.
     pub(crate) async fn snapshot_pre_compact_handoff_input(
         &self,
-        model_info: &ModelInfo,
+        settings: &PreCompactHandoffSettings,
     ) -> CodexResult<PreCompactHandoffInputSnapshot> {
         let (history, base_instructions, recovery_packet) = {
             let state = self.state.lock().await;
@@ -1733,16 +1740,21 @@ impl Session {
         };
         let input = history
             .for_prompt(
-                &model_info.input_modalities,
+                &settings.model_info.input_modalities,
                 self.services.image_store.as_ref(),
             )
             .await;
-        pre_compact_handoff_input_snapshot_from_parts(input, base_instructions, recovery_packet)
-            .map_err(|failure| {
-                CodexErr::Fatal(format!(
-                    "post-compact recovery overlay could not be placed: {failure}"
-                ))
-            })
+        pre_compact_handoff_input_snapshot_from_parts(
+            input,
+            base_instructions,
+            recovery_packet,
+            settings.undispatched_input_id.as_ref(),
+        )
+        .map_err(|failure| {
+            CodexErr::Fatal(format!(
+                "post-compact recovery overlay could not be placed: {failure}"
+            ))
+        })
     }
 
     // Merges connector IDs into the session-level explicit connector selection.
@@ -5388,7 +5400,7 @@ impl Session {
         let retained_client_items =
             crate::compact_remote_v2::truncate_retained_messages_for_remote_compaction(
                 history
-                    .annotated_items()
+                    .compaction_prefix(prepared_handoff.undispatched_input_id())?
                     .iter()
                     .filter(|item| {
                         (self.enabled(Feature::RetainClientToolOutputs)
@@ -5850,7 +5862,7 @@ impl Session {
         client_id: Option<String>,
         metadata: UserInputMetadata,
         persist_context: PersistContext,
-    ) {
+    ) -> ResponseItemId {
         // Persist the user message to history, but emit the turn item from `UserInput` so
         // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
         // those spans, and `record_response_item_and_emit_turn_item` would drop them.
@@ -5893,6 +5905,14 @@ impl Session {
             &prepared_items,
             &user_image_content_indices,
         );
+        // Merge-safety anchor: bind undispatched media to the prepared history message, not its UI turn item.
+        let recorded_id = prepared_items
+            .iter()
+            .find_map(|envelope| match &envelope.item {
+                ResponseItem::Message { role, id, .. } if role == "user" => id.clone(),
+                _ => None,
+            })
+            .expect("prepared user message has a stable history ID");
         self.record_prepared_conversation_items(
             turn_context,
             model_info,
@@ -5905,6 +5925,7 @@ impl Session {
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed(turn_context, turn_item).await;
         self.ensure_rollout_materialized(persist_context).await;
+        recorded_id
     }
 
     pub(crate) async fn notify_stream_error(

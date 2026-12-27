@@ -431,6 +431,7 @@ async fn schedule_startup_prewarm_inner(
                     &mut history,
                     &identity,
                     projection,
+                    /*undispatched_input_id*/ None,
                 )
                 .map_err(|failure| {
                     CodexErr::Fatal(format!(

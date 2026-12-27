@@ -59,9 +59,8 @@ enum TurnPhase {
 ///   model request for that turn.
 /// - After a terminal answer is recorded, even an empty one, we switch to
 ///   `NextTurn` to leave late child mail queued instead of extending the answer.
-/// - If the same task later gets explicit same-turn work again (a steered user
-///   prompt or a tool call after an untagged preamble), we reopen `CurrentTurn`
-///   so that pending child mail is drained into that follow-up request.
+/// - Provisional steers remain eligible for inspection without changing this
+///   phase. Accepted work reopens delivery when the next request drains them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum MailboxDeliveryPhase {
     /// Incoming mailbox messages can still be consumed by the current turn.
@@ -435,7 +434,10 @@ impl TurnState {
     }
 
     pub(crate) fn accepts_mailbox_delivery_for_current_turn(&self) -> bool {
+        // Merge-safety anchor: rejection must expose the original response boundary,
+        // not turn a provisional steer into a lasting change of mail eligibility.
         self.mailbox_delivery_phase == MailboxDeliveryPhase::CurrentTurn
+            || self.pending_input.has_same_turn_work()
     }
 
     pub(crate) fn set_mailbox_delivery_phase(&mut self, phase: MailboxDeliveryPhase) {

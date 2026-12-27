@@ -43,6 +43,7 @@ use codex_context_fragments::truncate_annotated_text;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_http_client::RetryAfter;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ResponseUsageMetadata;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -68,6 +69,20 @@ use tracing::error;
 pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+
+// Merge-safety anchor: only the prefix before the first undispatched message may be summarized.
+pub(crate) fn undispatched_input_index<'a>(
+    items: impl Iterator<Item = &'a ResponseItem>,
+    id: &ResponseItemId,
+) -> CodexResult<usize> {
+    let mut matches = items.enumerate().filter(|(_, item)| item.id() == Some(id));
+    match (matches.next(), matches.next()) {
+        (Some((index, _)), None) => Ok(index),
+        _ => Err(CodexErr::Fatal(
+            "undispatched input has no unique compaction boundary".into(),
+        )),
+    }
+}
 
 // Merge-safety anchor: transient foreground phases share the canonical item identity, and clearing an abandoned phase never fabricates a durable item lifecycle.
 /// The canonical item and transient visibility for one foreground compaction attempt.
@@ -420,7 +435,10 @@ async fn run_compact_task_inner_impl(
         .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
 
-    let frozen_history = sess.clone_history().await;
+    let frozen_history = sess
+        .clone_history()
+        .await
+        .into_compaction_prefix(prepared_handoff.undispatched_input_id())?;
     let mut history = frozen_history.clone();
     history.record_items(
         &[initial_input_for_turn.into()],

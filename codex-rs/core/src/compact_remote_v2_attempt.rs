@@ -23,6 +23,7 @@ use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_history::CodexHarnessMetadata;
+use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
@@ -43,7 +44,11 @@ pub(super) struct RemoteCompactV2Attempt {
 
 // Merge-safety anchor: only the foreground attempt carries its operation's transient progress to the admitted request.
 pub(super) enum RemoteCompactV2AttemptInput<'a> {
-    Foreground(&'a mut ModelClientSession, &'a mut CompactionProgress),
+    Foreground(
+        &'a mut ModelClientSession,
+        &'a mut CompactionProgress,
+        Option<&'a ResponseItemId>,
+    ),
     Background(BackgroundCompactionInput),
 }
 
@@ -81,9 +86,17 @@ pub(super) async fn run_remote_compact_v2_attempt(
         transport,
         captured_window,
     ) = match input {
-        RemoteCompactV2AttemptInput::Foreground(client_session, progress) => {
+        RemoteCompactV2AttemptInput::Foreground(
+            client_session,
+            progress,
+            undispatched_input_id,
+        ) => {
             let model_info = turn_context.model_info();
-            let mut history = sess.clone_history().await;
+            // Merge-safety anchor: exclude unsent media before even a text-only previous model trims or normalizes the prompt.
+            let mut history = sess
+                .clone_history()
+                .await
+                .into_compaction_prefix(undispatched_input_id)?;
             let tools_in_history = step_context.settings.model_info.use_responses_lite
                 && history
                     .raw_items()

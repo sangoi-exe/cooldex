@@ -62,6 +62,12 @@ impl From<CompactedHistoryMetadata> for CompactedHistoryInstallation<'_> {
     }
 }
 
+fn append_live_suffix(items: &mut Vec<ResponseItemEnvelope>, suffix: &[ResponseItemEnvelope]) {
+    items.extend(suffix.iter().cloned().filter_map(|mut envelope| {
+        UserInstructions::retain_other_parts(&mut envelope.item).then_some(envelope)
+    }));
+}
+
 impl Session {
     #[cfg(test)]
     pub(crate) async fn replace_compacted_history<'a>(
@@ -129,6 +135,15 @@ impl Session {
                 metadata,
                 prepared_handoff,
             } => {
+                let state = self.state.lock().await;
+                // Merge-safety anchor: carry the raw unsent suffix once, before goal deduplication and checkpoint identity.
+                if let Some(id) = prepared_handoff
+                    .as_ref()
+                    .and_then(PreparedPreCompactHandoff::undispatched_input_id)
+                {
+                    let start = compact::undispatched_input_index(state.history.raw_items(), id)?;
+                    append_live_suffix(&mut items, &state.history.annotated_items()[start..]);
+                }
                 // Merge-safety anchor: only goals in the frozen handoff source are consumed; host goal updates accepted during preparation must survive ordinary replacement history.
                 let input_goal_ids = prepared_handoff
                     .as_ref()
@@ -138,7 +153,6 @@ impl Session {
                 let replacement_goal_ids = crate::context::UserGoalUpdate::message_ids(
                     items.iter().map(|envelope| &envelope.item),
                 );
-                let state = self.state.lock().await;
                 items.extend(
                     state
                         .history
@@ -179,6 +193,12 @@ impl Session {
                     return Ok(false);
                 }
                 let suffix = &state.history.annotated_items()[prefix.len..];
+                if let Some(id) = prepared_handoff.undispatched_input_id() {
+                    compact::undispatched_input_index(
+                        suffix.iter().map(|envelope| &envelope.item),
+                        id,
+                    )?;
+                }
                 if suffix.iter().any(|envelope| {
                     crate::compact_retained_tool_outputs::is_retained_tool_output(envelope)
                         || compact::is_real_user_or_agent_message(&envelope.item)
@@ -194,9 +214,7 @@ impl Session {
                     0..0,
                     prefix_context.into_iter().map(ResponseItemEnvelope::new),
                 );
-                items.extend(suffix.iter().cloned().filter_map(|mut envelope| {
-                    UserInstructions::retain_other_parts(&mut envelope.item).then_some(envelope)
-                }));
+                append_live_suffix(&mut items, suffix);
                 // The suffix advances every other section through the live checkpoint.
                 if let Some(checkpoint) = state.history.world_state_checkpoint() {
                     world_state_baseline = WorldStateSnapshot::from(&checkpoint.state)

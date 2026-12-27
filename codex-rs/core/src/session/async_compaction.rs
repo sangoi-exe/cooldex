@@ -66,7 +66,9 @@ pub(super) async fn maybe_start(
     if matches!(phase, CompactionPhase::PreTurn) && turn_state.is_none() {
         return;
     }
+    // Merge-safety anchor: an older speculative prefix may be adopted, but a new capture must not cover undispatched input.
     if !enabled(turn_context)
+        || turn_context.undispatched_input_id().is_some()
         || token_status.token_limit_reached
         || (matches!(phase, CompactionPhase::PostTurn)
             && token_status.turn_end_compaction_threshold_reached)

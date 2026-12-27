@@ -16,6 +16,7 @@ use codex_file_system::EnvironmentAccess;
 use codex_mcp::McpBinding;
 use codex_otel::SessionTelemetry;
 use codex_plugin::ExecutorPluginHookSource;
+use codex_protocol::ResponseItemId;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::protocol::TurnContextItem;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,7 @@ pub(crate) struct StepSelection {
 // Only a successful HTTP open or WebSocket create write retires this recording's marker.
 pub(super) struct RecordedAttachment {
     pub(super) selection: StepSelection,
+    pub(super) first_input_id: ResponseItemId,
     pub(super) dispatched: Arc<OnceLock<()>>,
 }
 
@@ -40,6 +42,11 @@ impl TurnContext {
         self.extension_data
             .get::<RecordedAttachment>()
             .filter(|attachment| attachment.dispatched.get().is_none())
+    }
+
+    pub(crate) fn undispatched_input_id(&self) -> Option<ResponseItemId> {
+        self.pending_attachment()
+            .map(|attachment| attachment.first_input_id.clone())
     }
 }
 

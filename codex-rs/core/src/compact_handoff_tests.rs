@@ -120,7 +120,7 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
     let settings = PreCompactHandoffSettings::from_step_context(&step_context);
     let source = PreCompactHandoffSource::from_snapshot(
         session
-            .snapshot_pre_compact_handoff_input(&settings.model_info)
+            .snapshot_pre_compact_handoff_input(&settings)
             .await
             .expect("snapshot"),
         settings,
@@ -198,6 +198,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
             provenance: None,
         },
         recovery_packet,
+        /*undispatched_input_id*/ None,
     )
     .expect("snapshot with cached recovery overlay");
     let boundary_index = snapshot
@@ -239,6 +240,7 @@ fn history_owned_base_instructions_are_not_duplicated_in_handoff_prompt() {
             provenance: None,
         },
         None,
+        /*undispatched_input_id*/ None,
     )
     .expect("history-owned declaration should remain model-visible");
 
@@ -270,6 +272,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
         state
             .projection_snapshot()
             .expect("missing packet must remain a pure read"),
+        /*undispatched_input_id*/ None,
     )
     .expect("missing cached packet must not fail snapshot");
     assert!(!snapshot.input.iter().any(|item| {
@@ -318,6 +321,7 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
                 provenance: None,
             },
             state.projection_snapshot().unwrap(),
+            /*undispatched_input_id*/ None,
         )
         .unwrap()
         .input
@@ -387,6 +391,89 @@ fn handoff_outcomes_expose_content_free_persisted_preparation() {
 }
 
 #[tokio::test]
+async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_input() {
+    let (_, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let unsent = ResponseItemId::from_server("unsent".to_string());
+    settings.undispatched_input_id = Some(unsent.clone());
+    let identity = PostCompactRecoveryIdentity {
+        compaction_window_id: "budget-window".to_string(),
+        boundary_item_id: "later-steer".to_string(),
+    };
+    let caption = message(Some(unsent.clone()), "user", "unsent caption");
+    let steer = message(
+        Some(ResponseItemId::from_server(
+            identity.boundary_item_id.clone(),
+        )),
+        "user",
+        "later direction",
+    );
+    for note in [None, Some("ongoing work")] {
+        let packet = PostCompactRecoveryContext::new(
+            &identity.compaction_window_id,
+            &identity.boundary_item_id,
+            "resume at checkpoint",
+            note,
+        )
+        .unwrap();
+        let state = PostCompactRecoveryRuntimeState::pending_with_packet(identity.clone(), packet);
+        let snapshot = pre_compact_handoff_input_snapshot_from_parts(
+            vec![caption.clone(), steer.clone()],
+            BaseInstructions::default(),
+            state.projection_snapshot().unwrap(),
+            Some(&unsent),
+        )
+        .unwrap();
+        assert!(
+            matches!(&snapshot.input[0], ResponseItem::Message { role, .. } if role == "developer")
+        );
+        let live_start = if note.is_some() {
+            assert!(
+                matches!(&snapshot.input[1], ResponseItem::Message { role, content, .. } if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }] if text.contains("ongoing work")))
+            );
+            2
+        } else {
+            1
+        };
+        assert_eq!(
+            &snapshot.input[live_start..],
+            &[caption.clone(), steer.clone()]
+        );
+        let source = PreCompactHandoffSource::from_snapshot(snapshot, settings.clone());
+        let prompt = source.synthesis_prompt().unwrap();
+        assert_eq!(prompt.input.len(), live_start + 1);
+        assert_eq!(&prompt.input[..live_start], &source.input[..live_start]);
+        assert!(!prompt.input.contains(&caption));
+        assert!(!prompt.input.contains(&steer));
+    }
+}
+
+#[tokio::test]
+async fn handoff_validates_changes_to_excluded_unsent_input() {
+    let (session, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let id = ResponseItemId::from_server("admitted".to_string());
+    settings.undispatched_input_id = Some(id.clone());
+    let original = message(Some(id.clone()), "user", "original caption");
+    session.replace_history(vec![original.clone()], None).await;
+    let source = PreCompactHandoffSource::from_snapshot(
+        session
+            .snapshot_pre_compact_handoff_input(&settings)
+            .await
+            .unwrap(),
+        settings,
+    );
+    assert!(source.is_current_for(&session).await.unwrap());
+    assert!(!source.synthesis_prompt().unwrap().input.contains(&original));
+    session
+        .replace_history(vec![message(Some(id), "user", "changed caption")], None)
+        .await;
+    assert!(!source.is_current_for(&session).await.unwrap());
+}
+
+#[tokio::test]
 async fn synthesis_prompt_is_tool_free_without_output_token_limit_and_uses_frozen_settings() {
     let (session, mut turn_context) = make_session_and_context().await;
     turn_context.cyber_access_program = Some(CyberAccessProgram::DaybreakBlue);
@@ -396,12 +483,12 @@ async fn synthesis_prompt_is_tool_free_without_output_token_limit_and_uses_froze
     let settings = PreCompactHandoffSettings::from_step_context(&step_context);
     let source = PreCompactHandoffSource::from_snapshot(
         session
-            .snapshot_pre_compact_handoff_input(&settings.model_info)
+            .snapshot_pre_compact_handoff_input(&settings)
             .await
             .expect("snapshot"),
         settings.clone(),
     );
-    let prompt = source.synthesis_prompt();
+    let prompt = source.synthesis_prompt().expect("synthesis prompt");
 
     assert!(prompt.tools.is_empty());
     assert!(!prompt.parallel_tool_calls);
@@ -706,7 +793,7 @@ async fn stale_prepared_source_rejects_installation_before_replacement() {
     let settings = PreCompactHandoffSettings::from_step_context(&step_context);
     let source = PreCompactHandoffSource::from_snapshot(
         session
-            .snapshot_pre_compact_handoff_input(&settings.model_info)
+            .snapshot_pre_compact_handoff_input(&settings)
             .await
             .expect("snapshot prepared source"),
         settings,

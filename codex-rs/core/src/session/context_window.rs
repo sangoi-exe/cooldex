@@ -61,12 +61,14 @@ pub(crate) async fn context_window_token_status(
     sess: &Session,
     turn_context: &TurnContext,
 ) -> ContextWindowTokenStatus {
-    context_window_token_status_with_config(
-        sess,
-        turn_context.config.as_ref(),
-        turn_context.model_info().as_ref(),
-    )
-    .await
+    // Merge-safety anchor: a skipped attachment attempt still belongs to its
+    // selected model, even after the active turn's initial model has changed.
+    let pending = turn_context.pending_attachment();
+    let model = pending.as_ref().map_or(turn_context.model_info(), |item| {
+        &item.selection.settings.model_info
+    });
+    context_window_token_status_with_config(sess, turn_context.config.as_ref(), model.as_ref())
+        .await
 }
 
 async fn context_window_token_status_with_config(
@@ -101,9 +103,7 @@ async fn context_window_token_status_with_config(
         };
 
     // The model's full context window is a hard cap, independent of the auto-compaction scope.
-    let full_context_window_limit = model_info.resolved_context_window().map(|context_window| {
-        context_window.saturating_mul(model_info.effective_context_window_percent) / 100
-    });
+    let full_context_window_limit = model_info.usable_context_window();
 
     // Report remaining tokens against the base (unbuffered) window, capped by the full context.
     let base_window_tokens_remaining = [

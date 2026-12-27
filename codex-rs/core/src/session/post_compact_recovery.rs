@@ -45,8 +45,12 @@ impl Session {
                 .map_err(blocked_error)?;
             drop(state);
             if let Some((identity, projection)) = projection
-                && let Err(failure) =
-                    insert_post_compact_recovery_packet(input, &identity, projection)
+                && let Err(failure) = insert_post_compact_recovery_packet(
+                    input,
+                    &identity,
+                    projection,
+                    turn_context.undispatched_input_id().as_ref(),
+                )
             {
                 return Err(self.block_post_compact_recovery(failure).await);
             }
@@ -93,6 +97,7 @@ impl Session {
             input,
             &identity,
             RecoveryProjection::Pending(packet),
+            turn_context.undispatched_input_id().as_ref(),
         ) {
             Ok(()) => Ok(Some(identity)),
             Err(failure) => Err(self.block_post_compact_recovery(failure).await),
@@ -197,6 +202,7 @@ pub(super) fn insert_post_compact_recovery_packet(
     input: &mut Vec<ResponseItem>,
     identity: &PostCompactRecoveryIdentity,
     projection: RecoveryProjection,
+    undispatched_input_id: Option<&ResponseItemId>,
 ) -> Result<(), PostCompactRecoveryFailureClass> {
     let mut boundary_index = None;
     for (index, item) in input.iter().enumerate() {
@@ -229,6 +235,12 @@ pub(super) fn insert_post_compact_recovery_packet(
             boundary_index + 1
         }
     };
+    // Merge-safety anchor: the durable proof still identifies the last installed item, even when a budget rollover or missing note leaves no summary landmark.
+    if let Some(id) = undispatched_input_id {
+        let index = crate::compact::undispatched_input_index(input.iter(), id)
+            .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
+        insertion_index = insertion_index.min(index);
+    }
     let (directive, reminder) = match projection {
         RecoveryProjection::Pending(packet) => {
             let reminder = packet.handoff().cloned();

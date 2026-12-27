@@ -167,7 +167,7 @@ async fn build_and_install_compaction(
             )),
         )
     } else {
-        // Merge-safety anchor: switching models retries the same foreground compaction.
+        // Merge-safety anchor: switching models retries the same foreground compaction with the same frozen unsent boundary.
         // Reconsider WebSocket fallback once, never on the selected-model retry.
         let client_session = match client_session {
             Some(session) => session,
@@ -177,13 +177,18 @@ async fn build_and_install_compaction(
             }
         };
         client_session.begin_foreground_request();
+        let undispatched_input_id = prepared_handoff.undispatched_input_id();
         let attempt = run_remote_compact_v2_attempt(
             sess,
             step_context,
             &compaction_trace,
             compaction_metadata,
             analytics_details,
-            RemoteCompactV2AttemptInput::Foreground(client_session, progress),
+            RemoteCompactV2AttemptInput::Foreground(
+                client_session,
+                progress,
+                undispatched_input_id,
+            ),
         );
         let attempt =
             wait_for_compaction_request(compaction_metadata.phase(), cancellation_token, attempt)
@@ -210,7 +215,11 @@ async fn build_and_install_compaction(
                     &fallback_compaction_trace,
                     compaction_metadata,
                     analytics_details,
-                    RemoteCompactV2AttemptInput::Foreground(client_session, progress),
+                    RemoteCompactV2AttemptInput::Foreground(
+                        client_session,
+                        progress,
+                        undispatched_input_id,
+                    ),
                 );
                 let fallback_result = wait_for_compaction_request(
                     compaction_metadata.phase(),

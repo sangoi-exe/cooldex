@@ -177,8 +177,13 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
     let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
         .expect("recovery packet");
 
-    insert_post_compact_recovery_packet(&mut input, &identity, RecoveryProjection::Pending(packet))
-        .expect("place recovery before the complete native batch");
+    insert_post_compact_recovery_packet(
+        &mut input,
+        &identity,
+        RecoveryProjection::Pending(packet),
+        None,
+    )
+    .expect("place recovery before the complete native batch");
 
     assert!(matches!(
         &input[0],
@@ -218,7 +223,7 @@ fn applied_reminder_preserves_media_annotations_and_nonhuman_context() {
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
     assert_eq!(input.len(), 3);
     assert_eq!(input[1], checkpoint);
     let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
@@ -250,7 +255,7 @@ fn budget_reminder_precedes_late_goals_without_assuming_a_covered_range() {
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
     assert_eq!(input.len(), 3);
     assert_eq!(input[0], original);
     assert_eq!(input[2], goal);
@@ -318,7 +323,7 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
     let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
     assert_eq!(parts.len(), 11);
     let text = |index: usize| parts[index].content().clone().into_text().unwrap();
@@ -365,6 +370,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         &mut standalone_input,
         &identity,
         RecoveryProjection::Pending(standalone_packet),
+        /*undispatched_input_id*/ None,
     )
     .expect("place recovery after the standalone output");
 
@@ -390,6 +396,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         &mut server_input,
         &identity,
         RecoveryProjection::Pending(server_packet),
+        /*undispatched_input_id*/ None,
     )
     .expect("place recovery after the server output");
 

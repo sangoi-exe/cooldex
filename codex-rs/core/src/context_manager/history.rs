@@ -679,6 +679,30 @@ impl ContextManager {
         &self.items
     }
 
+    // Merge-safety anchor: retention and provider preparation cut the same raw history before the first unsent message.
+    pub(crate) fn compaction_prefix(
+        &self,
+        undispatched_input_id: Option<&codex_protocol::ResponseItemId>,
+    ) -> codex_protocol::error::Result<&[ResponseItemEnvelope]> {
+        let Some(id) = undispatched_input_id else {
+            return Ok(self.annotated_items());
+        };
+        let end = crate::compact::undispatched_input_index(self.raw_items(), id)?;
+        Ok(&self.items[..end])
+    }
+
+    /// Restrict a private compaction snapshot before trimming or modality normalization.
+    pub(crate) fn into_compaction_prefix(
+        mut self,
+        undispatched_input_id: Option<&codex_protocol::ResponseItemId>,
+    ) -> codex_protocol::error::Result<Self> {
+        if undispatched_input_id.is_some() {
+            self.items = Arc::new(self.compaction_prefix(undispatched_input_id)?.to_vec());
+            self.reset_last_usage_boundary();
+        }
+        Ok(self)
+    }
+
     /// Returns annotated history items and consumes the snapshot.
     pub(crate) fn into_annotated_items(self) -> Vec<ResponseItemEnvelope> {
         Arc::unwrap_or_clone(self.into_shared_annotated_items())

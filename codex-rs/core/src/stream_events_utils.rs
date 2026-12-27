@@ -200,6 +200,8 @@ pub(crate) type InFlightFuture<'f> =
 #[derive(Default)]
 pub(crate) struct OutputItemResult {
     pub last_agent_message: Option<String>,
+    /// An explicitly final assistant item counts even when its text is empty.
+    pub retained_final: bool,
     pub needs_follow_up: bool,
     pub tool_future: Option<InFlightFuture<'static>>,
 }
@@ -395,7 +397,11 @@ pub(crate) async fn handle_output_item_done(
             )
             .await;
 
-            output.last_agent_message = finalized_facts.and_then(|facts| facts.last_agent_message);
+            // Merge-safety anchor: use the same post-contributor boundary for mail and human preemption.
+            if let Some(facts) = finalized_facts {
+                output.retained_final = facts.defers_mailbox_delivery_to_next_turn;
+                output.last_agent_message = facts.last_agent_message;
+            }
         }
         // The tool request should be answered directly (or was denied); push that response into the transcript.
         Err(FunctionCallError::RespondToModel(message)) => {

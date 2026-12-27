@@ -10,6 +10,9 @@ use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::TurnStartOptions;
+use codex_core::UserMessageAdmissionError;
+use codex_core::UserMessageAttachment;
+use codex_core::UserMessageRouting;
 use codex_core::config::CurrentTimeReminderConfig;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::sleep::SleepItem;
@@ -39,6 +42,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::turn_input::CyberAccessProgram;
+use codex_protocol::turn_input::TurnInputMode;
 use codex_protocol::user_input::UserInput;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
@@ -58,6 +62,7 @@ use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::StreamingSseServer;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
@@ -1885,6 +1890,239 @@ async fn injected_response_item_reopens_turn_after_final_answer() {
     );
 
     server.shutdown().await;
+}
+
+fn refusal_at_response_boundary(hold_post_request: bool) -> TestCodexBuilder {
+    test_codex()
+        .with_pre_build_hook(move |home| {
+            let script = home.join("boundary.py");
+            std::fs::write(
+                &script,
+                r#"import json, sys, time
+from pathlib import Path
+home = Path(__file__).parent
+event = json.load(sys.stdin)
+kind = event["hook_event_name"]
+if kind == "UserPromptSubmit" and event["prompt"].startswith("refused document: "):
+    print(json.dumps({"decision": "block", "reason": "blocked by test"}))
+elif kind == "PostModelRequest" and not (home / "release").exists():
+    assert event["status"] == "completed"
+    (home / "completed").touch()
+    while not (home / "release").exists():
+        time.sleep(0.01)
+elif kind == "Stop":
+    with (home / "stops").open("a") as log:
+        print(json.dumps(event.get("last_assistant_message")), file=log)
+"#,
+            )
+            .expect("write boundary hook");
+            let handler = json!([{"hooks": [{
+                "type": "command", "command": format!("python3 \"{}\"", script.display()), "async": false
+            }]}]);
+            let mut hooks = json!({"UserPromptSubmit": handler, "Stop": handler});
+            if hold_post_request {
+                hooks["PostModelRequest"] = handler;
+            }
+            std::fs::write(home.join("hooks.json"), json!({"hooks": hooks}).to_string())
+                .expect("install boundary hook");
+        })
+        .with_config(core_test_support::hooks::trust_discovered_hooks)
+}
+
+async fn route_blocked_document(test: &TestCodex) -> anyhow::Result<UserMessageRouting<'_>> {
+    let path = test.cwd_path().join("notes.txt");
+    std::fs::write(&path, "notes")?;
+    let request = TurnInputRequest::new(TurnInput::UserInput {
+        client_id: Some("refused-document".into()),
+        content: vec![UserInput::Text {
+            text: format!("refused document: {}", path.display()),
+            text_elements: Vec::new(),
+        }],
+    });
+    let mode = TurnInputMode::Steer {
+        expected_turn_id: test.codex.installed_turn_id().await.expect("active turn"),
+    };
+    Ok(tokio::time::timeout(
+        Duration::from_secs(10),
+        test.codex.submit_user_input_for_recording(
+            request,
+            mode,
+            Some(UserMessageAttachment::LocalDocument(path)),
+        ),
+    )
+    .await?
+    .expect("document must be eligible before the hook"))
+}
+
+async fn assert_hook_refusal(routed: UserMessageRouting<'_>) -> anyhow::Result<()> {
+    let UserMessageRouting::Pending(receipt) = routed else {
+        panic!("document did not reach the active turn");
+    };
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), receipt).await?,
+        Err(UserMessageAdmissionError::RejectedByHook)
+    ));
+    Ok(())
+}
+
+async fn assert_boundary_stop(test: &TestCodex, answer: Option<&str>) -> anyhow::Result<String> {
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        if let EventMsg::UserMessage(message) = event {
+            assert!(!message.message.contains("refused document:"));
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!();
+    };
+    assert!(completed.error.is_none());
+    assert_eq!(completed.last_agent_message.as_deref(), answer);
+    assert_eq!(
+        std::fs::read_to_string(test.codex_home_path().join("stops"))?,
+        format!("{}\n", json!(answer))
+    );
+    Ok(completed.turn_id)
+}
+
+// Merge-safety anchor: a blocked prompt cannot turn a successful Lite final into unfinished work or release its deferred mail.
+#[test_case("original answer"; "visible_final")]
+#[test_case(""; "empty_final")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_steer_during_lite_final_preserves_stop(answer: &str) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let mut added = ev_message_item_added("final", "");
+    added["item"]["phase"] = json!("final_answer");
+    let mut done = ev_message_item_done("final", answer);
+    done["item"]["phase"] = json!("final_answer");
+    let completed = ev_completed_with_tokens("original", /*total_tokens*/ 42);
+    let server = responses::start_websocket_server(vec![vec![
+        vec![ev_response_created("warm"), ev_completed("warm")],
+        vec![
+            ev_response_created("original"),
+            added,
+            ev_output_text_delta(answer),
+            done.clone(),
+        ],
+        vec![
+            json!({"type": "response.interrupt.accepted", "response_id": "original"}),
+            completed.clone(),
+        ],
+    ]])
+    .await;
+    let mut item_gate = server.observe_response_event(&done);
+    let release_completion = server.gate_response_event(&completed);
+    let test = refusal_at_response_boundary(/*hold_post_request*/ false)
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = true)
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::InstantInterrupt)
+                .expect("enable Lite interrupts");
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    submit_user_input(&test.codex, "first prompt").await;
+    wait_for_event(
+        &test.codex,
+        |event| matches!(event, EventMsg::ItemStarted(started) if started.item.id() == "final"),
+    )
+    .await;
+    item_gate.wait_until_reached().await?;
+    let routed = route_blocked_document(&test).await?;
+    tokio::time::timeout(Duration::from_secs(10), item_gate.probe()).await??;
+    assert!(item_gate.release().await?.is_empty());
+    let interrupt = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2))
+        .await?
+        .body_json();
+    assert_eq!(
+        interrupt,
+        json!({"type": "response.interrupt", "response_id": "original", "mode": "discard_partial_items"})
+    );
+    submit_queue_only_agent_mail(&test.codex, "deferred update").await;
+    release_completion
+        .send(())
+        .expect("complete the Lite drain");
+    assert_hook_refusal(routed).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TokenCount(count)
+            if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42))
+    })
+    .await;
+    let turn_id = assert_boundary_stop(&test, (!answer.is_empty()).then_some(answer)).await?;
+    assert_eq!(
+        test.codex
+            .wait_for_input_activity(&turn_id, Duration::from_secs(10))
+            .await,
+        InputWaitOutcome::MailboxActivity
+    );
+    let frames = server.single_connection();
+    assert_eq!(frames.len(), 3, "only warmup, generation and interrupt");
+    assert_eq!(frames[0].body_json()["generate"], false);
+    let generation = frames[1].body_json();
+    assert_eq!(generation["type"], "response.create");
+    assert!(!generation.to_string().contains("refused document:"));
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case(false; "mail_only")]
+#[test_case(true; "mail_and_blocked_document")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reasoning_completion_delivers_eligible_mail(block_document: bool) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let responses = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                ev_response_created("first"),
+                ev_reasoning_item("thinking", &["Reading the request"], &[]),
+                ev_completed("first"),
+            ]),
+            responses::sse(vec![
+                ev_response_created("second"),
+                ev_message_item_done("answer", "received the update"),
+                ev_completed("second"),
+            ]),
+        ],
+    )
+    .await;
+    let test = refusal_at_response_boundary(/*hold_post_request*/ true)
+        .build(&server)
+        .await?;
+    submit_user_input(&test.codex, "first prompt").await;
+    let home = test.codex_home_path();
+    core_test_support::fs_wait::wait_for_path_exists(
+        home.join("completed"),
+        Duration::from_secs(10),
+    )
+    .await?;
+    submit_queue_only_agent_mail(&test.codex, "eligible update").await;
+    let routed = if block_document {
+        Some(route_blocked_document(&test).await?)
+    } else {
+        None
+    };
+    std::fs::write(home.join("release"), "")?;
+    if let Some(routed) = routed {
+        assert_hook_refusal(routed).await?;
+    }
+    assert_boundary_stop(&test, Some("received the update")).await?;
+    let requests = responses.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].inputs_of_type("agent_message").is_empty());
+    let mail = requests[1].inputs_of_type("agent_message");
+    assert_eq!(mail.len(), 1);
+    assert_eq!(
+        mail[0]["content"],
+        json!([{"type": "input_text", "text": "eligible update"}])
+    );
+    assert!(!requests[1].body_contains_text("refused document:"));
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
 }
 
 // Merge-safety anchor: Lite may drain only after the admitted item finishes, and cannot continue from an excluded provider tail.

@@ -220,9 +220,6 @@ pub(crate) async fn run_turn(
             PersistContext::TurnStart,
         )
         .await?;
-        sess.input_queue
-            .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn_context.sub_id)
-            .await;
         return Ok(None);
     }
     let auto_compaction_enabled = sess
@@ -393,7 +390,6 @@ pub(crate) async fn run_turn(
         return Ok(None);
     }
     let mut can_drain_pending_input = input.is_empty();
-    let attachment_opener = attachment_step.is_some();
     if run_hooks_and_record_inputs(
         &sess,
         &turn_context,
@@ -405,14 +401,9 @@ pub(crate) async fn run_turn(
     .await?
     .blocked_only
     {
-        if attachment_opener {
-            sess.input_queue
-                .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn_context.sub_id)
-                .await;
-        }
         return Ok(None);
     }
-    if attachment_opener {
+    if !input.is_empty() {
         sess.input_queue
             .claim_start_mail(&sess.active_turn, &turn_context.sub_id)
             .await;
@@ -480,6 +471,7 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, while a model/tool continuation is pending and no human input is queued.
 
     let mut next_step_context = Some(first_step_context);
+    let mut compacted_input = None;
     loop {
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
@@ -503,11 +495,8 @@ pub(crate) async fn run_turn(
                 None,
             )
             .await?;
-            // An automatic initial prompt can be the only work. Subsequent drains
-            // already have an accepted prompt or an independent reason to sample.
-            if recorded.blocked_only && next_step_context.is_some() && !reopening {
-                break;
-            }
+            // Merge-safety anchor: a first drain with no opener is already admitted
+            // automatic or recovery work. A rejected steer cannot cancel that work.
             recorded.steered_content
         };
 
@@ -597,7 +586,33 @@ pub(crate) async fn run_turn(
         }
         .await;
         match sampling_request_result {
-            Ok((sampling_request_output, notify_messages)) => {
+            Ok(SamplingOutcome::CompactBeforeDispatch(id)) => {
+                // Merge-safety anchor: a smaller consuming model can require a new
+                // window before the first send. Another summary cannot shrink the
+                // same protected suffix if it still exceeds the rebuilt window.
+                if !auto_compaction_enabled || compacted_input.as_ref() == Some(&id) {
+                    return Err(CodexErr::ContextWindowExceeded);
+                }
+                run_auto_compact(
+                    &sess,
+                    Arc::clone(&step_context),
+                    Arc::clone(&step_context),
+                    &mut client_session,
+                    CompactionReason::ContextLimit,
+                    CompactionPhase::MidTurn,
+                    None,
+                    CompactionFallback::Foreground,
+                    &cancellation_token,
+                )
+                .await?;
+                compacted_input = Some(id);
+                if run_pending_session_start_hooks(&sess, &turn_context).await {
+                    return Ok(None);
+                }
+                can_drain_pending_input = true;
+                continue;
+            }
+            Ok(SamplingOutcome::Finished(sampling_request_output, notify_messages)) => {
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
                     last_agent_message: sampling_request_last_agent_message,
@@ -720,6 +735,7 @@ pub(crate) async fn run_turn(
                     .await;
                     match compacted {
                         Ok(true) => {
+                            compacted_input = turn_context.undispatched_input_id();
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
@@ -988,9 +1004,13 @@ async fn prepare_continuation(sess: &Arc<Session>, turn: &Arc<TurnContext>) -> C
                 .restore_approved_batch(retained, hook);
             return Ok(true);
         }
-        sess.input_queue
-            .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn.sub_id)
-            .await;
+        // A refusal does not decide whether the model supplied a terminal answer.
+        // Leave mail with its owner until the next eligible drain or task finish.
+        state
+            .lock()
+            .await
+            .pending_input
+            .restore_queue_only_mail(&mut retained);
         record_unsampled_inputs(sess, turn, (retained, None), PersistContext::Standard).await?;
         // A new steer or notification may have arrived while the prompt hook ran.
     }
@@ -1096,6 +1116,7 @@ async fn run_hooks_and_record_inputs(
     let mut blocked_input = false;
     let mut accepted_user_input = false;
     let mut steered_content = Vec::new();
+    let mut first_input_id = turn_context.undispatched_input_id();
     for input_item in recordable_inputs(input) {
         let input_item = input_item?;
         let admissions = &sess.pending_user_message_admissions;
@@ -1129,22 +1150,18 @@ async fn run_hooks_and_record_inputs(
             } else {
                 persist_context
             };
-            if admissions.is_attachment(&input_item)
-                && let Some(selection) = opener_step
+            let selection = if admissions.is_attachment(&input_item) {
+                opener_step
                     .take()
                     .or_else(|| admissions.take_steer_step(&input_item))
-            {
-                // Publish before record_pending_input releases the receipt. A fresh marker
-                // prevents an older in-flight write from consuming a later attachment.
-                turn_context.extension_data.insert(RecordedAttachment {
-                    selection,
-                    dispatched: Arc::default(),
-                });
-            }
+            } else {
+                None
+            };
             let pending = turn_context.pending_attachment();
-            let recording_model = pending.as_ref().map_or(model_info, |attachment| {
-                &attachment.selection.settings.model_info
-            });
+            let recording_model = selection
+                .as_ref()
+                .or_else(|| pending.as_ref().map(|attachment| &attachment.selection))
+                .map_or(model_info, |step| &step.settings.model_info);
             record_pending_input(
                 sess,
                 turn_context,
@@ -1152,6 +1169,18 @@ async fn run_hooks_and_record_inputs(
                 input_item.into_owned(),
                 hook_outcome.additional_contexts,
                 input_persist_context,
+                |id| {
+                    // Keep earlier unsent siblings with the attachment. Each new
+                    // recording still needs its own transport acknowledgement.
+                    let first = first_input_id.get_or_insert(id);
+                    if let Some(selection) = &selection {
+                        turn_context.extension_data.insert(RecordedAttachment {
+                            selection: selection.clone(),
+                            first_input_id: first.clone(),
+                            dispatched: Arc::default(),
+                        });
+                    }
+                },
             )
             .await;
         }
@@ -1946,6 +1975,11 @@ struct SamplingAttempt {
     acceptance: SamplingAcceptance,
 }
 
+enum SamplingOutcome {
+    Finished(SamplingRequestResult, Vec<String>),
+    CompactBeforeDispatch(codex_protocol::ResponseItemId),
+}
+
 struct SamplingAcceptance {
     input_item_count: usize,
     recovery: Option<PostCompactRecoveryIdentity>,
@@ -2017,7 +2051,7 @@ async fn run_sampling_request(
     client_session: &mut ModelClientSession,
     input: crate::context_manager::ContextManager,
     cancellation_token: CancellationToken,
-) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
+) -> CodexResult<SamplingOutcome> {
     let turn_context = Arc::clone(&step_context.turn);
     let sampling_input = sess
         .input_queue
@@ -2090,12 +2124,30 @@ async fn run_sampling_request(
         } else {
             sess.clone_history().await
         };
+        let pending = turn_context.pending_attachment();
+        let reported_usage = pending.as_ref().map(|_| history.get_total_token_usage());
         let mut attempt = prepare_attempt(history, first_attempt).await?;
         // Merge-safety anchor: a WebSocket stream can exist before response.create
         // is written. A skipped or failed pre-send attempt must keep this selection.
-        attempt.prompt.request_dispatched = turn_context
-            .pending_attachment()
-            .map(|pending| Arc::clone(&pending.dispatched));
+        if let Some(pending) = pending {
+            if let Some(limit) = step_context.settings.model_info.usable_context_window() {
+                // Recovery adds transient items that are not in the history usage.
+                let base =
+                    approx_tokens_from_byte_count(attempt.prompt.base_instructions.text.len());
+                let projected = attempt
+                    .prompt
+                    .input
+                    .iter()
+                    .map(crate::context_manager::estimate_item_token_count)
+                    .fold(i64::try_from(base).unwrap_or(i64::MAX), i64::saturating_add);
+                if projected >= limit || reported_usage.is_some_and(|used| used >= limit) {
+                    return Ok(SamplingOutcome::CompactBeforeDispatch(
+                        pending.first_input_id.clone(),
+                    ));
+                }
+            }
+            attempt.prompt.request_dispatched = Some(Arc::clone(&pending.dispatched));
+        }
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
@@ -2120,7 +2172,7 @@ async fn run_sampling_request(
         .await;
         let err = match sampling_result {
             Ok(output) => {
-                return Ok((output, notify_messages));
+                return Ok(SamplingOutcome::Finished(output, notify_messages));
             }
             Err(err) => match err.details() {
                 // Merge-safety anchor: a fatal recovery-proof failure must reach completion unchanged, not be replaced by cancellation of stream-retry handling.
@@ -2160,7 +2212,7 @@ async fn run_sampling_request(
         }
         retry?;
         if backoff_signal.is_cancelled() || draining_for_mailbox {
-            return Ok((
+            return Ok(SamplingOutcome::Finished(
                 SamplingRequestResult {
                     needs_follow_up: true,
                     last_agent_message: None,
@@ -2790,6 +2842,7 @@ async fn try_run_sampling_request(
     }
     let mut in_flight: FuturesOrdered<InFlightFuture<'static>> = FuturesOrdered::new();
     let mut needs_follow_up = false;
+    let mut retained_final = false;
     let mut last_agent_message: Option<String> = None;
     let mut started_items = StartedItems::new(human_input);
     let mut drain = ResponseDrain::Open;
@@ -2813,11 +2866,11 @@ async fn try_run_sampling_request(
     let receiving_span = trace_span!("receiving_stream");
     let outcome: Result<SamplingRequestResult, SamplingFailure> = loop {
         if drain == ResponseDrain::Open && started_items.is_empty() && human_input.is_cancelled() {
-            needs_follow_up = true;
             // A human steer waits for every admitted action before discarding partial items.
             if !step_context.settings.model_info.use_responses_lite
                 || !drain.request_lite(&mut stream)
             {
+                needs_follow_up = true;
                 drain.stop_mapper(&stream);
             }
         }
@@ -3036,6 +3089,7 @@ async fn try_run_sampling_request(
                 if let Some(agent_message) = output_result.last_agent_message {
                     last_agent_message = Some(agent_message);
                 }
+                retained_final |= output_result.retained_final;
                 needs_follow_up |= output_result.needs_follow_up;
                 // Hosts can keep the current response intact and deliver mail before the next
                 // model request instead of cutting off its remaining tool calls.
@@ -3216,9 +3270,13 @@ async fn try_run_sampling_request(
                 {
                     break Err(failure);
                 }
-                if let Some(false) = end_turn {
-                    needs_follow_up = true;
-                }
+                // Merge-safety anchor: requesting a Lite drain does not supersede an
+                // admitted final. Conditional input still has to survive its hook.
+                needs_follow_up |= end_turn == Some(false)
+                    || (human_input.is_cancelled()
+                        && (interrupted
+                            || started_items.discarded_suffix()
+                            || (drain == ResponseDrain::Lite && !retained_final)));
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
                     last_agent_message,

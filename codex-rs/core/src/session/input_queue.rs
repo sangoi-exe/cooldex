@@ -134,10 +134,16 @@ pub(crate) struct TurnInputQueue {
     /// Only the first surviving prompt needs inspection before deciding to continue.
     approved_prompt: Option<HookRuntimeOutcome>,
     notified_injection: bool,
-    unclaimed_start_mail: usize,
+    unclaimed_start_mail: Option<StartMail>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
     sampling: Weak<SamplingInput>,
+}
+
+/// A user opener must survive its hooks before it can consume mail or clear an interruption.
+struct StartMail {
+    count: usize,
+    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -347,22 +353,24 @@ impl InputQueue {
         (items, start_options)
     }
 
-    // Merge-safety anchor: an attachment can still be refused after installation. Keep
-    // queue-only envelopes in the session until the opener survives its prompt hook.
+    // Merge-safety anchor: user openers can still be refused after installation.
+    // Keep the original envelopes, including idle-only error wake eligibility,
+    // in the session until the opener survives both start and prompt hooks.
     pub(crate) async fn install_mailbox_input(
         &self,
         turn_state: &Mutex<TurnState>,
-        await_attachment: bool,
+        user_opener: bool,
+        interrupted: bool,
     ) {
         let mut state = turn_state.lock().await;
         let mut pending = self.mailbox_pending_mails.lock().await;
         self.read_mailbox(&mut pending);
-        if await_attachment
-            && !pending.iter().any(|mail| {
-                mail.communication.trigger_turn || mail.communication.terminal_error_wake
-            })
-        {
-            state.pending_input.unclaimed_start_mail = pending.len();
+        if user_opener {
+            state.pending_input.unclaimed_start_mail = Some(StartMail {
+                count: pending.len(),
+                interrupted,
+            });
+            state.set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
         } else {
             state.pending_input.items.extend(
                 pending
@@ -381,13 +389,15 @@ impl InputQueue {
             return;
         };
         let mut state = state.lock().await;
-        let queue = &mut state.pending_input;
-        let count = std::mem::take(&mut queue.unclaimed_start_mail);
+        let Some(StartMail { count, .. }) = state.pending_input.unclaimed_start_mail.take() else {
+            return;
+        };
+        state.accept_mailbox_delivery_for_current_turn();
         if count > 0 {
             // Mail already waiting at installation precedes steers. Later mail retains
             // its ordinary opportunity to preempt at a reasoning or commentary boundary.
             let mut pending = self.mailbox_pending_mails.lock().await;
-            queue.items.splice(
+            state.pending_input.items.splice(
                 0..0,
                 pending
                     .drain(..count)
@@ -444,18 +454,12 @@ impl InputQueue {
         let Some(turn_state) = turn_state else {
             return;
         };
-        let mut turn_state = turn_state.lock().await;
-        // Explicit same-turn work still needs a follow-up. Queue-only agent mail does not: keep
-        // it pending so task completion records it for the next turn without sampling again.
-        if turn_state
-            .pending_input
-            .items
-            .iter()
-            .any(|input| !input.is_queue_only_mail())
-        {
-            return;
-        }
-        turn_state.set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
+        // A pending prompt can still be blocked. Remember the final answer's
+        // disposition independently of the work waiting for inspection.
+        turn_state
+            .lock()
+            .await
+            .set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
     }
 
     pub(crate) async fn accept_mailbox_delivery_for_current_turn(
@@ -487,7 +491,6 @@ impl InputQueue {
         input: Vec<TurnInput>,
     ) {
         let activity = input.iter().map(TurnInput::wait_activity).max();
-        let queue_only_mail = !input.is_empty() && input.iter().all(TurnInput::is_queue_only_mail);
         {
             let mut turn_state = turn_state.lock().await;
             turn_state.pending_input.notified_activity =
@@ -502,9 +505,6 @@ impl InputQueue {
             let first_new = queue.items.len();
             queue.items.extend(input);
             queue.signal_sampling(&queue.items[first_new..]);
-            if !queue_only_mail {
-                turn_state.accept_mailbox_delivery_for_current_turn();
-            }
         }
         self.activity_tx
             .send_replace(activity.unwrap_or(InputQueueActivity::Steer));
@@ -546,6 +546,7 @@ impl InputQueue {
                     let accepts_mailbox_delivery =
                         turn_state.accepts_mailbox_delivery_for_current_turn();
                     let pending_input = if accepts_mailbox_delivery {
+                        turn_state.accept_mailbox_delivery_for_current_turn();
                         std::mem::take(&mut turn_state.pending_input)
                     } else {
                         TurnInputQueue::default()
@@ -647,6 +648,21 @@ impl TurnInputQueue {
         (self.items, self.approved_prompt)
     }
 
+    pub(crate) fn preserves_interruption(&self) -> bool {
+        self.unclaimed_start_mail
+            .as_ref()
+            .is_some_and(|mail| mail.interrupted)
+    }
+
+    pub(crate) fn has_same_turn_work(&self) -> bool {
+        self.notified_injection
+            || self.items.iter().any(|item| match item {
+                TurnInput::UserInput { .. } | TurnInput::FunctionCallOutput(_) => true,
+                TurnInput::InterAgentCommunication(mail) => mail.trigger_turn,
+                TurnInput::ResponseItem(_) => false,
+            })
+    }
+
     // Merge-safety anchor: inspect prompts in FIFO order without draining the session
     // mailbox. A genuine injection or tool result needs the next request independently.
     pub(super) fn take_conditional_batch(&mut self) -> Option<Vec<TurnInput>> {
@@ -654,9 +670,7 @@ impl TurnInputQueue {
             || self.approved_prompt.is_some()
             || self.items.iter().any(|item| match item {
                 TurnInput::FunctionCallOutput(_) => true,
-                TurnInput::InterAgentCommunication(mail) => {
-                    mail.trigger_turn || mail.terminal_error_wake
-                }
+                TurnInput::InterAgentCommunication(mail) => mail.trigger_turn,
                 // The recorder strips disabled audio before inspecting the remaining prompt.
                 TurnInput::UserInput { .. } => {
                     super::turn::turn_input_has_uploaded_audio_file(item)
@@ -670,7 +684,15 @@ impl TurnInputQueue {
         {
             return None;
         }
-        Some(std::mem::take(self).items)
+        self.notified_activity = None;
+        Some(std::mem::take(&mut self.items))
+    }
+
+    pub(super) fn restore_queue_only_mail(&mut self, retained: &mut Vec<TurnInput>) {
+        self.items.splice(
+            0..0,
+            retained.extract_if(.., |item| item.is_queue_only_mail()),
+        );
     }
 
     pub(super) fn restore_approved_batch(

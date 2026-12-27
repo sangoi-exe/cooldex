@@ -4,10 +4,15 @@ use codex_core::UserMessageAdmission;
 use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
 use codex_core::UserMessageRouting;
+use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ImageReference;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputMode;
+use core_test_support::responses::continuation_note_index;
+use core_test_support::responses::ev_assistant_message;
+use core_test_support::responses::ev_completed_with_tokens;
+use core_test_support::responses::mount_pre_compact_handoff_once;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
@@ -166,20 +171,8 @@ async fn steered_photo_keeps_checked_model_across_prompt_hook_switch(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn photo_refused_until_recorded_text_only_document_is_dispatched() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    let server = start_mock_server().await;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            paused_response("initial", "before-document"),
-            paused_response("document", "after-document"),
-            sse_completed("done"),
-        ],
-    )
-    .await;
-    let test = attachment_test()
+fn gated_request() -> TestCodexBuilder {
+    attachment_test()
         .with_model(MODEL_B)
         .with_pre_build_hook(|home| {
             let command = format!(
@@ -195,8 +188,209 @@ fi"#,
             ]}]}});
             std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write request hook");
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rollover {
+    Local,
+    ForegroundV2,
+    TokenBudget,
+    ConsumingModelLimit,
+}
+
+#[test_case(Rollover::Local; "local")]
+#[test_case(Rollover::ForegroundV2; "foreground v2")]
+#[test_case(Rollover::TokenBudget; "token budget")]
+#[test_case(Rollover::ConsumingModelLimit; "consuming model limit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollover) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const COMPACT_PROMPT: &str = "Summarize the dispatched history.";
+    let server = start_mock_server().await;
+    let handoff = mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("note", "Continue after the pause."),
+            ev_completed("handoff"),
+        ]),
+    )
+    .await;
+    let hard_limit = rollover == Rollover::ConsumingModelLimit;
+    let mut bodies = vec![sse(vec![
+        ev_response_created("initial"),
+        pause_call("before-photo"),
+        ev_completed_with_tokens("initial", /*total_tokens*/ 198_500),
+    ])];
+    if rollover != Rollover::TokenBudget {
+        let summary = if rollover == Rollover::ForegroundV2 {
+            json!({"type": "response.output_item.done", "item": {"type": "compaction", "encrypted_content": "encrypted-summary"}})
+        } else {
+            ev_assistant_message("summary", "Compacted history")
+        };
+        bodies.push(sse(vec![summary, ev_completed("compact")]));
+    }
+    bodies.push(sse_completed("done"));
+    let responses = mount_sse_sequence(&server, bodies).await;
+    let test = gated_request()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(move |config| {
+            // The standard image estimate exceeds the 1,500-token soft margin. For
+            // the hard case only A's usable window (197,600) is already exhausted.
+            config.model_auto_compact_token_limit =
+                Some(if hard_limit { 220_000 } else { 200_000 });
+            config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+            if hard_limit {
+                config.model_context_window = None;
+                let model = config
+                    .model_catalog
+                    .as_mut()
+                    .expect("test models")
+                    .models
+                    .iter_mut()
+                    .find(|model| model.slug == MODEL_A)
+                    .expect("consuming model");
+                model.context_window = Some(208_000);
+                model.effective_context_window_percent = 95;
+            }
+            config.token_budget = None;
+            config
+                .features
+                .set_enabled(Feature::TokenBudget, rollover == Rollover::TokenBudget)
+                .expect("select token-budget rollover");
+            config
+                .features
+                .disable(Feature::AsyncCompaction)
+                .expect("use foreground compaction");
+            config.compact_prompt = Some(COMPACT_PROMPT.into());
+            config.model_provider.name = if rollover == Rollover::ForegroundV2 {
+                "OpenAI"
+            } else {
+                "Local compaction test"
+            }
+            .into();
+        })
         .build_with_auto_env(&server)
         .await?;
+    let thread = &test.codex;
+    let paused = start_paused_turn(thread).await?;
+    apply_turn_settings(
+        thread,
+        &paused.turn_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_A.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let home = test.codex_home_path();
+    let hold = home.join("hold-request");
+    if !hard_limit {
+        std::fs::write(&hold, "")?;
+    }
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(
+            photo_request(),
+            TurnInputMode::Steer {
+                expected_turn_id: paused.turn_id.clone(),
+            },
+            Some(UserMessageAttachment::Image),
+        )
+        .await
+        .expect("route photo")
+    else {
+        panic!("photo must steer the paused turn");
+    };
+    if !hard_limit {
+        answer_paused_turn(thread, &paused.turn_id).await?;
+        let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
+        assert_eq!(pre[0]["model"], MODEL_A);
+    }
+    apply_turn_settings(
+        thread,
+        &paused.turn_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_B.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    if hard_limit {
+        answer_paused_turn(thread, &paused.turn_id).await?;
+    }
+    assert_eq!(
+        receipt.await.expect("record photo"),
+        UserMessageAdmission::Steered {
+            turn_id: paused.turn_id.clone(),
+        }
+    );
+    if !hard_limit {
+        steer_text(thread, &paused.turn_id).await?;
+        assert_eq!(responses.requests().len(), 1);
+        std::fs::remove_file(hold)?;
+    }
+    wait_for_successful_turn(thread).await;
+
+    let requests = responses.requests();
+    let [initial, maintenance @ .., receiving] = requests.as_slice() else {
+        panic!("expected initial and receiving requests");
+    };
+    assert_eq!(initial.body_json()["model"], MODEL_B);
+    match (rollover, maintenance) {
+        (Rollover::TokenBudget, []) => assert!(receiving.inputs_of_type("compaction").is_empty()),
+        (Rollover::ForegroundV2, [compact]) => {
+            assert_eq!(compact.inputs_of_type("compaction_trigger").len(), 1);
+            assert_eq!(receiving.inputs_of_type("compaction").len(), 1);
+        }
+        (Rollover::Local | Rollover::ConsumingModelLimit, [compact]) => {
+            assert!(compact.body_contains_text(COMPACT_PROMPT));
+            assert!(receiving.body_contains_text("Compacted history"));
+        }
+        _ => panic!(
+            "unexpected maintenance request count: {}",
+            maintenance.len()
+        ),
+    }
+    for request in [initial, &handoff.single_request()]
+        .into_iter()
+        .chain(maintenance)
+    {
+        assert!(request.message_input_image_urls("user").is_empty());
+        assert!(!request.body_contains_text(CAPTION));
+        assert!(!request.body_contains_text(TEXT));
+    }
+    assert_eq!(receiving.body_json()["model"], MODEL_A);
+    assert!(receiving.body_contains_text("<post_compact_recovery>"));
+    assert_eq!(receiving.message_input_image_urls("user"), [PHOTO]);
+    let input = receiving.input();
+    let note = continuation_note_index(&input, "Continue after the pause.");
+    let mut unsent = input[note + 1..]
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_array())
+        .flatten();
+    assert!(unsent.any(|part| part["image_url"] == PHOTO));
+    let all_input = serde_json::to_string(&input)?;
+    for expected in [CAPTION].into_iter().chain((!hard_limit).then_some(TEXT)) {
+        assert!(unsent.any(|part| part["text"] == expected));
+        assert_eq!(all_input.matches(expected).count(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn photo_refused_until_recorded_text_only_document_is_dispatched() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            paused_response("initial", "before-document"),
+            paused_response("document", "after-document"),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = gated_request().build_with_auto_env(&server).await?;
     let thread = &test.codex;
     let paused = start_paused_turn(thread).await?;
     let home = test.codex_home_path();

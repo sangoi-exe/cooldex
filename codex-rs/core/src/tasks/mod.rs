@@ -475,14 +475,14 @@ impl Session {
         let span_name = task.span_name();
         let cancellation_token = CancellationToken::new();
         let done = Arc::new(Notify::new());
-        // Merge-safety anchor: reserve mailbox delivery under the installation lock.
-        // Refusable attachment openers claim queue-only mail only after recording.
+        // Merge-safety anchor: capture the prior interruption before either host admission
+        // or the regular task publishes TurnStarted.
         if task.consumes_mailbox_input() {
-            let await_attachment = input
-                .iter()
-                .any(|item| self.pending_user_message_admissions.is_attachment(item));
+            let user_opener = input.iter().any(
+                |item| matches!(item, TurnInput::UserInput { content, .. } if !content.is_empty()),
+            );
             self.input_queue
-                .install_mailbox_input(turn_state.as_ref(), await_attachment)
+                .install_mailbox_input(turn_state.as_ref(), user_opener, self.is_interrupted())
                 .await;
         }
         turn_state.lock().await.token_usage_at_turn_start = token_usage_at_turn_start;
@@ -895,15 +895,17 @@ impl Session {
             regular_output.is_some() && turn_context.terminal_error.lock().await.is_none();
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
-        let (turn_state, unadmitted_task, pending_admission_input) = {
+        let (turn_state, unadmitted_task, pending_admission_input, preserve_interruption) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
             let task = active_turn.installed_task()?;
             if !Arc::ptr_eq(&task.turn_context, &turn_context) {
                 return None;
             }
+            let mut preserve_interruption = false;
             if can_continue && !task.cancellation_token.is_cancelled() {
                 let state = active_turn.turn_state.lock().await;
+                preserve_interruption = state.pending_input.preserves_interruption();
                 if state.accepts_mailbox_delivery_for_current_turn()
                     && !state.pending_input.is_empty()
                 {
@@ -920,7 +922,12 @@ impl Session {
             // event delivery; cancellation stays reserved for genuine abort paths.
             let turn_state = Arc::clone(&active_turn.turn_state);
             ActiveTurn::begin_finishing(&mut active, finishing)?;
-            (turn_state, unadmitted_task, pending_admission_input)
+            (
+                turn_state,
+                unadmitted_task,
+                pending_admission_input,
+                preserve_interruption,
+            )
         };
         turn_context
             .turn_metadata_state
@@ -1151,6 +1158,11 @@ impl Session {
                 })
             });
             if let Some((_, task)) = retired.and_then(ActiveTurn::into_task) {
+                // The attempted opener produced a terminal event, not consent to wake
+                // an interrupted root. Restore eligibility before admission can run.
+                if preserve_interruption {
+                    self.mark_interrupted();
+                }
                 task.handle.detach();
                 true
             } else {

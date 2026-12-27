@@ -1726,6 +1726,33 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
         )
         .await;
 
+    if terminal_error_wake && !active {
+        // Merge-safety anchor: an opener that never survives its hooks must
+        // leave the error envelope for idle admission, not force same-turn work.
+        let opener = session.reserve_turn_start("unclaimed").await.unwrap();
+        session
+            .input_queue
+            .install_mailbox_input(&opener, /*user_opener*/ true, session.is_interrupted())
+            .await;
+        assert!(
+            !session
+                .input_queue
+                .has_pending_input(&session.active_turn)
+                .await
+        );
+        assert!(
+            session
+                .input_queue
+                .take_pending_input_for_turn_state(&opener)
+                .await
+                .0
+                .is_empty()
+        );
+        session
+            .cancel_reserved_turn_start("unclaimed", &opener)
+            .await;
+        assert!(session.has_terminal_error_mailbox_items().await);
+    }
     let reservation = session
         .reserve_pending_work_turn(&turn_context.sub_id)
         .await;
