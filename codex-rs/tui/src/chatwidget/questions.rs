@@ -16,6 +16,7 @@ impl ChatWidget {
         }
     }
 
+    // Merge-safety anchor: retire only the owning turn's live pages and keep typed answers outside the main composer.
     pub(super) fn retire_questions(&mut self, turn_id: Option<&str>) {
         if let Some(questions) = &mut self.bottom_pane.questions
             && questions.retire(turn_id)

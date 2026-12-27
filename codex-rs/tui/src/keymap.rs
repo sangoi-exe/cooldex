@@ -2471,6 +2471,8 @@ impl RuntimeKeymap {
             KeymapContext::Editor,
             KeymapContext::VimNormal,
             KeymapContext::VimOperator,
+            // Merge-safety anchor: global navigation also competes with direct Vim search actions.
+            KeymapContext::VimSearch,
             KeymapContext::VimTextObject,
         ] {
             validate_unique(

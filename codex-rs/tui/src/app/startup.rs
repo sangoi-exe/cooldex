@@ -1387,7 +1387,7 @@ See the Codex keymap documentation for supported actions and examples."
                 let displayed_owner = backends.displayed_owner();
                 // Merge-safety anchor: inline history follows the selected backend, not a picker or overlay.
                 app.record_conversation(displayed_owner);
-                if let Some(direction) = app.navigation.pending.take() {
+                if let Some(direction) = app.take_ready_navigation(&app_event_rx) {
                     match Box::pin(app.navigate_views(tui, &mut backends, direction)).await {
                         Ok(AppRunControl::Continue) => continue,
                         Ok(AppRunControl::Exit(reason)) => break Ok(reason),
@@ -1627,6 +1627,7 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     event = tui_events.next(), if app.pending_thread_switch_resets == 0
+                        && app.navigation.pending.is_none()
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
                         if let Some(event) = event {
                             // Merge-safety anchor: empty startup queues alone do not make a buffered key fresh.

@@ -88,7 +88,10 @@ pub(super) struct ThreadEventStore {
 }
 
 impl ThreadEventStore {
-    pub(super) fn event_survives_session_refresh(event: &mut ThreadBufferedEvent) -> bool {
+    pub(super) fn event_survives_session_refresh(
+        event: &mut ThreadBufferedEvent,
+        turns: &[Turn],
+    ) -> bool {
         if let ThreadBufferedEvent::Notification(notification) = event
             && let ServerNotification::ItemCompleted(notification) = notification.as_mut()
             && let ThreadItemPayload::AgentMessage {
@@ -97,6 +100,12 @@ impl ThreadEventStore {
                 ..
             } = &mut notification.item.payload
         {
+            // Merge-safety anchor: a bounded refresh can omit the owner. Only an explicit terminal settles it.
+            if turns.iter().any(|turn| {
+                turn.id == notification.turn_id && turn.status != TurnStatus::InProgress
+            }) {
+                return false;
+            }
             // Refreshed turns contain the text; retain only the live question state.
             text.clear();
             return true;
@@ -152,7 +161,8 @@ impl ThreadEventStore {
     }
 
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
-        self.buffer.retain_mut(Self::event_survives_session_refresh);
+        self.buffer
+            .retain_mut(|event| Self::event_survives_session_refresh(event, &self.turns));
         self.buffered_agent_message_delta_bytes = 0;
     }
 

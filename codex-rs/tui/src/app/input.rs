@@ -260,13 +260,13 @@ impl App {
             let contexts = contexts
                 .with(KeymapContext::Global)
                 .with(KeymapContext::Chat);
+            // Merge-safety anchor: a writer lease blocks editing, not leaving the online read-only view.
             let contexts = if !self.reconnect.offline
                 && !self.chat_widget.fork_in_progress
                 && !self.chat_widget.shortcut_overlay_visible()
-                && self
-                    .current_displayed_thread_id()
-                    .is_some_and(|id| !self.thread_unavailable(id))
-            {
+                && self.current_displayed_thread_id().is_some_and(|id| {
+                    !self.thread_unavailable(id) || self.chat_widget.is_external_writer_view()
+                }) {
                 contexts.with_view_navigation()
             } else {
                 contexts

@@ -14,6 +14,45 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
+async fn named_fork_retires_edit_history_only_after_dispatch_validation() {
+    for picker in [false, true] {
+        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir(checkout.path().join(".git")).unwrap();
+        std::fs::write(checkout.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        chat.config.cwd = AbsolutePathBuf::from_absolute_path(checkout.path()).unwrap();
+        chat.set_local_worktree_operations(picker);
+        chat.handle_paste("/fork ".into());
+        chat.handle_paste("named".into());
+        chat.input_queue.user_turn_pending_start = true;
+        chat.handle_key_event(KeyCode::Enter.into());
+        assert_eq!(chat.bottom_pane.composer_text(), "/fork named");
+        chat.handle_key_event(KeyCode::F(7).into());
+        assert_eq!(chat.bottom_pane.composer_text(), "/fork ");
+        chat.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert_eq!(chat.bottom_pane.composer_text(), "/fork named");
+        assert!(
+            !std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::ForkCurrentSession { .. }))
+        );
+
+        chat.input_queue.user_turn_pending_start = false;
+        chat.handle_key_event(KeyCode::Enter.into());
+        if picker {
+            assert!(render_bottom_popup(&chat, 80).contains("Use current Git worktree"));
+            chat.handle_key_event(KeyCode::Esc.into());
+            assert!(!chat.has_active_modal());
+        } else {
+            assert_matches!(rx.try_recv(), Ok(AppEvent::ForkCurrentSession { name: Some(name) }) if name == "named");
+        }
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            chat.handle_key_event(KeyEvent::new(KeyCode::F(7), modifiers));
+            assert_eq!(chat.bottom_pane.composer_text(), "");
+        }
+    }
+}
+
+#[tokio::test]
 async fn pending_image_allows_typing_blocks_submission_and_discards_stale_drafts() {
     use crate::clipboard_paste::image_job::ImageJob;
     use crate::clipboard_paste::image_job::Progress;

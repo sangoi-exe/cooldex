@@ -1297,6 +1297,13 @@ async fn drain_app_events(
 async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let older = app_server.start_thread(&app.config).await?;
+    let older_id = older.session.thread_id;
+    app.agents_overview.blank_sessions.insert(older_id, older);
+    app.primary_thread_id = Some(older_id);
+    app.active_thread_id = Some(older_id);
+    app.record_conversation(app_server.backend_id());
+    app.active_thread_id = None;
     let primary = app_server.start_thread(&app.config).await?;
     let primary_thread_id = primary.session.thread_id;
     app.enqueue_primary_thread_session(primary.session, primary.turns)
@@ -1321,9 +1328,11 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.chat_widget.insert_str("parent draft");
+    app.record_conversation(app_server.backend_id());
     app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
         .await?;
     assert_eq!(app.active_thread_id, Some(side_thread_id));
+    app.record_conversation(app_server.backend_id());
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut events).await?;
     let event = app
         .active_thread_rx
@@ -1340,7 +1349,17 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
     assert!(app.active_thread_rx.is_some());
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut events).await?;
     assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
-    app_server.shutdown().await?;
+    let mut backends = super::backend_sessions::BackendSessions::new(app_server);
+    Box::pin(view_navigation::navigate_with_key(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+        KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+    ))
+    .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(older_id));
+    backends.shutdown().await?;
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
+use crate::app::backend_sessions::BackendSessions;
 use app_test_support::create_fake_rollout;
 use pretty_assertions::assert_eq;
 
@@ -115,9 +116,7 @@ async fn external_writer_fork_shortcut_respects_input_ownership() -> Result<()> 
     Ok(())
 }
 
-#[tokio::test]
-async fn external_writer_fork_opens_editable_thread_without_taking_source_lease() -> Result<()> {
-    let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+pub(super) fn saved_conversation(app: &mut App) -> Result<(tempfile::TempDir, ThreadId)> {
     let codex_home = tempdir()?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().abs());
@@ -132,6 +131,79 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
         )
         .expect("create source rollout"),
     )?;
+    Ok((codex_home, thread_id))
+}
+
+#[tokio::test]
+async fn external_writer_fork_navigates_back_and_forward_with_source_locked() -> Result<()> {
+    let (mut app, mut events, _operations) = Box::pin(make_test_app_with_channels()).await;
+    let (_home, source) = saved_conversation(&mut app)?;
+    let mut owner = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    owner
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            source,
+            app.resume_model_settings(),
+        )
+        .await?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let (view, _) = server
+        .read_thread_for_viewing(&app.config, &app.local_settings, source)
+        .await?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    app.enqueue_primary_thread_session(view.session, view.turns)
+        .await?;
+    app.ensure_thread_channel(source).mark_external_writer();
+    app.chat_widget.show_external_writer_thread();
+    app.record_conversation(server.backend_id());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Char('f').into()),
+    )
+    .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let fork = app.current_displayed_thread_id().expect("fork displayed");
+    assert_ne!(fork, source);
+    app.record_conversation(server.backend_id());
+    let mut backends = BackendSessions::new(server);
+    for (key, thread) in [('h', source), ('l', fork)] {
+        Box::pin(super::view_navigation::navigate_with_key(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+        ))
+        .await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(thread));
+        assert_eq!(app.chat_widget.is_external_writer_view(), thread == source);
+        assert_eq!(app.thread_unavailable(thread), thread == source);
+        if thread == source {
+            let slot = backends.displayed;
+            app.handle_tui_event(
+                &mut tui,
+                backends.session_at_mut(slot),
+                TuiEvent::Key(KeyCode::Char('x').into()),
+            )
+            .await?;
+            assert!(app.chat_widget.composer_text_with_pending().is_empty());
+            app.reconnect.offline = true;
+            assert!(!app.active_keymap_contexts().allows_view_navigation());
+            app.reconnect.offline = false;
+        }
+    }
+    backends.shutdown().await?;
+    owner.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_writer_fork_opens_editable_thread_without_taking_source_lease() -> Result<()> {
+    let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+    let (_home, thread_id) = saved_conversation(&mut app)?;
     let mut owner = crate::start_embedded_app_server_for_picker(&app.config).await?;
     owner
         .resume_thread(

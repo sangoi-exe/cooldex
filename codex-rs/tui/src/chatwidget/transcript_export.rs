@@ -7,6 +7,12 @@ use crate::bottom_pane::popup_consts::picker_hint_line_for_keymap;
 const LOADED_ONLY_WARNING: &str = "Export loaded messages only. Older pages may be missing.";
 
 impl ChatWidget {
+    pub(crate) fn show_live_export_feedback(&mut self, message: String) {
+        self.bottom_pane
+            .show_footer_flash(message.into(), Duration::from_secs(3));
+    }
+
+    // Merge-safety anchor: only the assistant stream owns live Markdown fragments; native Plan is retired.
     pub(crate) fn live_export_snapshot(
         &self,
         cells: &[Arc<dyn HistoryCell>],

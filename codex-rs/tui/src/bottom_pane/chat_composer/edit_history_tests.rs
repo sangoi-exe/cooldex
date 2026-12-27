@@ -859,6 +859,47 @@ fn ordinary_submission_discards_the_consumed_draft_and_empty_history_keys_are_ha
 }
 
 #[test]
+fn rejected_submission_preserves_edit_transactions_until_success() {
+    for (prefix, suffix) in [
+        (
+            "draft",
+            "x".repeat(super::super::MAX_USER_INPUT_TEXT_CHARS + 1),
+        ),
+        ("/unknowncommand", " argument".to_string()),
+    ] {
+        let (mut composer, _rx) = new_test_composer();
+        composer.handle_paste(prefix.into());
+        composer.handle_paste(suffix.clone());
+        composer.handle_key_event(KeyCode::Left.into());
+        let cursor = composer.cursor();
+        assert_eq!(
+            composer.handle_key_event(KeyCode::Enter.into()).0,
+            InputResult::None
+        );
+        assert_eq!(composer.cursor(), cursor);
+        assert_eq!(
+            composer.snapshot_draft().text_with_pending(),
+            format!("{prefix}{suffix}")
+        );
+        composer.handle_key_event(KeyCode::F(7).into());
+        assert_eq!(composer.current_text(), prefix);
+        composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+        assert_eq!(
+            composer.snapshot_draft().text_with_pending(),
+            format!("{prefix}{suffix}")
+        );
+        composer.handle_key_event(KeyCode::F(7).into());
+        if prefix == "draft" {
+            assert!(
+                matches!(composer.handle_key_event(KeyCode::Enter.into()).0, InputResult::Submitted { text, .. } if text == "draft")
+            );
+            composer.handle_key_event(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT));
+            assert!(composer.is_empty());
+        }
+    }
+}
+
+#[test]
 fn deferred_command_preserves_undo_until_consumed() {
     let (mut composer, _) = new_test_composer();
     composer.handle_paste("/fork".to_string());

@@ -20,6 +20,21 @@ fn view_navigation_respects_direct_transcript_jumps() {
 }
 
 #[test]
+fn explicit_navigation_and_vim_search_cannot_share_a_key() {
+    let config = serde_json::from_value(json!({
+        "global": {"back": "f12"},
+        "vim_search": {"next": "f12"}
+    }))
+    .unwrap();
+    let error = RuntimeKeymap::from_config(&config).unwrap_err();
+    assert!(error.contains("tui.keymap.vim_search"), "{error}");
+    assert!(
+        error.contains("global.back") && error.contains("next"),
+        "{error}"
+    );
+}
+
+#[test]
 fn view_navigation_yields_to_existing_keys_and_chord_prefixes() {
     use crate::key_hint;
     use crossterm::event::KeyCode;
@@ -29,6 +44,7 @@ fn view_navigation_yields_to_existing_keys_and_chord_prefixes() {
     for (context, action) in [
         ("global", "copy"),
         ("editor", "move_line_start"),
+        ("vim_search", "next"),
         ("agents", "search"),
         ("list", "move_down"),
     ] {

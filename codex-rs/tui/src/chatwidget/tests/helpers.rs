@@ -1012,7 +1012,7 @@ pub(super) fn terminal_interaction(
     );
 }
 
-pub(super) fn complete_assistant_message(
+pub(crate) fn complete_assistant_message(
     chat: &mut ChatWidget,
     item_id: &str,
     text: &str,
@@ -1101,7 +1101,7 @@ pub(super) fn app_server_turn(
     }
 }
 
-pub(super) fn handle_turn_started(chat: &mut ChatWidget, turn_id: &str) {
+pub(crate) fn handle_turn_started(chat: &mut ChatWidget, turn_id: &str) {
     chat.handle_server_notification(
         ServerNotification::TurnStarted(TurnStartedNotification {
             thread_id: chat.thread_id.map(|id| id.to_string()).unwrap_or_default(),
@@ -1155,7 +1155,7 @@ pub(super) fn handle_budget_limited_turn(chat: &mut ChatWidget, turn_id: &str) {
     handle_turn_interrupted(chat, turn_id);
 }
 
-pub(super) fn begin_exec(
+pub(crate) fn begin_exec(
     chat: &mut ChatWidget,
     call_id: &str,
     raw_cmd: &str,
@@ -1163,7 +1163,7 @@ pub(super) fn begin_exec(
     begin_exec_with_source(chat, call_id, raw_cmd, ExecCommandSource::Agent)
 }
 
-pub(super) fn end_exec(
+pub(crate) fn end_exec(
     chat: &mut ChatWidget,
     begin_item: AppServerThreadItemPayload,
     stdout: &str,

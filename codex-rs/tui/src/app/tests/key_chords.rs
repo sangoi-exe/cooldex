@@ -95,6 +95,39 @@ fn open_test_mcp_form(
 }
 
 #[tokio::test]
+async fn inline_popup_owns_physical_movement_but_not_other_draft_undo_keys() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    let config: TuiKeymap = toml::from_str("[composer]\nundo = ['ctrl-up', 'f7', 'ctrl-x u']")?;
+    let runtime = RuntimeKeymap::from_config(&config).expect("valid draft undo bindings");
+    app.chat_widget.apply_keymap_update(config, &runtime);
+    app.keymap = runtime;
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+    app.chat_widget.handle_paste("/".into());
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+    let first = render_bottom_popup(&app.chat_widget, 80);
+    press(&mut app, &mut tui, &mut server, up).await?;
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "/");
+    assert_ne!(render_bottom_popup(&app.chat_widget, 80), first);
+    press(&mut app, &mut tui, &mut server, KeyCode::Esc.into()).await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    press(&mut app, &mut tui, &mut server, up).await?;
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+
+    for keys in [
+        vec![KeyCode::F(7).into()],
+        vec![ctrl('x'), KeyCode::Char('u').into()],
+    ] {
+        app.chat_widget.handle_paste("/".into());
+        assert!(!app.chat_widget.no_modal_or_popup_active());
+        for key in keys {
+            press(&mut app, &mut tui, &mut server, key).await?;
+        }
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_form_f6_declines_and_enter_submits_through_app_routing() -> Result<()> {
     for binding in ["f6", "f6 enter"] {
         let (mut app, mut events, _) = make_test_app_with_channels().await;

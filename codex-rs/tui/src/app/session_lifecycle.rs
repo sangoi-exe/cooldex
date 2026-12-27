@@ -858,13 +858,13 @@ impl App {
             }
             let mut store = channel.store.lock().await;
             if let Some(input) = &mut store.input_state {
-                if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
-                    saved.questions = input.questions.take();
-                } else if let Some(drafts) = input
+                let drafts = input
                     .questions
                     .take()
-                    .and_then(crate::bottom_pane::QuestionState::into_drafts)
-                {
+                    .and_then(crate::bottom_pane::QuestionState::into_drafts);
+                if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
+                    saved.questions = drafts;
+                } else if let Some(drafts) = drafts {
                     self.agents_overview.detached_answers.insert(*id, drafts);
                 }
             }
@@ -1540,6 +1540,8 @@ impl App {
                 self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
                     .await;
                 if let Some(mut input) = retained_input {
+                    // Merge-safety anchor: replacement already restored typed answers before replay. The old live pages must not replace them.
+                    input.questions = None;
                     // A successful resume is the authority for clearing the old rejection.
                     input.provider_error = None;
                     self.chat_widget.restore_thread_input_state(

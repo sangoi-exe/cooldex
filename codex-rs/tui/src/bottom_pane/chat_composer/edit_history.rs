@@ -128,7 +128,9 @@ impl ChatComposer {
         }
         (self.config.undo_enabled
             && !self.draft.textarea.is_vim_enabled()
-            && (self.redo_keys.is_pressed(event) || self.undo_keys.is_pressed(event)))
+            && (self.redo_keys.is_pressed(event) || self.undo_keys.is_pressed(event))
+            // Merge-safety anchor: physical popup controls take priority over direct draft bindings.
+            && !self.inline_popup_owns_physical_key_event(event))
             || (self.draft.textarea.is_vim_normal_mode()
                 && !self.draft.textarea.is_vim_operator_pending()
                 && !self.popups.active()

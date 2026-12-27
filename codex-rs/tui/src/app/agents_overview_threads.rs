@@ -59,6 +59,9 @@ impl App {
         self.prepare_agents_overview_removal(&std::collections::HashSet::from([thread_id]));
         self.agents_overview.removed_threads.insert(thread_id);
         self.agents_overview.detached_answers.remove(&thread_id);
+        if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
+            input.questions = None;
+        }
         self.agents_overview.unread.remove(&thread_id);
         if let Some(Some(thread)) = self.agents_overview.threads.remove(&thread_id)
             && !thread.ephemeral

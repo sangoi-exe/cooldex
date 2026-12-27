@@ -457,12 +457,17 @@ impl App {
                 if self.current_displayed_thread_id() != Some(thread_id)
                     && let ServerNotification::ItemCompleted(item) = &notification
                     && let ThreadItemPayload::UserMessage {
-                        client_id: Some(client_id),
-                        ..
+                        client_id, content, ..
                     } = &item.item.payload
                 {
-                    // Acknowledge by ID before routing can discard the receipt. ID-less receipts
-                    // cannot safely distinguish identical pending submissions.
+                    // Merge-safety anchor: routing can discard an offscreen receipt. Question IDs are independent of local submission IDs.
+                    let ids = crate::bottom_pane::QuestionState::committed_answer_ids(content);
+                    if !ids.is_empty()
+                        && let Some(questions) =
+                            self.agents_overview.detached_answers.get_mut(&thread_id)
+                    {
+                        questions.resolve_answers(&ids);
+                    }
                     let mut store = match self.thread_event_channels.get(&thread_id) {
                         Some(channel) => Some(channel.store.lock().await),
                         None => None,
@@ -473,10 +478,16 @@ impl App {
                         .into_iter()
                         .chain(self.agents_overview.input_states.get_mut(&thread_id))
                     {
-                        if input
-                            .pending_steers
-                            .front()
-                            .is_some_and(|pending| pending.client_id == *client_id)
+                        if !ids.is_empty()
+                            && let Some(questions) = &mut input.questions
+                        {
+                            questions.resolve_answers(&ids);
+                        }
+                        if let Some(client_id) = client_id
+                            && input
+                                .pending_steers
+                                .front()
+                                .is_some_and(|pending| pending.client_id == *client_id)
                         {
                             input.pending_steers.pop_front();
                         }

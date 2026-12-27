@@ -113,10 +113,6 @@ impl RuntimeKeymap {
                 ));
             }
         }
-        validate_unique(
-            "vim_search",
-            actions.map(|(action, _, bindings)| (action, bindings.as_slice())),
-        )?;
         self.vim_search = search;
         Ok(())
     }

@@ -130,6 +130,7 @@
 //! - Trims whitespace and rebases elements when `trim_submission` is enabled (the default).
 //!   Otherwise, preserves both.
 //! - Treats a leading `!` revealed only by paste expansion as literal model input, not shell input.
+//! - Validates before clearing the draft so rejected submissions retain the cursor and undo history.
 //! - Prunes local attached images so only placeholders that survive expansion are sent.
 //! - Preserves remote image URLs as separate attachments even when text is empty.
 //!
@@ -3053,13 +3054,9 @@ impl ChatComposer {
         let original_input = text.clone();
         let original_text_elements = self.current_text_elements();
         let original_mention_bindings = self.snapshot_mention_bindings();
-        let original_local_image_paths = self.attachments.local_image_paths();
         let original_pending_pastes = self.draft.pending_pastes.clone();
         let mut text_elements = original_text_elements.clone();
         let input_starts_with_space = original_input.starts_with(' ');
-        self.draft.recent_submission_mention_bindings.clear();
-        self.draft.textarea.set_text_clearing_elements("");
-        self.draft.is_bash_mode = false;
 
         if pending_paste_handling == PendingPasteHandling::Expand
             && !self.draft.pending_pastes.is_empty()
@@ -3088,16 +3085,6 @@ impl ChatComposer {
             self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 history_cell::new_info_event(message, /*hint*/ None),
             )));
-            self.set_text_content_with_mention_bindings(
-                original_input.clone(),
-                original_text_elements,
-                original_local_image_paths,
-                original_mention_bindings,
-            );
-            self.draft
-                .pending_pastes
-                .clone_from(&original_pending_pastes);
-            self.draft.textarea.set_cursor(original_input.len());
             return None;
         }
 
@@ -3107,16 +3094,6 @@ impl ChatComposer {
             self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                 history_cell::new_error_event(message),
             )));
-            self.set_text_content_with_mention_bindings(
-                original_input.clone(),
-                original_text_elements,
-                original_local_image_paths,
-                original_mention_bindings,
-            );
-            self.draft
-                .pending_pastes
-                .clone_from(&original_pending_pastes);
-            self.draft.textarea.set_cursor(original_input.len());
             // Embedded composers may cover the transcript that receives the full error.
             if self.footer.hint_override.is_some() {
                 self.show_footer_flash(
@@ -3134,6 +3111,9 @@ impl ChatComposer {
         if text.trim().is_empty() && self.attachments.is_empty() {
             return None;
         }
+        // Merge-safety anchor: restoring a rejected draft through the external setter would discard its edit transactions.
+        self.draft.textarea.set_text_clearing_elements("");
+        self.draft.is_bash_mode = false;
         self.draft.recent_submission_mention_bindings = original_mention_bindings.clone();
         if record_history && (!text.is_empty() || !self.attachments.is_empty()) {
             let preserve_literal_paste = self.slash_commands_enabled()
@@ -3302,8 +3282,6 @@ impl ChatComposer {
         let visible_shell_command = self.is_bang_shell_command();
         let original_input = self.current_text();
         let original_text_elements = self.current_text_elements();
-        let original_mention_bindings = self.snapshot_mention_bindings();
-        let original_local_image_paths = self.attachments.local_image_paths();
         let original_pending_pastes = self.draft.pending_pastes.clone();
         if let Some(result) = self.try_dispatch_slash_command_with_args() {
             return (result, true);
@@ -3337,16 +3315,6 @@ impl ChatComposer {
                 )
             }
         } else {
-            // Restore suppressed input, preserving validation feedback.
-            let flash = self.footer.flash.take();
-            self.set_text_content_with_mention_bindings(
-                original_input,
-                original_text_elements,
-                original_local_image_paths,
-                original_mention_bindings,
-            );
-            self.draft.pending_pastes = original_pending_pastes;
-            self.footer.flash = flash;
             (InputResult::None, true)
         }
     }
@@ -3446,7 +3414,8 @@ impl ChatComposer {
             slash_input::args_elements(prepared_rest, prepared_rest_offset, &prepared_elements);
         let trimmed_rest = prepared_rest.trim();
         args_elements = Self::trim_text_elements(prepared_rest, trimmed_rest, args_elements);
-        self.draft.textarea.enter_vim_insert_mode();
+        // Merge-safety anchor: deferred /fork validation leaves history intact until its arguments are consumed.
+        self.reset_vim_mode();
         Some((trimmed_rest.to_string(), args_elements))
     }
 

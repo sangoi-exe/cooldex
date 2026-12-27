@@ -1715,9 +1715,9 @@ impl App {
         }
         snapshot.session = Some(session);
         snapshot.turns = turns;
-        snapshot
-            .events
-            .retain_mut(ThreadEventStore::event_survives_session_refresh);
+        snapshot.events.retain_mut(|event| {
+            ThreadEventStore::event_survives_session_refresh(event, &snapshot.turns)
+        });
     }
 
     /// Opens the `/subagents` picker after refreshing cached labels for known threads.
@@ -1895,7 +1895,7 @@ impl App {
             })
             .then(|| snapshot.input_state.take())
             .flatten();
-        // Only the queue waits for delivery reconciliation. Buffered turn ends and remote replies must see their question drafts.
+        // Merge-safety anchor: only the queue waits for delivery reconciliation. Buffered turn ends and remote replies must see their question drafts.
         if let Some(input) = &mut recovered_input {
             self.chat_widget
                 .restore_question_state(input.questions.take());

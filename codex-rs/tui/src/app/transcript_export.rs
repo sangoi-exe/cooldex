@@ -81,15 +81,17 @@ impl App {
                     self.chat_widget.config_ref().cwd.as_path()
                 };
                 let path = write_transcript(cwd, &path, &markdown)?;
-                let what = if loaded_only {
-                    "loaded messages only"
+                if loaded_only {
+                    self.chat_widget.show_live_export_feedback(format!(
+                        "Saved loaded messages only to {}",
+                        path.display()
+                    ));
                 } else {
-                    "conversation"
-                };
-                self.chat_widget.add_info_message(
-                    format!("Saved {what} to {}", path.display()),
-                    /*hint*/ None,
-                );
+                    self.chat_widget.add_info_message(
+                        format!("Saved conversation to {}", path.display()),
+                        /*hint*/ None,
+                    );
+                }
             }
         }
         Ok(())

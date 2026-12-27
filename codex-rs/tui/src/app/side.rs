@@ -517,6 +517,8 @@ impl App {
     }
 
     pub(super) async fn discard_closed_side_thread(&mut self, thread_id: ThreadId) {
+        // Merge-safety anchor: a closed ephemeral side cannot be reopened by inline Back or Forward.
+        self.abandoned_side_threads.insert(thread_id);
         self.discard_thread_local_state(thread_id).await;
     }
 

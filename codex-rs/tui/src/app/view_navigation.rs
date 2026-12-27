@@ -134,6 +134,20 @@ impl App {
         true
     }
 
+    // Embedded input can run ahead of foreground actions that still belong to this widget.
+    pub(super) fn take_ready_navigation(
+        &mut self,
+        events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> Option<Direction> {
+        if !events.is_empty() {
+            return None;
+        }
+        let direction = self.navigation.pending.take()?;
+        self.active_keymap_contexts()
+            .allows_view_navigation()
+            .then_some(direction)
+    }
+
     pub(super) async fn navigate_views(
         &mut self,
         tui: &mut tui::Tui,

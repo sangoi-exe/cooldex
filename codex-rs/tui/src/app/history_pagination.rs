@@ -116,6 +116,12 @@ impl App {
             self.request_older_history_page(app_server, thread_id);
             return Ok(());
         };
+        // Merge-safety anchor: settle drafts from accepted pages without replaying user submissions or widening the window.
+        for (_, item) in &items {
+            if let ThreadItemPayload::UserMessage { content, .. } = item {
+                self.chat_widget.reconcile_question_receipt(content);
+            }
+        }
         let overlap_only = items.is_empty();
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible

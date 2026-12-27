@@ -42,6 +42,7 @@ impl ChatComposer {
         self.attachments.clear_remote_image_selection();
         self.popups.active = ActivePopup::None;
         self.set_disable_paste_burst(/*disabled*/ true);
+        // Merge-safety anchor: restricted Enter and Tab remain recovery controls even when bound to draft edits.
         let history_handled = !matches!(key.code, KeyCode::Enter | KeyCode::Tab)
             && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && self.handle_edit_history_key(key);

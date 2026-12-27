@@ -21,6 +21,45 @@ impl QuestionState {
         (!self.pending.is_empty()).then_some(self)
     }
 
+    pub(crate) fn committed_answer_ids(
+        content: &[codex_app_server_protocol::UserInput],
+    ) -> Vec<String> {
+        crate::async_question_reply::parse_input(content)
+            .into_iter()
+            .flatten()
+            .map(|reply| reply.question_item_id)
+            .collect()
+    }
+
+    /// Remove committed replies from live or parked state and report whether the cursor lost its page.
+    pub(crate) fn resolve_answers(&mut self, question_ids: &[String]) -> bool {
+        // History can arrive before live questions or before restoring local drafts.
+        self.answered_ids.extend(question_ids.iter().cloned());
+        // Older desktop replies identify the whole source message instead of one question.
+        let answered = |question: &PendingQuestion| {
+            question_ids.contains(&question.question_id)
+                || question_ids.contains(&question.message_id)
+        };
+        if !self.pending.iter().any(answered) {
+            return false;
+        }
+        let current_answered = self.pending.get(self.current_idx).is_some_and(answered);
+        let current_idx = self
+            .pending
+            .iter()
+            .take(self.current_idx)
+            .filter(|question| !answered(question))
+            .count();
+        self.pending.retain(|question| !answered(question));
+        self.current_idx = if current_idx < self.pending.len() {
+            current_idx
+        } else {
+            0
+        };
+        self.expanded &= !self.pending.is_empty();
+        current_answered
+    }
+
     fn retire(&mut self, turn_id: Option<&str>) {
         let keep = |q: &PendingQuestion| !q.live_for(turn_id) || !q.draft.text.trim().is_empty();
         let retained_before_current = self
@@ -193,35 +232,16 @@ impl AsyncQuestions {
 
     /// Return whether resolving these answers changed the expanded question's input target.
     pub(crate) fn resolve_answers(&mut self, question_ids: &[String]) -> bool {
-        // History can arrive before live questions or before restoring local drafts.
-        self.state.answered_ids.extend(question_ids.iter().cloned());
-        // Older desktop replies identify the whole source message instead of one question.
-        let answered = |question: &PendingQuestion| {
-            question_ids.contains(&question.question_id)
-                || question_ids.contains(&question.message_id)
-        };
-        if !self.state.pending.iter().any(answered) {
+        let before = self.state.pending.len();
+        let current_answered = self.state.resolve_answers(question_ids);
+        if before == self.state.pending.len() {
             return false;
         }
-        let current_answered = self.current_answer().is_some_and(answered);
         let displayed_answer_changed = self.expanded && current_answered;
         if current_answered {
             self.composer.cancel_history_search();
             self.composer.flush_pending_input();
         }
-        let current_idx = self
-            .state
-            .pending
-            .iter()
-            .take(self.state.current_idx)
-            .filter(|question| !answered(question))
-            .count();
-        self.state.pending.retain(|question| !answered(question));
-        self.state.current_idx = if current_idx < self.state.pending.len() {
-            current_idx
-        } else {
-            0
-        };
         self.expanded &= !self.state.pending.is_empty();
         self.visible_options.set((0, 0));
         if current_answered {

@@ -11,6 +11,94 @@ use crate::history_cell::UserHistoryCell;
 use codex_app_server_protocol::ThreadItemPayload;
 
 #[tokio::test]
+async fn live_file_exports_preserve_running_command_and_stream_consolidation()
+-> color_eyre::Result<()> {
+    use crate::app::App;
+    use crate::app::tests::make_test_app_with_channels;
+    use crate::app::tests::test_thread_session;
+    use crate::app_event::AppEvent;
+    use crate::app_event::TranscriptExportDestination;
+    use crate::chatwidget::tests::helpers::begin_exec;
+    use crate::chatwidget::tests::helpers::complete_assistant_message;
+    use crate::chatwidget::tests::helpers::end_exec;
+    use crate::chatwidget::tests::helpers::handle_agent_message_delta;
+    use crate::chatwidget::tests::helpers::handle_turn_started;
+    use crate::exec_cell::ExecCell;
+    use codex_app_server_protocol::CommandExecutionOutputDeltaNotification;
+    use codex_app_server_protocol::ServerNotification;
+    use codex_protocol::ThreadId;
+
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let thread = ThreadId::new();
+    let session = test_thread_session(thread, app.config.cwd.to_path_buf());
+    app.chat_widget.handle_thread_session_quiet(session);
+    handle_turn_started(&mut app.chat_widget, "turn-1");
+    let dir = tempfile::tempdir()?;
+    let mut export = async |app: &mut App, name: &str| -> color_eyre::Result<String> {
+        let path = dir.path().join(name);
+        app.app_event_tx.send(AppEvent::ExportTranscript {
+            destination: TranscriptExportDestination::File(path.clone()),
+            loaded_only: true,
+        });
+        while let Ok(event) = events.try_recv() {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+        Ok(std::fs::read_to_string(path)?)
+    };
+
+    let command = begin_exec(&mut app.chat_widget, "cmd", "echo hello");
+    let running = export(&mut app, "running.md").await?;
+    assert!(running.contains("echo hello"));
+    app.chat_widget.handle_server_notification(
+        ServerNotification::CommandExecutionOutputDelta(CommandExecutionOutputDeltaNotification {
+            thread_id: thread.to_string(),
+            turn_id: "turn-1".into(),
+            item_id: "cmd".into(),
+            delta: "later output\n".into(),
+        }),
+        /*replay_kind*/ None,
+    );
+    let output = export(&mut app, "output.md").await?;
+    assert!(output.contains("later output"));
+    end_exec(&mut app.chat_widget, command, "later output\n", "", 0);
+
+    handle_agent_message_delta(&mut app.chat_widget, "First **line**\nsecond");
+    app.chat_widget.on_commit_tick();
+    let partial = export(&mut app, "partial.md").await?;
+    assert!(partial.contains("First **line**\nsecond"));
+    assert!(
+        app.transcript_cells
+            .last()
+            .is_some_and(|cell| cell.as_any().is::<crate::history_cell::AgentMessageCell>())
+    );
+    let mut commands = app
+        .transcript_cells
+        .iter()
+        .filter_map(|cell| cell.as_any().downcast_ref::<ExecCell>());
+    assert!(!commands.next().expect("completed command").is_active());
+    assert!(commands.next().is_none());
+    let before_refusal = app.transcript_cells.len();
+    assert_eq!(export(&mut app, "running.md").await?, running);
+    assert_eq!(app.transcript_cells.len(), before_refusal);
+
+    handle_agent_message_delta(&mut app.chat_widget, " line\n");
+    app.chat_widget.on_commit_tick();
+    complete_assistant_message(
+        &mut app.chat_widget,
+        "msg-1",
+        "First **line**\nsecond line\n",
+        /*phase*/ None,
+    );
+    let finished = export(&mut app, "finished.md").await?;
+    assert_eq!(finished.matches("First").count(), 1);
+    assert!(finished.contains("## Assistant\n\nFirst **line**\nsecond line"));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_export_captures_streamed_markdown_once_without_ending_the_stream() {
     use crate::app_event::AppEvent;
     use crate::chatwidget::tests::helpers::handle_agent_message_delta;

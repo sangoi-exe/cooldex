@@ -596,6 +596,156 @@ async fn complete_managed_worktree_creation(
     }
 }
 
+fn question_notification(thread_id: ThreadId, id: &str) -> ServerNotification {
+    ServerNotification::ItemCompleted(codex_app_server_protocol::ItemCompletedNotification::new(
+        thread_id.to_string(),
+        "source-turn".into(),
+        ThreadItemPayload::AgentMessage {
+            id: id.into(),
+            text: String::new(),
+            phase: None,
+            memory_citation: None,
+            delivery: None,
+            questions: Some(vec![codex_protocol::items::AsyncUserInputQuestion {
+                title: "Which environment?".into(),
+                options: None,
+            }]),
+        },
+        None,
+        0,
+    ))
+}
+
+fn type_question_answer(app: &mut App, thread_id: ThreadId) {
+    app.chat_widget
+        .handle_server_notification(question_notification(thread_id, "source-question"), None);
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    app.chat_widget.handle_paste("Original answer".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+}
+
+const COMMITTED_ANSWER: &str = r#"<send_user_message_question_reply>{"questionItemId":"source-question","question":"Which environment?","answer":"Staging"}</send_user_message_question_reply>"#;
+
+#[tokio::test]
+async fn refreshed_snapshot_replays_only_unsettled_questions() {
+    for status in [TurnStatus::InProgress, TurnStatus::Completed] {
+        let mut app = make_test_app().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        let channel = app.ensure_thread_channel(id);
+        let mut snapshot = {
+            let mut store = channel.store.lock().await;
+            store.push_notification(question_notification(id, "source-question"));
+            store.snapshot()
+        };
+        let live = status == TurnStatus::InProgress;
+        app.apply_refreshed_snapshot_thread(
+            id,
+            AppServerStartedThread {
+                session,
+                turns: vec![test_turn("source-turn", status, vec![])],
+                blocks_direct_input: false,
+                task_tools_available: false,
+            },
+            &mut snapshot,
+        )
+        .await;
+        assert_eq!(
+            app.thread_event_channels[&id]
+                .store
+                .lock()
+                .await
+                .snapshot()
+                .events
+                .len(),
+            usize::from(live)
+        );
+        app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+        assert_eq!(
+            render_bottom_popup(&app.chat_widget, 80).contains("1 question"),
+            live
+        );
+    }
+}
+
+#[tokio::test]
+async fn offscreen_commits_and_archive_settle_parked_answers() -> Result<()> {
+    let (mut app, _events, mut operations) = make_test_app_with_channels().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let id = ThreadId::new();
+    app.chat_widget.insert_str("Keep the main draft");
+    type_question_answer(&mut app, id);
+    let input = app.chat_widget.capture_thread_input_state().unwrap();
+    let drafts = input.questions.clone().unwrap().into_drafts().unwrap();
+    app.agents_overview.input_states.insert(id, input.clone());
+    app.agents_overview
+        .detached_answers
+        .insert(id, drafts.clone());
+    for (text, answered) in [("Staging", false), (COMMITTED_ANSWER, true)] {
+        let receipt = ThreadItemPayload::UserMessage {
+            id: "answer".into(),
+            client_id: None,
+            content: vec![
+                AppServerUserInput::Text {
+                    text: text.into(),
+                    text_elements: vec![],
+                },
+                AppServerUserInput::Image {
+                    image: codex_app_server_protocol::ImageReference::Inline {
+                        url: "data:image/png;base64,AA==".into(),
+                    },
+                    detail: None,
+                },
+            ],
+        };
+        app.handle_app_server_event(
+            &server,
+            AppServerEvent::ServerNotification(Box::new(ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification::new(
+                    id.to_string(),
+                    "reply-turn".into(),
+                    receipt,
+                    None,
+                    0,
+                ),
+            ))),
+        )
+        .await;
+        let parked = app.agents_overview.input_states[&id]
+            .questions
+            .clone()
+            .unwrap();
+        assert_eq!(parked.into_drafts().is_none(), answered);
+        assert_eq!(
+            app.agents_overview.detached_answers[&id]
+                .clone()
+                .into_drafts()
+                .is_none(),
+            answered
+        );
+    }
+    app.agents_overview.input_states.insert(id, input.clone());
+    app.agents_overview.detached_answers.insert(id, drafts);
+    app.handle_app_server_event(
+        &server,
+        AppServerEvent::ServerNotification(Box::new(ServerNotification::ThreadArchived(
+            ThreadArchivedNotification {
+                thread_id: id.to_string(),
+            },
+        ))),
+    )
+    .await;
+    assert!(!app.agents_overview.detached_answers.contains_key(&id));
+    let mut expected = input;
+    expected.questions = None;
+    assert_eq!(app.agents_overview.input_states[&id], expected);
+    assert!(operations.try_recv().is_err());
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()> {
     let (mut app, codex_home) = make_history_test_app().await?;
@@ -629,6 +779,9 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
     .await?;
     app.ensure_thread_channel(thread_id).mark_external_writer();
     app.chat_widget.insert_str("Retained draft");
+    type_question_answer(&mut app, thread_id);
+    app.chat_widget
+        .handle_server_notification(question_notification(thread_id, "unanswered"), None);
     app.chat_widget.show_external_writer_thread();
     crate::legacy_core::config::set_project_trust_level(
         app.config.codex_home.as_path(),
@@ -653,10 +806,17 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
     assert_eq!(recorded_params(&requests, "thread/resume").len(), 1);
     assert!(recorded_params(&requests, "thread/unsubscribe").is_empty());
     assert!(!app.chat_widget.is_external_writer_view());
+    let summary = render_bottom_popup(&app.chat_widget, 80);
+    assert!(summary.contains("1 answer draft"), "{summary}");
+    assert!(!summary.contains("1 question"), "{summary}");
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
         "Retained draft"
     );
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("Original answer"));
     proxy.abort();
     Ok(())
 }
@@ -2811,6 +2971,7 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
     };
     let mut items = vec![
         user_item("older-visible-prompt", "older visible prompt"),
+        user_item("older-answer", COMMITTED_ANSWER),
         agent_item("boundary-output".into(), "boundary output".into()),
         user_item("middle-visible-prompt", "middle visible prompt"),
     ];
@@ -2900,6 +3061,8 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
             .collect::<Vec<_>>(),
         vec!["middle visible prompt", "newer visible prompt"]
     );
+    type_question_answer(&mut app, thread_id);
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("1 question"));
     app.backtrack.overlay_preview_active = true;
     app.backtrack.nth_user_message = 1;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -2926,6 +3089,8 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
     app.handle_older_history_page(&mut tui, &mut app_server, thread_id, &cursor, Ok(page))
         .await?;
 
+    assert!(!render_bottom_popup(&app.chat_widget, 80).contains("1 question"));
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
     let visible_user_messages = app
         .transcript_cells
         .iter()
@@ -2936,11 +3101,12 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
         visible_user_messages,
         vec![
             "older visible prompt",
+            "> Which environment?\n\nStaging",
             "middle visible prompt",
             "newer visible prompt"
         ]
     );
-    assert_eq!(app.backtrack.nth_user_message, 2);
+    assert_eq!(app.backtrack.nth_user_message, 3);
     let area = ratatui::layout::Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 12,
     );
@@ -2970,6 +3136,9 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
         ),
         @r"
     older visible prompt
+    > Which environment?
+
+    Staging
     middle visible prompt
     newer visible prompt
     highlighted: newer visible prompt

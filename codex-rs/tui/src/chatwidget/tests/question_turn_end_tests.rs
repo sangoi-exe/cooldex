@@ -59,7 +59,13 @@ async fn question_turn_end_retains_open_drafts_and_ignores_stale_completion() {
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
     chat.handle_key_event(KeyEvent::from(KeyCode::Char('e')));
 
+    chat.input_queue
+        .queued_user_messages
+        .push_back(UserMessage::from("queued prompt").into());
     handle_turn_completed(&mut chat, "ended-turn", /*duration_ms*/ None);
+    assert!(chat.turn_lifecycle.agent_turn_running);
+    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+    assert!(ops.try_recv().is_err());
     assert_eq!(chat.bottom_pane.question_editor().live_count(), 2);
     assert!(chat.bottom_pane.question_editor().expanded);
     handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);
@@ -67,6 +73,8 @@ async fn question_turn_end_retains_open_drafts_and_ignores_stale_completion() {
     assert_eq!(chat.bottom_pane.composer_text_elements(), vec![element]);
     assert_eq!(chat.bottom_pane.question_editor().live_count(), 0);
     assert!(render_bottom_popup(&chat, 80).contains("2 answer drafts"));
+    assert!(matches!(ops.try_recv().unwrap(), Op::UserTurn { .. }));
+    assert!(chat.input_queue.queued_user_messages.is_empty());
     assert!(ops.try_recv().is_err());
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert!(render_bottom_popup(&chat, 80).contains("Under 250"));

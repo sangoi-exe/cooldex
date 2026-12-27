@@ -7,6 +7,20 @@
 use super::*;
 
 impl ChatWidget {
+    pub(crate) fn reconcile_question_receipt(&mut self, content: &[UserInput]) {
+        let ids = crate::bottom_pane::QuestionState::committed_answer_ids(content);
+        if ids.is_empty() {
+            return;
+        }
+        let displayed_answer_changed = self.bottom_pane.question_editor().resolve_answers(&ids);
+        if displayed_answer_changed && !self.bottom_pane.has_active_view() {
+            self.bottom_pane.key_chord_reset_requested = true;
+        }
+        self.clear_resolved_question_notification();
+        self.refresh_pending_input_preview();
+        self.request_redraw();
+    }
+
     /// Restores the active typed reasoning item after a thread switch or session refresh.
     /// Its completion carries the full summary if the bounded event buffer lost earlier deltas.
     pub(crate) fn restore_active_reasoning_item(
@@ -266,20 +280,7 @@ impl ChatWidget {
                 content,
                 client_id,
             } => {
-                if let Some(replies) = crate::async_question_reply::parse_input(&content) {
-                    let ids = replies
-                        .into_iter()
-                        .map(|reply| reply.question_item_id)
-                        .collect::<Vec<_>>();
-                    let displayed_answer_changed =
-                        self.bottom_pane.question_editor().resolve_answers(&ids);
-                    if displayed_answer_changed && !self.bottom_pane.has_active_view() {
-                        self.bottom_pane.key_chord_reset_requested = true;
-                    }
-                    self.clear_resolved_question_notification();
-                    self.refresh_pending_input_preview();
-                    self.request_redraw();
-                }
+                self.reconcile_question_receipt(&content);
                 self.on_committed_user_message(
                     &content,
                     client_id.as_deref(),

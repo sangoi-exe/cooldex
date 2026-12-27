@@ -529,8 +529,13 @@ impl App {
             }
             AppEvent::ExportTranscript { destination, loaded_only } => {
                 if let Err(error) = self.export_transcript(tui, app_server, destination, loaded_only).await {
-                    self.chat_widget
-                        .add_error_message(format!("Export failed: {error}"));
+                    let message = format!("Export failed: {error}");
+                    // Merge-safety anchor: a history notice can split an unfinished inline answer.
+                    if loaded_only || self.chat_widget.is_user_turn_pending_or_running() {
+                        self.chat_widget.show_live_export_feedback(message);
+                    } else {
+                        self.chat_widget.add_error_message(message);
+                    }
                 }
                 if self.chat_widget.no_modal_or_popup_active() {
                     self.chat_widget

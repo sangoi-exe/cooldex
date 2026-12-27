@@ -440,6 +440,15 @@ impl ChatWidget {
         notification: TurnCompletedNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        // Merge-safety anchor: a late terminal must not finalize the newer turn or release its queue.
+        if replay_kind.is_none()
+            && self
+                .last_turn_id()
+                .is_some_and(|id| id != notification.turn.id)
+        {
+            self.retire_questions(Some(&notification.turn.id));
+            return;
+        }
         // User-message dedupe only suppresses the app-server echo of a prompt
         // this TUI already rendered locally. Once that turn ends, another
         // client can submit the same text and it still needs its own user cell.

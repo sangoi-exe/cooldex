@@ -458,56 +458,6 @@ impl App {
             {
                 blank.session = session.clone();
             }
-            let mut previous_thread_ids =
-                Vec::from_iter(self.thread_event_channels.keys().copied());
-            previous_thread_ids.extend(
-                self.agent_navigation
-                    .tracked_thread_ids()
-                    .into_iter()
-                    .filter(|thread_id| !self.thread_event_channels.contains_key(thread_id)),
-            );
-            let mut previous_running_thread_ids = Vec::new();
-            let mut previous_pending_requests = Vec::new();
-            for thread_id in &previous_thread_ids {
-                if self.side_threads.contains_key(thread_id) {
-                    continue;
-                }
-                if let Some(channel) = self.thread_event_channels.get(thread_id) {
-                    let store = channel.store.lock().await;
-                    if store.active_turn_id().is_some() {
-                        previous_running_thread_ids.push(*thread_id);
-                    }
-                    if let Some(input_state) = store.input_state.clone() {
-                        self.agents_overview
-                            .input_states
-                            .insert(*thread_id, input_state);
-                    }
-                    let requests: Vec<_> = store
-                        .pending_replay_requests()
-                        .into_iter()
-                        .filter_map(|request| {
-                            self.pending_app_server_requests.buffered_request(request)
-                        })
-                        .collect();
-                    if !requests.is_empty() {
-                        previous_pending_requests.push((*thread_id, requests));
-                    }
-                } else if self
-                    .agent_navigation
-                    .get(thread_id)
-                    .is_some_and(|entry| entry.is_running)
-                {
-                    previous_running_thread_ids.push(*thread_id);
-                }
-            }
-            if let Some(active_thread_id) = self.current_displayed_thread_id()
-                && let Some(input_state) = self.chat_widget.capture_thread_input_state()
-            {
-                self.agents_overview
-                    .input_states
-                    .insert(active_thread_id, input_state);
-            }
-
             let target_thread = match StartupDraftPump::run_with_optional_draft(
                 startup_draft.as_deref_mut(),
                 tui,
@@ -734,6 +684,56 @@ impl App {
                     }
                 }
             };
+            // Merge-safety anchor: failed reads and canceled trust prompts must leave the outgoing queue solely with the displayed widget.
+            let mut previous_thread_ids =
+                Vec::from_iter(self.thread_event_channels.keys().copied());
+            previous_thread_ids.extend(
+                self.agent_navigation
+                    .tracked_thread_ids()
+                    .into_iter()
+                    .filter(|thread_id| !self.thread_event_channels.contains_key(thread_id)),
+            );
+            let mut previous_running_thread_ids = Vec::new();
+            let mut previous_pending_requests = Vec::new();
+            for thread_id in &previous_thread_ids {
+                if self.side_threads.contains_key(thread_id) {
+                    continue;
+                }
+                if let Some(channel) = self.thread_event_channels.get(thread_id) {
+                    let store = channel.store.lock().await;
+                    if store.active_turn_id().is_some() {
+                        previous_running_thread_ids.push(*thread_id);
+                    }
+                    if let Some(input_state) = store.input_state.clone() {
+                        self.agents_overview
+                            .input_states
+                            .insert(*thread_id, input_state);
+                    }
+                    let requests: Vec<_> = store
+                        .pending_replay_requests()
+                        .into_iter()
+                        .filter_map(|request| {
+                            self.pending_app_server_requests.buffered_request(request)
+                        })
+                        .collect();
+                    if !requests.is_empty() {
+                        previous_pending_requests.push((*thread_id, requests));
+                    }
+                } else if self
+                    .agent_navigation
+                    .get(thread_id)
+                    .is_some_and(|entry| entry.is_running)
+                {
+                    previous_running_thread_ids.push(*thread_id);
+                }
+            }
+            if let Some(active_thread_id) = previous_displayed_thread_id
+                && let Some(input_state) = self.chat_widget.capture_thread_input_state()
+            {
+                self.agents_overview
+                    .input_states
+                    .insert(active_thread_id, input_state);
+            }
             for (thread_id, requests) in previous_pending_requests {
                 self.agents_overview
                     .dispatched_requests
