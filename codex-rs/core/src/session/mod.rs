@@ -60,6 +60,7 @@ use crate::parse_turn_item;
 use crate::realtime_conversation::RealtimeConversationManager;
 use crate::realtime_history::RealtimeEventOrder;
 use crate::session::step_context::StepContext;
+use crate::session::step_context::StepSelection;
 use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::step_settings::StepSettings;
 use crate::session::step_settings::validate_live_approval_review;
@@ -4360,6 +4361,7 @@ impl Session {
         self.capture_step_context_with_required_mcp_servers(
             turn_context,
             cancellation_token,
+            /*selection*/ None,
             /*required_servers*/ &[],
             /*required_plugins*/ &HashSet::new(),
         )
@@ -4367,10 +4369,11 @@ impl Session {
     }
 
     /// Captures and retains a step with the required MCP startup dependencies.
-    pub(crate) async fn capture_step_context_with_required_mcp_servers(
+    async fn capture_step_context_with_required_mcp_servers(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
+        selection: Option<StepSelection>,
         required_servers: &[String],
         required_plugins: &HashSet<String>,
     ) -> CodexResult<Arc<StepContext>> {
@@ -4378,6 +4381,7 @@ impl Session {
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
+                selection,
                 required_servers,
                 required_plugins,
             )
@@ -4396,6 +4400,7 @@ impl Session {
         self.capture_step_context_inner(
             turn_context,
             cancellation_token,
+            /*selection*/ None,
             /*required_servers*/ &[],
             /*required_plugins*/ &HashSet::new(),
         )
@@ -4406,14 +4411,11 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "step settings and both environment snapshots must be captured under active_turn then state"
     )]
-    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
-    async fn capture_step_context_inner(
-        self: &Arc<Self>,
-        turn_context: Arc<TurnContext>,
+    async fn capture_step_selection(
+        &self,
+        turn_context: &TurnContext,
         cancellation_token: &CancellationToken,
-        required_servers: &[String],
-        required_plugins: &HashSet<String>,
-    ) -> CodexResult<Arc<StepContext>> {
+    ) -> CodexResult<StepSelection> {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
@@ -4454,6 +4456,36 @@ impl Session {
                 settings = Arc::new(inherited_settings);
             }
         }
+        let environments = environments.or_cancel(cancellation_token).await?;
+        Ok(StepSelection {
+            settings,
+            inherited_environments: inherited_environments.unwrap_or_else(|| environments.clone()),
+            environments,
+        })
+    }
+
+    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
+    async fn capture_step_context_inner(
+        self: &Arc<Self>,
+        turn_context: Arc<TurnContext>,
+        cancellation_token: &CancellationToken,
+        selection: Option<StepSelection>,
+        required_servers: &[String],
+        required_plugins: &HashSet<String>,
+    ) -> CodexResult<Arc<StepContext>> {
+        // Merge-safety anchor: a live update during a prompt hook belongs to the next
+        // request, not the one that already admitted an attachment.
+        let StepSelection {
+            settings,
+            environments,
+            inherited_environments,
+        } = match selection {
+            Some(selection) => selection,
+            None => {
+                self.capture_step_selection(&turn_context, cancellation_token)
+                    .await?
+            }
+        };
         let dynamic_tools = self.dynamic_tools().await;
         let token_budget = token_budget::resolve_token_budget(
             turn_context.configured_token_budget.as_ref(),
@@ -4461,8 +4493,6 @@ impl Session {
             settings.model_info.as_ref(),
         );
         let session_telemetry = settings.telemetry(&turn_context.session_telemetry);
-        let environments = environments.or_cancel(cancellation_token).await?;
-        let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
         // Keep both preparation futures off caller stacks while they are live together.
         let load_agents_md = Box::pin(async {
             let (loaded_agents_md, warnings) = self

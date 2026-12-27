@@ -1,18 +1,33 @@
 use super::super::ConfigManager;
-use super::super::Source;
-use super::super::ThreadPublication;
 use super::super::TurnAdmission;
 use super::super::admit_answer;
 use super::super::answer_request;
+use super::super::tests::StartupGate;
+use super::super::tests::install_publisher;
+use super::super::tests::route_while_gated;
 use super::*;
+use codex_extension_api::ContextualUserFragment;
 use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionMetrics;
+use codex_extension_api::TurnInputContext;
+use codex_extension_api::TurnInputContributor;
 use codex_protocol::models::ImageReference;
+use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemAccessMode;
+use codex_protocol::permissions::FileSystemPath;
+use codex_protocol::permissions::FileSystemSandboxEntry;
+use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::user_input::UserInput;
 use codex_wpp_server::Answer;
 use codex_wpp_server::QuestionRef;
 use pretty_assertions::assert_eq;
+use std::time::Duration;
+use tokio::time::timeout;
 
 fn question(caption: &str) -> Answer {
     Answer {
@@ -172,12 +187,10 @@ print(json.dumps({"decision":"block", "reason":"rejected by test"}))
         .await?;
     let store = test.codex.thread_extension_data();
     let documents = store.get_or_init(Documents::default);
-    let publication = ThreadPublication::new(&Source::Lead, test.cwd.path(), true);
     let mut reply = question("");
     reply.question = None;
     reply.thread_id = test.session_configured.thread_id.to_string();
-    reply.publisher_id = publication.publisher_id.clone();
-    store.insert(publication);
+    reply.publisher_id = install_publisher(&test.codex);
     reply.attachment = Some(Attachment {
         kind: AttachmentKind::Document,
         filename: Some("notes.txt".into()),
@@ -197,6 +210,154 @@ print(json.dumps({"decision":"block", "reason":"rejected by test"}))
     let path = std::fs::read_to_string(test.home.path().join("observed"))?;
     assert!(!Path::new(&path).exists());
     assert_eq!(documents.0.lock().unwrap().bytes, 0);
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct PreparedPrompts(Mutex<Vec<String>>);
+
+impl TurnInputContributor for PreparedPrompts {
+    fn contribute<'a>(
+        &'a self,
+        input: TurnInputContext<'a>,
+        _: Option<Arc<dyn ExtensionMetrics>>,
+        _: &'a ExtensionData,
+        _: &'a ExtensionData,
+        _: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<Box<dyn ContextualUserFragment + Send>>> {
+        Box::pin(async move {
+            for part in input.user_input {
+                if let UserInput::Text { text, .. } = part {
+                    self.0.lock().unwrap().push(text);
+                }
+            }
+            Vec::new()
+        })
+    }
+}
+
+#[tokio::test]
+async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -> anyhow::Result<()>
+{
+    core_test_support::skip_if_no_network!(Ok(()));
+    let gate = Arc::new(StartupGate::default());
+    let prepared = Arc::new(PreparedPrompts::default());
+    let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(gate.clone());
+    registry.turn_input_contributor(prepared.clone());
+    let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
+    let test = core_test_support::test_codex::test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_config(|config| {
+            let mut policy = FileSystemSandboxPolicy::default();
+            policy.entries.push(FileSystemSandboxEntry {
+                path: FileSystemPath::GlobPattern {
+                    pattern: "/tmp/codex-whatsapp-*/*.denied".into(),
+                },
+                access: FileSystemAccessMode::Deny,
+                missing_path_behavior: None,
+            });
+            config
+                .permissions
+                .set_permission_profile(PermissionProfile::from_runtime_permissions(
+                    &policy,
+                    NetworkSandboxPolicy::Restricted,
+                ))
+                .unwrap();
+        })
+        .build_with_environment(
+            &server,
+            core_test_support::test_codex::TestEnv::local().await?,
+        )
+        .await?;
+    let documents = test
+        .codex
+        .thread_extension_data()
+        .get_or_init(Documents::default);
+    let config_manager =
+        ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
+    let admission = TurnAdmission::default();
+    let route = |reply| {
+        route_while_gated(
+            Arc::downgrade(&test.thread_manager),
+            config_manager.clone(),
+            admission.clone(),
+            reply,
+        )
+    };
+    let mut original = question("ordinary original input");
+    original.question = None;
+    original.thread_id = test.session_configured.thread_id.to_string();
+    original.publisher_id = install_publisher(&test.codex);
+    original.whatsapp_id = "original".into();
+    let mut denied = original.clone();
+    denied.text = "refused caption".into();
+    denied.attachment = Some(Attachment {
+        kind: AttachmentKind::Document,
+        filename: Some("notes.denied".into()),
+        data_base64: "bm90ZXM=".into(),
+    });
+
+    // First refuse an idle opener. Then preempt a valid start before its first model request.
+    for steering in [false, true] {
+        let original_receipt = if steering {
+            let receipt = route(original.clone()).await?;
+            timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+            denied.turn_id = test.codex.installed_turn_id().await.unwrap();
+            Some(receipt)
+        } else {
+            None
+        };
+        denied.whatsapp_id = format!("denied-{steering}");
+        let refusal = route(denied.clone()).await?;
+        if !steering {
+            timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+        }
+        let path = {
+            let storage = documents.0.lock().unwrap();
+            assert_eq!(storage.bytes, 5);
+            std::fs::read_dir(storage.directory.as_ref().unwrap().path())?
+                .next()
+                .expect("pending document")?
+                .path()
+        };
+        assert_eq!(std::fs::read_to_string(&path)?, "notes");
+        gate.release.notify_one();
+        if let Some(receipt) = original_receipt {
+            timeout(Duration::from_secs(10), receipt).await??;
+        }
+        assert!(timeout(Duration::from_secs(10), refusal).await?.is_err());
+        assert!(!path.exists());
+        assert_eq!(documents.0.lock().unwrap().bytes, 0);
+
+        let mut messages = Vec::new();
+        let terminal = core_test_support::wait_for_event(&test.codex, |event| {
+            if let EventMsg::UserMessage(message) = event {
+                messages.push(message.message.clone());
+            }
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        let EventMsg::TurnComplete(completed) = terminal else {
+            unreachable!()
+        };
+        let requests = core_test_support::responses::received_responses_requests(&server).await;
+        if steering {
+            assert_eq!(completed.turn_id, denied.turn_id);
+            assert!(completed.error.is_none());
+            assert_eq!(completed.last_agent_message.as_deref(), Some("Done"));
+            assert_eq!(messages, vec![original.text.clone()]);
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].body_contains_text(&original.text));
+            assert!(!requests[0].body_contains_text(&denied.text));
+            assert!(!requests[0].body_contains_text("Attached document:"));
+        } else {
+            assert!(messages.is_empty());
+            assert!(requests.is_empty());
+        }
+        assert_eq!(*prepared.0.lock().unwrap(), messages);
+    }
     test.codex.shutdown_and_wait().await?;
     Ok(())
 }

@@ -19,6 +19,13 @@ use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::protocol::TurnContextItem;
 use tokio_util::sync::CancellationToken;
 
+// Merge-safety anchor: freeze the model and executors before attachment captions can request tools.
+pub(super) struct StepSelection {
+    pub(super) settings: Arc<ResolvedStepSettings>,
+    pub(super) environments: TurnEnvironmentSnapshot,
+    pub(super) inherited_environments: TurnEnvironmentSnapshot,
+}
+
 /// Request-scoped state that may change between model sampling requests.
 #[derive(Clone)]
 pub(crate) struct StepContext {

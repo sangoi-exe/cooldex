@@ -15,8 +15,8 @@ use crate::hook_environment_executor::with_environment_hooks;
 use crate::hook_runtime::record_pending_input;
 use crate::session::TurnInput;
 use crate::session::session::Session;
+use crate::session::turn::record_unsampled_inputs;
 use crate::session::turn::recordable_inputs;
-use crate::session::turn::run_hooks_and_record_inputs;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
 use crate::state::TurnState;
@@ -90,37 +90,28 @@ impl Session {
                 .take_pending_input_for_turn_state(turn_state)
                 .await,
         );
-        let model_info = context.capture_current_model_info();
         if abort_reason != Some(&TurnAbortReason::Interrupted) {
-            run_hooks_and_record_inputs(
-                self,
-                context,
-                &model_info,
-                &input,
-                PersistContext::Standard,
-            )
-            .await?;
-            return Ok(());
+            return record_unsampled_inputs(self, context, input, PersistContext::Standard).await;
         }
 
+        let model_info = context.capture_current_model_info();
+        let environments = context.initial_environments.refresh_readiness();
         for item in recordable_inputs(&input) {
             let item = item?;
             // Merge-safety anchor: interruption records directly, but the same attachment restrictions apply.
-            if !self
-                .pending_user_message_admissions
-                .accepts_input(&item, context, &model_info)
-            {
+            if !self.pending_user_message_admissions.accepts_input(
+                &item,
+                context,
+                &model_info,
+                &environments,
+            ) {
                 continue;
             }
             // The user must resubmit a prompt that still needs a submit hook.
             if matches!(item.as_ref(), TurnInput::UserInput { .. })
-                && with_environment_hooks(
-                    self,
-                    context,
-                    &context.initial_environments.refresh_readiness(),
-                )
-                .execution_mode_for_event(HookEventName::UserPromptSubmit)
-                .is_some()
+                && with_environment_hooks(self, context, &environments)
+                    .execution_mode_for_event(HookEventName::UserPromptSubmit)
+                    .is_some()
             {
                 continue;
             }

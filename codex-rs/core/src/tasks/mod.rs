@@ -35,7 +35,7 @@ use crate::hook_runtime::run_turn_interrupt_hooks;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn::McpStartupRequirements;
-use crate::session::turn::run_hooks_and_record_inputs;
+use crate::session::turn::record_unsampled_inputs;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnContextBuildError;
@@ -731,14 +731,9 @@ impl Session {
                     return;
                 };
                 // Merge-safety anchor: rejected recipient policy records the claimed original mail through native input hooks without starting a task.
-                let _ = run_hooks_and_record_inputs(
-                    self,
-                    &turn_context,
-                    &turn_context.capture_current_model_info(),
-                    &input,
-                    PersistContext::Standard,
-                )
-                .await;
+                let _ =
+                    record_unsampled_inputs(self, &turn_context, input, PersistContext::Standard)
+                        .await;
                 let error_event = error.to_error_event(None);
                 self.send_event(&turn_context, EventMsg::Error(error_event.clone()))
                     .await;
@@ -951,15 +946,8 @@ impl Session {
                 .input_queue
                 .take_pending_input_for_turn_state(turn_state.as_ref())
                 .await;
-            run_hooks_and_record_inputs(
-                self,
-                &turn_context,
-                &turn_context.capture_current_model_info(),
-                &pending_input,
-                PersistContext::Standard,
-            )
-            .await
-            .map(|_| ())
+            record_unsampled_inputs(self, &turn_context, pending_input, PersistContext::Standard)
+                .await
         };
         if let Some(task) = unadmitted_task {
             // The task never ran; release any task-owned resources.

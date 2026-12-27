@@ -490,19 +490,21 @@ impl Broker {
     fn retire(&mut self, connection: u64, publisher_id: &str) {
         let owns =
             |route: &Route| route.connection == connection && route.publisher_id == publisher_id;
-        self.queue.retain(
-            |pending| !matches!(&pending.kind, SendKind::Publication(route) if owns(route)),
-        );
+        // A normal stop retires replies, not sends already admitted for forwarding.
+        for pending in &mut self.queue {
+            if let SendKind::Publication(route) = &mut pending.kind
+                && owns(route)
+            {
+                route.retired = true;
+            }
+        }
         if let Some(ActiveWork::Send {
             kind: SendKind::Publication(route),
-            permit,
             ..
         }) = &mut self.active
             && owns(route)
         {
-            // Chromium may already have sent it. Keep the returned ID as a tombstone.
             route.retired = true;
-            let _ = permit.send(false);
         }
         for route in self.routes.values_mut() {
             if route.as_ref().is_some_and(owns) {

@@ -1,3 +1,4 @@
+use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
 use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
@@ -22,11 +23,15 @@ pub enum UserMessageAttachment {
 }
 
 impl UserMessageAttachment {
-    fn supported_by(&self, turn: &TurnContext, model: &ModelInfo) -> bool {
+    fn supported_by(
+        &self,
+        turn: &TurnContext,
+        model: &ModelInfo,
+        environments: &TurnEnvironmentSnapshot,
+    ) -> bool {
         match self {
             Self::Image => model.input_modalities.contains(&InputModality::Image),
             Self::LocalDocument(path) => {
-                let environments = turn.initial_environments.refresh_readiness();
                 let Some(TurnEnvironmentState::Ready(primary)) = environments.environments.first()
                 else {
                     return false;
@@ -40,7 +45,11 @@ impl UserMessageAttachment {
                 let sandbox = primary
                     .sandbox_context(turn.granted_permissions(&primary.selection.environment_id));
                 let context = sandbox.policy_context();
-                let policy = sandbox.permissions.file_system_sandbox_policy();
+                let policy = sandbox
+                    .permissions
+                    .clone()
+                    .materialize_project_roots_with_path_uris(&sandbox.workspace_roots)
+                    .file_system_sandbox_policy();
                 policy.resolve_access(&path, &context).can_read()
                     && !ReadDenyMatcher::from_context(&policy, &context)
                         .is_some_and(|matcher| matcher.is_read_denied_uri(&path, &context))
@@ -198,18 +207,27 @@ impl PendingUserMessageAdmissions {
             .map(|entry| entry.target.clone())
     }
 
+    pub(crate) fn has_pending_attachment(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|entry| matches!(entry.target, AdmissionTarget::Recorded(Some(_))))
+    }
+
     pub(crate) fn accepts_input(
         &self,
         input: &TurnInput,
         turn: &TurnContext,
         model: &ModelInfo,
+        environments: &TurnEnvironmentSnapshot,
     ) -> bool {
         if let TurnInput::UserInput {
             client_id: Some(id),
             ..
         } = input
             && let Some(AdmissionTarget::Recorded(Some(attachment))) = self.target(id)
-            && !attachment.supported_by(turn, model)
+            && !attachment.supported_by(turn, model, environments)
         {
             self.settle(
                 id,

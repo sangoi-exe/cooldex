@@ -1,5 +1,4 @@
 use super::*;
-use crate::session::turn::run_hooks_and_record_inputs;
 use crate::user_message_admission::AdmissionTarget;
 use crate::user_message_admission::UserMessageAdmission;
 use crate::user_message_admission::UserMessageAdmissionError;
@@ -9,27 +8,30 @@ use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn recording_checks_the_receiving_environment_including_read_denies() {
-    for deny_glob in [false, true] {
+    let directory = tempfile::tempdir().unwrap();
+    let root = PathUri::from_host_native_path(directory.path()).unwrap();
+    let path = directory.path().join("document.pdf");
+    std::fs::write(&path, "notes").unwrap();
+    for denied in [
+        FileSystemPath::Path { path: root.clone() },
+        FileSystemPath::GlobPattern {
+            pattern: format!("{}/**/*.pdf", directory.path().display()),
+        },
+        FileSystemPath::GlobPattern {
+            pattern: codex_protocol::permissions::project_roots_glob_pattern(std::path::Path::new(
+                "**/*.pdf",
+            )),
+        },
+    ] {
         let (session, mut turn, _rx) = make_session_and_context_with_rx().await;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("document.pdf");
-        std::fs::write(&path, "notes").unwrap();
         let mut policy = PermissionProfile::read_only().file_system_sandbox_policy();
-        let denied = if deny_glob {
-            FileSystemPath::GlobPattern {
-                pattern: format!("{}/**/*.pdf", directory.path().display()),
-            }
-        } else {
-            FileSystemPath::Path {
-                path: PathUri::from_host_native_path(directory.path()).unwrap(),
-            }
-        };
         policy.entries.push(FileSystemSandboxEntry::new(
             denied,
             FileSystemAccessMode::Deny,
         ));
         let active = Arc::get_mut(&mut turn).unwrap();
         let mut environment = active.initial_environments.primary().unwrap().clone();
+        environment.config_mut().workspace_roots = vec![root.clone()];
         environment.config_mut().permission_profile = PermissionProfileSnapshot::legacy(
             PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted),
         );
@@ -60,7 +62,7 @@ async fn recording_checks_the_receiving_environment_including_read_denies() {
             &session,
             &turn,
             &turn.capture_current_model_info(),
-            UserMessageAttachment::LocalDocument(path),
+            UserMessageAttachment::LocalDocument(path.clone()),
             vec![input],
         )
         .await;
@@ -98,20 +100,17 @@ async fn assert_attachment_refused(
         AdmissionTarget::Recorded(Some(attachment)),
     );
     let before = raw_history_items(&session.clone_history().await);
-    let blocked = run_hooks_and_record_inputs(
-        session,
-        turn,
-        model,
-        &[TurnInput::UserInput {
+    let accepted = session.pending_user_message_admissions.accepts_input(
+        &TurnInput::UserInput {
             content,
             client_id: Some(client_id),
             metadata: Default::default(),
-        }],
-        PersistContext::SteeredUserInput,
-    )
-    .await
-    .unwrap();
-    assert!(blocked);
+        },
+        turn,
+        model,
+        &turn.initial_environments,
+    );
+    assert!(!accepted);
     assert!(matches!(
         receipt.try_recv(),
         Ok(Err(UserMessageAdmissionError::Admission(_)))

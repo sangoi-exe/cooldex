@@ -357,7 +357,7 @@ fn plain_quote_is_ordinary_input_and_rendered_input_limit_is_enforced() {
     assert!(answer_request(&answer, None).is_err());
 }
 
-fn install_publisher(thread: &codex_core::CodexThread) -> String {
+pub(super) fn install_publisher(thread: &codex_core::CodexThread) -> String {
     let publication = ThreadPublication::new(&Source::Lead, Path::new("/workspace"), true);
     let id = publication.publisher_id.clone();
     thread.thread_extension_data().insert(publication);
@@ -365,7 +365,7 @@ fn install_publisher(thread: &codex_core::CodexThread) -> String {
 }
 
 // Let the actual bridge finish routing while the turn is gated, without waiting for recording.
-async fn route_while_gated(
+pub(super) async fn route_while_gated(
     manager: Weak<ThreadManager>,
     config_manager: ConfigManager,
     admission: TurnAdmission,
@@ -385,9 +385,9 @@ async fn route_while_gated(
 }
 
 #[derive(Default)]
-struct StartupGate {
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+pub(super) struct StartupGate {
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
 }
 
 impl TurnLifecycleContributor for StartupGate {

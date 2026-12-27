@@ -79,35 +79,46 @@ fn downloaded(kind: AttachmentKind) -> BrowserResult {
 }
 
 #[tokio::test]
-async fn retirement_cuts_queued_and_active_sends_without_reassigning_quotes() {
+async fn retirement_preserves_active_and_queued_sends_without_reassigning_quotes() {
     let mut fixture = BrokerFixture::new(enabled(), save_ok());
     let mut client = fixture.connect().await;
     fixture.initial_status(&mut client, LinkState::Linked).await;
-    client.publish(question("A", 0, "Active", &[])).await;
+    client
+        .publish(text_message("update", TextKind::Update, "Active"))
+        .await;
     let (active, _, permit) = send_parts(fixture.job().await);
-    client.publish(question("A", 1, "Queued", &[])).await;
-    let mut current = question("A", 2, "Current", &[]);
+    client
+        .publish(text_message("final", TextKind::Final, "Queued final"))
+        .await;
+    let mut current = text_message("current", TextKind::Update, "Current");
     current.publisher_id = "replacement".into();
     client.publish(current).await;
     client
         .send(ClientMessage::Retire {
-            publisher_id: "A-publisher".into(),
+            publisher_id: "text-publisher".into(),
         })
         .await;
     client.status().await;
-    assert!(!*permit.borrow());
+    assert!(*permit.borrow());
+    fixture.quote("early", "late", "old");
     fixture.sent(active, "late");
+    let (queued, text, permit) = send_parts(fixture.job().await);
+    assert!(text.contains("Queued final"));
+    assert!(*permit.borrow());
+    fixture.sent(queued, "final");
     let (fresh, text, _) = send_parts(fixture.job().await);
     assert!(text.contains("Current"));
     fixture.sent(fresh, "fresh");
-    fixture.quote("stale", "late", "old");
+    fixture.quote("stale", "final", "old");
     fixture.quote("live", "fresh", "new");
     let answer = client.answer().await;
     assert_eq!(answer.whatsapp_id, "live");
     assert_eq!(answer.publisher_id, "replacement");
-    let (notice, text, _) = send_parts(fixture.job().await);
-    assert!(text.contains("could not deliver"));
-    fixture.sent(notice, "notice");
+    for id in ["early-refusal", "stale-refusal"] {
+        let (notice, text, _) = send_parts(fixture.job().await);
+        assert!(text.contains("could not deliver"));
+        fixture.sent(notice, id);
+    }
     drop(client);
     fixture.stop().await;
 }

@@ -133,6 +133,9 @@ use super::rmcp_client::remote_aware_stdio_server_bin;
 
 #[path = "step_settings/agent_spawn_tests.rs"]
 mod agent_spawn;
+// Merge-safety anchor: recording receipts must cover the model that receives steered media.
+#[cfg(not(target_os = "windows"))]
+mod attachment_admission;
 mod code_mode_notifications;
 mod environment_selection;
 
