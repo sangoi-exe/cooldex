@@ -53,7 +53,7 @@ async fn workspace_switch_validates_and_preserves_managed_login(
             ..Default::default()
         },
     )?;
-    write_models_cache(home.path()).await?;
+    // A pre-login cache would read the parent's access token and would not match the saved account.
     write_chatgpt_auth(
         home.path(),
         ChatGptAuthFixture::new("original-token")

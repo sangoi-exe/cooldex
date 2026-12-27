@@ -428,7 +428,11 @@ enum LateSteer {
 
 impl LateSteer {
     fn has_hook(self) -> bool {
-        !matches!(self, Self::Text | Self::Document | Self::RefusedPhoto)
+        !matches!(self, Self::Document | Self::RefusedPhoto)
+    }
+
+    fn switches_model(self) -> bool {
+        matches!(self, Self::Text | Self::TextAndBlockedDocument)
     }
 
     fn includes_text(self) -> bool {
@@ -463,7 +467,7 @@ impl LateSteer {
 fn install_late_prompt_hook(home: &std::path::Path, steer: LateSteer) {
     let script = home.join("late_prompt.py");
     let block_text = matches!(steer, LateSteer::BlockedText | LateSteer::BothBlocked);
-    let hold_text = steer == LateSteer::TextAndBlockedDocument;
+    let hold_text = steer.switches_model();
     std::fs::write(
         &script,
         r#"import json, sys, time
@@ -552,10 +556,10 @@ async fn final_flush_fixture(
             .with_pre_build_hook(move |home| install_late_prompt_hook(home, steer))
             .with_config(trust_discovered_hooks);
     }
-    if steer == LateSteer::TextAndBlockedDocument {
+    if steer.switches_model() {
         builder = builder
-            .with_model("gpt-5.5")
             .with_model_info_override("late-text-model", |_| {})
+            .with_model("gpt-5.5")
             .with_config(|config| {
                 config
                     .features
@@ -717,7 +721,7 @@ async fn steer_during_final_flush(steer: LateSteer) -> anyhow::Result<()> {
     };
     flush.wait().await;
     let home = test.codex_home_path();
-    if steer == LateSteer::TextAndBlockedDocument {
+    if steer.switches_model() {
         update_model_during_text_hook(&test, &turn_id).await?;
     }
     if let Some(receipt) = receipt {
@@ -806,7 +810,7 @@ async fn steer_during_final_flush(steer: LateSteer) -> anyhow::Result<()> {
     if steer != LateSteer::InjectionAndBlockedDocument {
         assert_deferred_mail(&requests[1]);
     }
-    if steer == LateSteer::TextAndBlockedDocument {
+    if steer.switches_model() {
         assert_eq!(requests[0].body_json()["model"], "gpt-5.5");
         assert_eq!(requests[1].body_json()["model"], "late-text-model");
     }
