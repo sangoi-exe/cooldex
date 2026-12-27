@@ -9,6 +9,7 @@ use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputMode;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
+use test_case::test_case;
 
 const CAPTION: &str = "inspect the steered photo";
 const TEXT: &str = "ordinary text steer";
