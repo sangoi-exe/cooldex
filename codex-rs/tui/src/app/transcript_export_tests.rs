@@ -23,12 +23,16 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
     use crate::chatwidget::tests::helpers::end_exec;
     use crate::chatwidget::tests::helpers::handle_agent_message_delta;
     use crate::chatwidget::tests::helpers::handle_turn_started;
+    use crate::chatwidget::tests::helpers::set_fast_mode_test_catalog;
     use crate::exec_cell::ExecCell;
+    use codex_app_server_protocol::AgentMessageDeltaNotification;
     use codex_app_server_protocol::CommandExecutionOutputDeltaNotification;
     use codex_app_server_protocol::ErrorNotification;
     use codex_app_server_protocol::ServerNotification;
     use codex_app_server_protocol::TurnError;
+    use codex_features::Feature;
     use codex_protocol::ThreadId;
+    use crossterm::event::KeyCode;
 
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -36,6 +40,10 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
     let thread = ThreadId::new();
     let session = test_thread_session(thread, app.config.cwd.to_path_buf());
     app.chat_widget.handle_thread_session_quiet(session);
+    set_fast_mode_test_catalog(&mut app.chat_widget);
+    app.chat_widget.set_model("gpt-5.4");
+    app.chat_widget.set_feature_enabled(Feature::FastMode, true);
+    app.chat_widget.set_side_conversation_active(true);
     handle_turn_started(&mut app.chat_widget, "turn-1");
     let dir = tempfile::tempdir()?;
     let mut export = async |app: &mut App, name: &str| -> color_eyre::Result<String> {
@@ -66,10 +74,31 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
             None,
         );
     };
+    let deny_fast = |app: &mut App| {
+        app.chat_widget.handle_paste("/fast ".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        assert!(app.chat_widget.composer_text_with_pending().is_empty());
+        assert_eq!(app.chat_widget.current_service_tier(), None);
+    };
+    let denial = "'/fast' is unavailable in side conversations";
+    // Merge-safety anchor: preamble consolidation precedes the late item completion, but the command already needs to capture output.
+    app.chat_widget.handle_server_notification(
+        ServerNotification::AgentMessageDelta(AgentMessageDeltaNotification {
+            thread_id: thread.to_string(),
+            turn_id: "turn-1".into(),
+            item_id: "preamble".into(),
+            delta: "Checking files now.\n".into(),
+        }),
+        None,
+    );
+    app.chat_widget.on_commit_tick();
+    report_error(&mut app, "Failed during preamble");
     let command = begin_exec(&mut app.chat_widget, "cmd", "echo hello");
     report_error(&mut app, "Failed during command");
+    deny_fast(&mut app);
     let running = export(&mut app, "running.md").await?;
     assert!(running.contains("Failed during command"));
+    assert_eq!(running.matches(denial).count(), 1);
     assert!(
         !app.transcript_cells
             .iter()
@@ -86,7 +115,16 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
         /*replay_kind*/ None,
     );
     let output = export(&mut app, "output.md").await?;
+    assert_eq!(output.matches("Checking files now.").count(), 1);
+    assert_eq!(output.matches("Failed during preamble").count(), 1);
+    assert!(output.contains("echo hello"));
     assert!(output.contains("later output"));
+    complete_assistant_message(
+        &mut app.chat_widget,
+        "preamble",
+        "Checking files now.\n",
+        None,
+    );
     end_exec(&mut app.chat_widget, command, "later output\n", "", 0);
 
     handle_agent_message_delta(&mut app.chat_widget, "First **line**\nsecond");
@@ -110,6 +148,7 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
 
     // Merge-safety anchor: a different turn's diagnostic must not split the run of assistant fragments.
     report_error(&mut app, "Failed during answer");
+    deny_fast(&mut app);
     handle_agent_message_delta(&mut app.chat_widget, " line\n");
     app.chat_widget.on_commit_tick();
     complete_assistant_message(
@@ -119,6 +158,9 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
         /*phase*/ None,
     );
     let finished = export(&mut app, "finished.md").await?;
+    assert_eq!(finished.matches("Checking files now.").count(), 1);
+    assert_eq!(finished.matches("Failed during preamble").count(), 1);
+    assert_eq!(finished.matches(denial).count(), 2);
     assert_eq!(finished.matches("First").count(), 1);
     assert!(finished.contains("## Assistant\n\nFirst **line**\nsecond line"));
     assert_eq!(finished.matches("Failed during answer").count(), 1);
@@ -128,7 +170,7 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
             .iter()
             .filter(|cell| cell.as_any().is::<AgentMarkdownCell>())
             .count(),
-        1
+        2
     );
     assert!(
         !app.transcript_cells

@@ -181,6 +181,9 @@ pub(super) async fn try_submit_user_turn(
         .await?;
     if app.active_thread_id == Some(thread_id) && app.chat_widget.thread_id() == Some(thread_id) {
         crate::startup_recovery::acknowledged(client_user_message_id);
+        // Merge-safety anchor: park the accepted owner even if TurnStarted has not reached the foreground receiver yet.
+        app.chat_widget
+            .bind_accepted_turn(client_user_message_id, &response.turn.id);
         app.chat_widget
             .record_safety_buffering_turn(response.turn.id, op);
     }

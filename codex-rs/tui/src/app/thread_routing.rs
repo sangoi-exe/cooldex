@@ -1720,7 +1720,7 @@ impl App {
         }
         snapshot.session = Some(session);
         // Merge-safety anchor: settle the editor selected for replay before replacing the old bounded page.
-        let settled = ThreadEventStore::settle_refreshed_questions(
+        let settled = ThreadEventStore::settle_refreshed_input(
             snapshot.turns.iter().chain(&turns),
             snapshot.events.iter(),
             snapshot
@@ -1876,31 +1876,19 @@ impl App {
                 .remember_realtime_delegated_reasoning_turn(turn_id);
         }
         let confirmed_message_ids = snapshot
-            .turns
-            .iter()
-            .flat_map(Turn::item_payloads)
-            .chain(snapshot.events.iter().filter_map(|event| {
-                let ThreadBufferedEvent::Notification(notification) = event else {
-                    return None;
-                };
-                if let ServerNotification::ItemStarted(notification) = notification.as_ref() {
-                    Some(&notification.item.payload)
-                } else if let ServerNotification::ItemCompleted(notification) =
-                    notification.as_ref()
-                {
-                    Some(&notification.item.payload)
-                } else {
-                    None
-                }
-            }))
-            .filter_map(|item| {
-                if let ThreadItemPayload::UserMessage { client_id, .. } = item {
-                    client_id.clone()
-                } else {
-                    None
-                }
+            .input_state
+            .as_mut()
+            .map(|input| {
+                ThreadEventStore::settle_replay_input(
+                    snapshot.turns.iter(),
+                    snapshot.events.iter(),
+                    input,
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         let mut recovered_input = snapshot
             .input_state
             .as_ref()

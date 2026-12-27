@@ -26,8 +26,8 @@ pub(super) struct InputQueueState {
     pub(super) picker_input_release: Option<PickerInputRelease>,
     /// The visible draft confirmed during startup, awaiting the protected-input handoff.
     pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
-    // Merge-safety anchor: replayed starts change the displayed turn, not the owner of the restored queue.
-    pub(super) restored_input_turn_id: Option<String>,
+    // Merge-safety anchor: turn/start can be accepted before its first notification reaches the widget.
+    pub(super) accepted_turn_id: Option<String>,
     /// User inputs queued while a turn is in progress.
     pub(super) queued_user_messages: VecDeque<QueuedUserMessage>,
     /// History records for queued user messages. Slash commands such as `/goal`
@@ -77,7 +77,7 @@ impl InputQueueState {
     pub(super) fn clear(&mut self) {
         self.picker_input_release = None;
         self.startup_submission = None;
-        self.restored_input_turn_id = None;
+        self.accepted_turn_id = None;
         self.recovered_queue = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();

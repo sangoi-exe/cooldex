@@ -403,9 +403,19 @@ impl App {
                 .send(AppEvent::ResetTranscriptForThreadSwitch);
             self.detach_current_thread_for_navigation(app_server, /*destination*/ None)
                 .await;
-            // Merge-safety anchor: the dashboard retains ephemeral sides across root removal. Park the foreground receiver so a later close is handled offscreen.
-            if self.active_side_parent_thread_id().is_some() {
-                self.store_active_thread_receiver().await;
+            // Merge-safety anchor: a confirmed close can still be waiting in the foreground receiver. Reset clears both the receiver and picker liveness.
+            if let Some(side) = self.active_thread_id
+                && self.side_threads.contains_key(&side)
+            {
+                if self
+                    .agent_navigation
+                    .get(&side)
+                    .is_some_and(|entry| entry.is_closed)
+                {
+                    self.discard_closed_side_thread(side).await;
+                } else {
+                    self.store_active_thread_receiver().await;
+                }
             }
             self.reset_thread_event_state().await;
             let init = self.chatwidget_init_for_forked_or_resumed_thread(

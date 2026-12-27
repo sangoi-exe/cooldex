@@ -803,6 +803,19 @@ async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Re
             Vec::new(),
         )
         .await?;
+        if parked && terminal {
+            app.chat_widget
+                .handle_server_notification(turn_started_notification(id, "source-turn"), None);
+            app.chat_widget
+                .apply_external_edit("queued before switching".into());
+            app.chat_widget
+                .handle_key_event(KeyEvent::from(KeyCode::Tab));
+            app.chat_widget.apply_external_edit("ordinary draft".into());
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                vec!["queued before switching"]
+            );
+        }
         type_question_answer(&mut app, id);
         app.chat_widget
             .handle_server_notification(question_notification(id, "blank"), None);
@@ -858,6 +871,12 @@ async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Re
                 .iter()
                 .all(|turn| turn.id != "source-turn")
         );
+        if parked && terminal {
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "queued before switching\nordinary draft"
+            );
+        }
         let summary = render_bottom_popup(&app.chat_widget, 80);
         let mut editor = crate::bottom_pane::AsyncQuestions::new(
             app.app_event_tx.clone(),

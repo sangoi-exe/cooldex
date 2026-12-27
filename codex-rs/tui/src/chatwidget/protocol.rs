@@ -27,11 +27,7 @@ impl ChatWidget {
                     && error.error.codex_error_info
                         != Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation)
                 {
-                    self.defer_or_handle(
-                        error.error.message,
-                        InterruptManager::push_diagnostic,
-                        Self::insert_diagnostic_now,
-                    );
+                    self.defer_or_insert_diagnostic(error.error.message);
                 }
             }
             return;
@@ -542,10 +538,7 @@ impl ChatWidget {
                     TurnAbortReason::Interrupted
                 };
                 // Merge-safety anchor: an old header or buffered interruption cannot drain input captured during a later turn.
-                if replay_kind.is_some()
-                    && self.input_queue.restored_input_turn_id.as_deref()
-                        != Some(notification.turn.id.as_str())
-                {
+                if replay_kind.is_some() {
                     if self.last_turn_id() == Some(notification.turn.id.as_str()) {
                         self.finalize_turn();
                     }

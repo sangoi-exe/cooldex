@@ -708,6 +708,14 @@ impl ChatWidget {
         }
     }
 
+    pub(crate) fn bind_accepted_turn(&mut self, client_id: &str, turn_id: &str) {
+        if self.input_queue.user_turn_pending_start
+            && self.input_queue.pending_user_message_client_id.as_deref() == Some(client_id)
+        {
+            self.input_queue.accepted_turn_id = Some(turn_id.to_owned());
+        }
+    }
+
     pub(crate) fn capture_thread_input_state(&mut self) -> Option<ThreadInputState> {
         self.cancel_image_submission();
         let draft = self.bottom_pane.composer_recovery_snapshot();
@@ -754,10 +762,14 @@ impl ChatWidget {
             status_surface_overrides: self.status_surface_overrides.clone(),
             task_running: self.bottom_pane.is_task_running(),
             agent_turn_running: self.turn_lifecycle.agent_turn_running,
-            input_turn_id: self
-                .last_turn_id()
-                .filter(|_| self.turn_lifecycle.agent_turn_running)
-                .map(str::to_owned),
+            input_turn_id: if self.turn_lifecycle.agent_turn_running {
+                self.last_turn_id().map(str::to_owned)
+            } else if self.input_queue.user_turn_pending_start {
+                self.input_queue.accepted_turn_id.clone()
+            } else {
+                None
+            },
+            input_interrupted: false,
         })
     }
 
@@ -770,13 +782,32 @@ impl ChatWidget {
             .as_ref()
             .and_then(|state| state.provider_error.clone());
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
-        let restored_task_running =
-            preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
-        if let Some(input_state) = input_state {
+        let interrupted = input_state.as_ref().is_some_and(|input| {
+            input.input_interrupted
+                && !input.reconnect_pending
+                && !input.has_unconfirmed_messages()
+                && !input.recovered_queue
+        });
+        let restored_task_running = preserve_in_flight_turn
+            && !interrupted
+            && input_state.as_ref().is_some_and(|state| state.task_running);
+        if let Some(mut input_state) = input_state {
             self.restore_question_state(input_state.questions);
-            self.input_queue.restored_input_turn_id = input_state
+            if interrupted {
+                input_state.user_turn_pending_start = false;
+                input_state.agent_turn_running = false;
+                input_state.submit_pending_steers_after_interrupt = false;
+                input_state.safety_buffering_prompt = None;
+            }
+            if preserve_in_flight_turn
+                && input_state.user_turn_pending_start
+                && input_state.input_turn_id.is_none()
+            {
+                input_state.recovered_queue = true;
+            }
+            self.input_queue.accepted_turn_id = input_state
                 .input_turn_id
-                .filter(|_| preserve_in_flight_turn);
+                .filter(|_| preserve_in_flight_turn && input_state.user_turn_pending_start);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.picker_input_release = input_state.picker_input_release;
             self.input_queue.startup_submission = input_state.startup_submission;
@@ -852,6 +883,10 @@ impl ChatWidget {
             self.safety_buffering_source = UserMessageSource::Prompt;
             self.input_queue.clear();
             self.restore_composer_state(Default::default());
+        }
+        // Merge-safety anchor: consume only the settled parked input. Replaying its notice must not retry steers or finalize a newer turn.
+        if interrupted && let Some(combined) = self.drain_pending_messages_for_restore() {
+            self.restore_composer_state(combined);
         }
         self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
             || !self.input_queue.pending_steers.is_empty();

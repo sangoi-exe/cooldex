@@ -177,12 +177,17 @@ impl App {
             metadata.remove("safety_block");
             metadata.remove("safety_recourse");
         }
-        // A picker can leave an old runtime's close notification queued while the same thread
-        // is resumed. Thread IDs survive reloads, so confirm that the displayed thread is still
-        // unloaded before routing a close that would exit the TUI or switch away from it.
-        if let ServerNotification::ThreadClosed(closed) = &notification
-            && let Ok(thread_id) = ThreadId::from_string(&closed.thread_id)
+        // Merge-safety anchor: archive tears down a loaded root before replying. A picker can restore it before the foreground processes the old removal broadcasts.
+        let removal = match &notification {
+            ServerNotification::ThreadClosed(closed) => Some(&closed.thread_id),
+            ServerNotification::ThreadArchived(archived) => Some(&archived.thread_id),
+            _ => None,
+        };
+        if let Some(id) = removal
+            && let Ok(thread_id) = ThreadId::from_string(id)
             && self.current_displayed_thread_id() == Some(thread_id)
+            && (matches!(&notification, ServerNotification::ThreadClosed(_))
+                || self.primary_thread_id == Some(thread_id))
         {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 5);
             for attempt in 0..2 {
@@ -195,7 +200,7 @@ impl App {
                                 "thread-closed-{thread_id}-{attempt}"
                             )),
                             params: ThreadReadParams {
-                                thread_id: closed.thread_id.clone(),
+                                thread_id: id.clone(),
                                 include_turns: false,
                             },
                         }),
@@ -497,13 +502,15 @@ impl App {
                         {
                             questions.resolve_answers(&ids);
                         }
-                        if let Some(client_id) = client_id
-                            && input
+                        if let Some(client_id) = client_id {
+                            input.note_input_receipt(client_id, &item.turn_id);
+                            if input
                                 .pending_steers
                                 .front()
                                 .is_some_and(|pending| pending.client_id == *client_id)
-                        {
-                            input.pending_steers.pop_front();
+                            {
+                                input.pending_steers.pop_front();
+                            }
                         }
                     }
                 }

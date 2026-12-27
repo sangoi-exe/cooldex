@@ -219,8 +219,9 @@ pub(crate) struct ThreadInputState {
     pub(super) status_surface_overrides: StatusSurfaceOverrides,
     pub(super) task_running: bool,
     pub(super) agent_turn_running: bool,
-    // Merge-safety anchor: keep the running input owner's identity across a thread switch, not just its busy flag.
+    // Merge-safety anchor: keep the accepted or running owner and its interruption across bounded replacement until the input is restored.
     pub(super) input_turn_id: Option<String>,
+    pub(super) input_interrupted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -929,10 +930,43 @@ impl ChatWidget {
 }
 
 impl ThreadInputState {
+    pub(crate) fn note_input_receipt(&mut self, client_id: &str, turn_id: &str) {
+        if self.user_turn_pending_start
+            && self.input_turn_id.is_none()
+            && self.pending_user_message_client_id.as_deref() == Some(client_id)
+        {
+            self.input_turn_id = Some(turn_id.to_owned());
+        }
+    }
+
+    pub(crate) fn settle_interrupted_input(
+        &mut self,
+        interrupted: &HashSet<&str>,
+        confirmed: &HashSet<&str>,
+    ) {
+        if self
+            .input_turn_id
+            .as_deref()
+            .is_some_and(|id| interrupted.contains(id))
+        {
+            self.input_interrupted = true;
+        }
+        if !self.input_interrupted {
+            return;
+        }
+        if self.reconnect_pending || self.has_unconfirmed_messages() {
+            self.recovered_queue = true;
+            return;
+        }
+        self.pending_steers
+            .retain(|pending| !confirmed.contains(pending.client_id.as_str()));
+    }
+
     // Merge-safety anchor: fork handoffs can carry local prompt input, never the original thread's question identities.
     pub(crate) fn for_fork(mut self) -> Self {
         self.questions = None;
         self.input_turn_id = None;
+        self.input_interrupted = false;
         self
     }
 

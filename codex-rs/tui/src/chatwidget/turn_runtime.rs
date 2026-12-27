@@ -86,6 +86,7 @@ impl ChatWidget {
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
         self.input_queue.user_turn_pending_start = false;
+        self.input_queue.accepted_turn_id = None;
         self.reset_safety_buffering_for_turn_start();
         self.turn_lifecycle.start(Instant::now());
         self.transcript.reset_turn_flags();
@@ -189,6 +190,7 @@ impl ChatWidget {
         self.status_state.reasoning_resume_turn_id = None;
         self.reasoning_header = None;
         self.input_queue.user_turn_pending_start = false;
+        self.input_queue.accepted_turn_id = None;
         self.clear_active_hook_cell();
         self.clear_guardian_review_status();
         self.turn_lifecycle.finish();
@@ -275,6 +277,7 @@ impl ChatWidget {
         self.clear_active_hook_cell();
         // Reset running state and clear streaming buffers.
         self.input_queue.user_turn_pending_start = false;
+        self.input_queue.accepted_turn_id = None;
         self.clear_guardian_review_status();
         self.turn_lifecycle.finish();
         self.status_state.program_status_after_turn = if self.thread_usage.replaying_turn_completion

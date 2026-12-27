@@ -87,7 +87,8 @@ impl ChatWidget {
     ) {
         self.transcript.last_status_copy_targets = None;
         if self.active_side_conversation {
-            self.add_error_message(format!(
+            // Merge-safety anchor: defer only the denial notice, not live-input cleanup or slash recall.
+            self.defer_or_insert_diagnostic(format!(
                 "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
                 command.name
             ));

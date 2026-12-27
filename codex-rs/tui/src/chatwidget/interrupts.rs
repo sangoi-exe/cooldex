@@ -100,6 +100,17 @@ impl InterruptManager {
         self.queue.push_back(QueuedInterrupt::Diagnostic(message));
     }
 
+    // Merge-safety anchor: early consolidation releases only the ready prefix, never a protected prompt or a later lifecycle event.
+    pub(super) fn pop_ready_diagnostic(&mut self) -> Option<String> {
+        match self
+            .queue
+            .pop_front_if(|queued| matches!(queued, QueuedInterrupt::Diagnostic(_)))
+        {
+            Some(QueuedInterrupt::Diagnostic(message)) => Some(message),
+            _ => None,
+        }
+    }
+
     /// Merge-safety anchor: termination must also deliver deferred diagnostics without opening queued prompts.
     pub(crate) fn flush_activity(&mut self, chat: &mut ChatWidget) {
         let mut pending_prompts = VecDeque::new();

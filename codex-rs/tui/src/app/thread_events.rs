@@ -103,12 +103,65 @@ impl ThreadEventStore {
         }
     }
 
-    // Merge-safety anchor: capture explicit terminals before discarding buffered events. An absent turn in a bounded page is not a terminal.
-    pub(super) fn settle_refreshed_questions<'a>(
+    // Merge-safety anchor: only an exact submission receipt identifies an unresolved start. An interruption can outlive that receipt or be folded into a loaded header.
+    pub(super) fn settle_replay_input<'a>(
         turns: impl Iterator<Item = &'a Turn>,
         events: impl Iterator<Item = &'a ThreadBufferedEvent>,
-        input: Option<&mut ThreadInputState>,
+        input: &mut ThreadInputState,
+    ) -> HashSet<&'a str> {
+        let mut interrupted = HashSet::new();
+        let mut confirmed = HashSet::new();
+        let mut receipt = |turn_id: &str, item: &'a ThreadItemPayload| {
+            if let ThreadItemPayload::UserMessage {
+                client_id: Some(client_id),
+                ..
+            } = item
+            {
+                input.note_input_receipt(client_id, turn_id);
+                confirmed.insert(client_id.as_str());
+            }
+        };
+        for turn in turns {
+            if turn.status == TurnStatus::Interrupted {
+                interrupted.insert(turn.id.as_str());
+            }
+            for item in turn.item_payloads() {
+                receipt(&turn.id, item);
+            }
+        }
+        for event in events {
+            let ThreadBufferedEvent::Notification(notification) = event else {
+                continue;
+            };
+            match notification.as_ref() {
+                ServerNotification::ItemStarted(item) => receipt(&item.turn_id, &item.item.payload),
+                ServerNotification::ItemCompleted(item) => {
+                    receipt(&item.turn_id, &item.item.payload)
+                }
+                ServerNotification::TurnCompleted(done) => {
+                    if done.turn.status == TurnStatus::Interrupted {
+                        interrupted.insert(done.turn.id.as_str());
+                    }
+                    for item in done.turn.item_payloads() {
+                        receipt(&done.turn.id, item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        input.settle_interrupted_input(&interrupted, &confirmed);
+        confirmed
+    }
+
+    // Merge-safety anchor: capture explicit terminals before discarding buffered events. An absent turn in a bounded page is not a terminal.
+    pub(super) fn settle_refreshed_input<'a>(
+        turns: impl Iterator<Item = &'a Turn> + Clone,
+        events: impl Iterator<Item = &'a ThreadBufferedEvent> + Clone,
+        mut input: Option<&mut ThreadInputState>,
     ) -> HashSet<String> {
+        if let Some(input) = input.as_deref_mut() {
+            Self::settle_replay_input(turns.clone(), events.clone(), input);
+        }
         let buffered = events.filter_map(|event| {
             let ThreadBufferedEvent::Notification(notification) = event else {
                 return None;
@@ -215,7 +268,7 @@ impl ThreadEventStore {
 
     pub(super) fn rebase_buffer_for_session_refresh(&mut self, incoming: &[Turn]) {
         // Merge-safety anchor: an evicted terminal may survive only on the outgoing header.
-        let settled = Self::settle_refreshed_questions(
+        let settled = Self::settle_refreshed_input(
             self.turns.iter().chain(incoming),
             self.buffer.iter(),
             self.input_state.as_mut(),

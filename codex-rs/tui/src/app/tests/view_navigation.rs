@@ -390,6 +390,139 @@ async fn restore_archived_conversation(
 }
 
 #[tokio::test]
+async fn picker_restore_keeps_the_new_attachment_when_archive_broadcasts_arrive_late() -> Result<()>
+{
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let saved = saved_conversation_in_test_project(&mut app)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let backend = server.backend_id();
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, saved)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(saved));
+    app.record_conversation(backend);
+    app.chat_widget.insert_str("kept ordinary draft");
+    super::session_lifecycle_requests::type_question_answer(&mut app, saved);
+    let first = server.start_thread(&app.config).await?;
+    let first_id = first.session.thread_id;
+    app.agents_overview.blank_sessions.insert(first_id, first);
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, first_id)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(first_id));
+    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+    app.record_conversation(backend);
+    app.chat_widget.insert_str("unrelated draft");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        Box::pin(crate::resume_picker::archive_then_restore_in_picker(
+            &server,
+            &app.config,
+            first_id,
+            saved,
+        )),
+    )
+    .await??;
+    Box::pin(app.apply_resume_picker_outcome(&mut tui, &mut server, outcome)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    app.record_conversation(backend);
+    assert_eq!(app.current_displayed_thread_id(), Some(saved));
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "kept ordinary draft"
+    );
+    assert!(
+        app.chat_widget
+            .capture_thread_input_state()
+            .unwrap()
+            .questions
+            .is_none()
+    );
+    app.chat_widget.apply_external_edit("new lifetime".into());
+    super::session_lifecycle_requests::type_question_answer(&mut app, saved);
+    let before = app.chat_widget.capture_thread_input_state().unwrap();
+    assert!(before.questions.is_some());
+    // Both replies were consumed by the picker. Deliver the original backend's broadcasts only now.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut archived = false;
+        loop {
+            let event = server.next_event().await.expect("live backend");
+            let codex_app_server_client::AppServerEvent::ServerNotification(notification) =
+                &event.event
+            else {
+                continue;
+            };
+            let restored = match notification.as_ref() {
+                ServerNotification::ThreadArchived(notice)
+                    if notice.thread_id == saved.to_string() =>
+                {
+                    false
+                }
+                ServerNotification::ThreadUnarchived(notice)
+                    if notice.thread_id == saved.to_string() =>
+                {
+                    true
+                }
+                _ => continue,
+            };
+            assert_eq!(event.backend_id, backend);
+            assert_eq!(restored, archived);
+            Box::pin(app.handle_backend_event(&server, event)).await;
+            assert_eq!(
+                app.thread_event_channels[&saved].attachment(),
+                ThreadEventAttachment::Live
+            );
+            assert!(
+                app.agent_navigation
+                    .visible_threads()
+                    .iter()
+                    .any(|(id, _)| *id == saved)
+            );
+            assert!(!app.agents_overview.removed_threads.contains(&saved));
+            assert_eq!(
+                app.chat_widget.capture_thread_input_state().as_ref(),
+                Some(&before)
+            );
+            if restored {
+                break;
+            }
+            archived = true;
+        }
+    })
+    .await?;
+    let mut backends = BackendSessions::new(server);
+    let slot = backends.displayed;
+    for (key, expected, draft) in [
+        ('h', first_id, "unrelated draft"),
+        ('h', first_id, "unrelated draft"),
+        ('l', saved, "new lifetime"),
+    ] {
+        Box::pin(navigate_with_key(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+        ))
+        .await?;
+        drain_app_events(
+            &mut app,
+            &mut tui,
+            backends.session_at_mut(slot),
+            &mut events,
+        )
+        .await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(expected));
+        assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
+        assert_eq!(
+            app.thread_event_channels[&expected].attachment(),
+            ThreadEventAttachment::Live
+        );
+    }
+    backends.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn restored_current_visit_is_reachable_by_forward_after_back() -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -444,6 +577,21 @@ async fn restored_current_visit_is_reachable_by_forward_after_back() -> Result<(
 #[tokio::test]
 async fn dashboard_archive_parks_displayed_side_until_close_and_allows_a_fresh_side() -> Result<()>
 {
+    Box::pin(dashboard_archive_with_side_close(
+        /*close_before_archive*/ false,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn dashboard_archive_retires_an_already_closed_foreground_side() -> Result<()> {
+    Box::pin(dashboard_archive_with_side_close(
+        /*close_before_archive*/ true,
+    ))
+    .await
+}
+
+async fn dashboard_archive_with_side_close(close_before_archive: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
@@ -461,6 +609,12 @@ async fn dashboard_archive_parks_displayed_side_until_close_and_allows_a_fresh_s
     app.chat_widget.insert_str("only on the original side");
     super::session_lifecycle_requests::type_question_answer(&mut app, side);
     app.open_agents_overview(&server);
+    if close_before_archive {
+        app.enqueue_thread_notification(side, thread_closed_notification(side))
+            .await?;
+        assert!(app.agent_navigation.get(&side).unwrap().is_closed);
+        assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
+    }
     Box::pin(app.run_agents_overview_action(
         &mut tui,
         &mut server,
@@ -469,20 +623,21 @@ async fn dashboard_archive_parks_displayed_side_until_close_and_allows_a_fresh_s
     ))
     .await?;
     assert_eq!(app.primary_thread_id, None);
-    let channel = &app.thread_event_channels[&side];
-    assert!(channel.receiver.is_some());
-    {
+    if !close_before_archive {
+        let channel = &app.thread_event_channels[&side];
+        assert!(channel.receiver.is_some());
         let store = channel.store.lock().await;
         assert!(!store.active);
         assert!(store.input_state.as_ref().unwrap().questions.is_some());
+        drop(store);
+        Box::pin(app.handle_app_server_event(
+            &server,
+            codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+                thread_closed_notification(side),
+            )),
+        ))
+        .await;
     }
-    Box::pin(app.handle_app_server_event(
-        &server,
-        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
-            thread_closed_notification(side),
-        )),
-    ))
-    .await;
     assert_eq!(app.side_thread_for_parent(parent), None);
     assert!(!app.thread_event_channels.contains_key(&side));
     assert!(!app.agents_overview.input_states.contains_key(&side));

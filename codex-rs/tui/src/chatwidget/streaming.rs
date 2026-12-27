@@ -143,6 +143,10 @@ impl ChatWidget {
                     scrollback_reflow,
                     deferred_history_cell,
                 });
+                // Merge-safety anchor: a command can start before message completion. Release its preceding diagnostics now so output has a live exec cell.
+                while let Some(message) = self.interrupts.pop_ready_diagnostic() {
+                    self.insert_diagnostic_now(message);
+                }
             }
         }
         self.adaptive_chunking.reset();
@@ -465,6 +469,14 @@ impl ChatWidget {
         let mut mgr = std::mem::take(&mut self.interrupts);
         mgr.flush_activity(self);
         self.interrupts = mgr;
+    }
+
+    pub(super) fn defer_or_insert_diagnostic(&mut self, message: String) {
+        self.defer_or_handle(
+            message,
+            InterruptManager::push_diagnostic,
+            Self::insert_diagnostic_now,
+        );
     }
 
     // Merge-safety anchor: a non-owner diagnostic follows stream consolidation but must not flush the active exec via add_to_history.

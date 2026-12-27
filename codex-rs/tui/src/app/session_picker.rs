@@ -46,11 +46,11 @@ impl App {
             )
             .await;
         match selection {
-            Ok(selection) => {
-                self.apply_resume_picker_selection(
+            Ok(outcome) => {
+                self.apply_resume_picker_outcome(
                     tui,
                     backends.session_at_mut(displayed_session),
-                    selection,
+                    outcome,
                 )
                 .await
             }
@@ -60,6 +60,35 @@ impl App {
                 Ok(AppRunControl::Continue)
             }
         }
+    }
+
+    pub(super) async fn apply_resume_picker_outcome(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+        outcome: crate::resume_picker::PickerOutcome,
+    ) -> Result<AppRunControl> {
+        // Merge-safety anchor: dispose the archived lifetime before capturing inputs or restoring a selection, even when the same picker already unarchived it.
+        for (backend, id) in outcome.archived {
+            self.navigation.retire(backend, id);
+            let channel = self.thread_event_channels.get(&id);
+            if channel
+                .and_then(|channel| channel.backend_id)
+                .unwrap_or(app_server.backend_id())
+                != backend
+            {
+                continue;
+            }
+            if let Some(channel) = channel {
+                channel.store.lock().await.discard_questions();
+            }
+            if let Some(input) = self.agents_overview.input_states.get_mut(&id) {
+                input.questions = None;
+            }
+            self.agents_overview.detached_answers.remove(&id);
+        }
+        self.apply_resume_picker_selection(tui, app_server, outcome.selection)
+            .await
     }
 
     pub(super) async fn apply_resume_picker_selection(

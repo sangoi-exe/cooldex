@@ -852,6 +852,205 @@ async fn pending_precaution_blocks_input_only_when_latest_before_paging() {
 }
 
 #[tokio::test]
+async fn interrupted_pending_start_uses_only_accepted_or_receipted_identity() {
+    enum Evidence {
+        Buffered,
+        Loaded,
+        Accepted,
+        Reconnect,
+        Unrelated,
+    }
+    for evidence in [
+        Evidence::Buffered,
+        Evidence::Loaded,
+        Evidence::Accepted,
+        Evidence::Reconnect,
+        Evidence::Unrelated,
+    ] {
+        let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+        let (mut before, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        before.handle_thread_session(session.clone());
+        before.apply_external_edit("first submission".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let Op::UserTurn {
+            client_user_message_id,
+            ..
+        } = next_user_turn_op(&mut submitted)
+        else {
+            unreachable!();
+        };
+        before.apply_external_edit("follow-up".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        before.apply_external_edit("draft".into());
+        assert_eq!(before.queued_user_message_texts(), vec!["follow-up"]);
+        let mut store = ThreadEventStore::new_with_session(8, session, vec![]);
+        before.bind_accepted_turn("another-client", "interrupted");
+        if matches!(evidence, Evidence::Accepted) {
+            before.bind_accepted_turn(&client_user_message_id, "interrupted");
+        }
+        store.input_state = before.capture_thread_input_state();
+        if matches!(evidence, Evidence::Reconnect) {
+            store.input_state.as_mut().unwrap().reconnect_pending = true;
+        }
+        let item = ThreadItemPayload::UserMessage {
+            id: "receipt".into(),
+            client_id: Some(if matches!(evidence, Evidence::Unrelated) {
+                "another-client".into()
+            } else {
+                client_user_message_id
+            }),
+            content: vec![UserInput::Text {
+                text: "first submission".into(),
+                text_elements: vec![],
+            }],
+        };
+        if matches!(evidence, Evidence::Loaded) {
+            store.set_turns(vec![test_turn(
+                "interrupted",
+                TurnStatus::Interrupted,
+                vec![item],
+            )]);
+        } else {
+            store.push_notification(turn_started_notification(id, "interrupted"));
+            if !matches!(evidence, Evidence::Accepted) {
+                store.push_notification(ServerNotification::ItemCompleted(
+                    ItemCompletedNotification::new(
+                        id.to_string(),
+                        "interrupted".into(),
+                        item,
+                        None,
+                        0,
+                    ),
+                ));
+            }
+            store.push_notification(turn_completed_notification(
+                id,
+                "interrupted",
+                TurnStatus::Interrupted,
+            ));
+        }
+        app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ true);
+        if matches!(evidence, Evidence::Unrelated | Evidence::Reconnect) {
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                vec!["follow-up"]
+            );
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+        } else {
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "follow-up\ndraft"
+            );
+        }
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        let notices = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, AppEvent::InsertHistoryCell(cell)
+                if lines_to_single_string(&cell.display_lines(100)).contains("Conversation interrupted")))
+            .count();
+        assert_eq!(notices, 1);
+    }
+}
+
+#[tokio::test]
+async fn refresh_recovers_interrupted_input_before_discarding_buffer_or_header() {
+    for folded in [false, true] {
+        let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+        let (mut before, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        before.handle_thread_session(session.clone());
+        before.handle_server_notification(turn_started_notification(id, "older"), None);
+        before.apply_external_edit("committed steer".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let Op::UserTurn {
+            client_user_message_id,
+            ..
+        } = next_user_turn_op(&mut submitted)
+        else {
+            unreachable!();
+        };
+        before.apply_external_edit("follow-up".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        before.apply_external_edit("draft".into());
+        let mut snapshot = {
+            let mut store = app.ensure_thread_channel(id).store.lock().await;
+            store.capacity = 1;
+            store.input_state = before.capture_thread_input_state();
+            assert_eq!(store.input_state.as_ref().unwrap().pending_steers.len(), 1);
+            store.set_turns(vec![test_turn(
+                "older",
+                TurnStatus::InProgress,
+                vec![ThreadItemPayload::UserMessage {
+                    id: "steer".into(),
+                    client_id: Some(client_user_message_id),
+                    content: vec![UserInput::Text {
+                        text: "committed steer".into(),
+                        text_elements: vec![],
+                    }],
+                }],
+            )]);
+            store.push_notification(turn_completed_notification(
+                id,
+                "older",
+                TurnStatus::Interrupted,
+            ));
+            if folded {
+                store.push_notification(turn_started_notification(id, "later"));
+                assert_eq!(store.turns[0].status, TurnStatus::Interrupted);
+            }
+            store.snapshot()
+        };
+        app.apply_refreshed_snapshot_thread(
+            id,
+            AppServerStartedThread {
+                session,
+                turns: vec![test_turn("later", TurnStatus::Completed, vec![])],
+                blocks_direct_input: false,
+                task_tools_available: false,
+            },
+            &mut snapshot,
+        )
+        .await;
+        assert_eq!(
+            app.thread_event_channels[&id]
+                .store
+                .lock()
+                .await
+                .input_state,
+            snapshot.input_state
+        );
+        // The dashboard restores a finished turn without a running owner.
+        // That must not release its interrupted follow-up as a new request.
+        let (mut restored, _tx, _events, _ops) = make_chatwidget_manual_with_sender().await;
+        restored.handle_thread_session(snapshot.session.clone().unwrap());
+        restored.restore_thread_input_state(
+            snapshot.input_state.clone(),
+            crate::chatwidget::ThreadInputStateRestoreMode {
+                preserve_in_flight_turn: false,
+            },
+        );
+        assert!(!restored.maybe_send_next_queued_input());
+        assert_eq!(restored.composer_text_with_pending(), "follow-up\ndraft");
+        app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ true);
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "follow-up\ndraft"
+        );
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            AppEvent::InsertHistoryCell(cell) if lines_to_single_string(&cell.display_lines(100)).contains("Conversation interrupted"))));
+    }
+}
+
+#[tokio::test]
 async fn older_interruption_preserves_later_queue_and_draft_through_matching_completion() {
     for capacity in [1, 2] {
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;

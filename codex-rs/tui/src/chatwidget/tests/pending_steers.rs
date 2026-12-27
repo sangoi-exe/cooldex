@@ -136,6 +136,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             task_running: false,
             agent_turn_running: false,
             input_turn_id: None,
+            input_interrupted: false,
         }),
         ThreadInputStateRestoreMode {
             preserve_in_flight_turn: true,

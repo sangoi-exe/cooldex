@@ -182,6 +182,19 @@ async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
     handle_turn_started(&mut chat, "turn");
     handle_agent_message_delta(&mut chat, "Partial answer\n");
     chat.on_commit_tick();
+    chat.on_request_user_input(crate::bottom_pane::UserInputRequest {
+        request_id: codex_app_server_protocol::RequestId::String("question".into()),
+        thread_id: id,
+        questions: vec![ToolRequestUserInputQuestion {
+            id: "scope".into(),
+            header: "Scope".into(),
+            question: "Which change should I review?".into(),
+            is_other: false,
+            is_secret: false,
+            options: None,
+        }],
+        is_blocking: true,
+    });
     chat.handle_server_notification(
         ServerNotification::Error(ErrorNotification {
             thread_id: id.to_string(),
@@ -197,7 +210,9 @@ async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
         None,
     );
     handle_turn_interrupted(&mut chat, "turn");
-    // Merge-safety anchor: interrupted turns settle diagnostics through the activity-only flush.
+    // Merge-safety anchor: termination settles diagnostics behind a protected prompt without opening it.
+    assert!(chat.interrupts.has_pending_prompt());
+    assert!(!chat.bottom_pane.has_active_view());
     let output = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             AppEvent::ConsolidateAgentMessage { source, .. } => Some(source.trim_end().to_string()),

@@ -148,6 +148,12 @@ pub enum SessionSelection {
     Exit,
 }
 
+// Merge-safety anchor: in-app picker replies can precede the archive broadcasts on the foreground stream.
+pub(crate) struct PickerOutcome {
+    pub(crate) selection: SessionSelection,
+    pub(crate) archived: HashSet<(BackendId, ThreadId)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SessionPickerAction {
     Resume,
@@ -374,7 +380,7 @@ enum BackgroundEvent {
     },
     Archive {
         thread_id: ThreadId,
-        result: std::io::Result<()>,
+        result: std::io::Result<BackendId>,
     },
     Unarchive {
         thread_id: ThreadId,
@@ -560,6 +566,7 @@ pub(crate) async fn run_resume_picker_with_app_servers(
         SessionPickerLaunchContext::Startup,
     )
     .await
+    .map(|outcome| outcome.selection)
 }
 
 #[expect(
@@ -575,7 +582,7 @@ pub(crate) async fn run_resume_picker_from_existing_session_with_app_servers(
     include_non_interactive: bool,
     app_servers: ResumePickerAppServers,
     current_thread_id: Option<ThreadId>,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     let (backends, displayed_owner) = resume_picker_backends(
         uses_remote_filesystem,
         config,
@@ -608,7 +615,7 @@ async fn run_resume_picker_with_launch_context(
     app_servers: Vec<AppServerPickerBackend>,
     displayed_owner: crate::backend_id::BackendId,
     launch_context: SessionPickerLaunchContext,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     let has_multiple_backends = app_servers.len() > 1;
     let Some(app_server) = app_servers
         .iter()
@@ -727,6 +734,7 @@ pub async fn run_fork_picker_with_app_server(
         bg_rx,
     )
     .await
+    .map(|outcome| outcome.selection)
 }
 
 async fn run_session_picker_with_loader(
@@ -734,7 +742,7 @@ async fn run_session_picker_with_loader(
     options: SessionPickerRunOptions,
     background: PickerBackground,
     bg_rx: mpsc::UnboundedReceiver<BackgroundEvent>,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     let PickerBackground { loader, task } = background;
     let result = run_session_picker_event_loop(tui, options, loader, bg_rx).await;
 
@@ -747,7 +755,7 @@ async fn run_session_picker_event_loop(
     options: SessionPickerRunOptions,
     picker_loader: PickerLoader,
     bg_rx: mpsc::UnboundedReceiver<BackgroundEvent>,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     let (repo_filter_tx, repo_filter_rx) = mpsc::unbounded_channel();
     if let Some(cwd) = options.local_filter_cwd.clone() {
         tokio::task::spawn_blocking(move || {
@@ -793,7 +801,7 @@ async fn run_session_picker_event_loop(
     let mut background_events = UnboundedReceiverStream::new(bg_rx).fuse();
     let mut repo_filter_events = UnboundedReceiverStream::new(repo_filter_rx).fuse();
 
-    loop {
+    let selection = loop {
         tokio::select! {
             Some(ev) = tui_events.next() => {
                 alt.tui.clipboard.poll();
@@ -821,7 +829,7 @@ async fn run_session_picker_event_loop(
                             continue;
                         }
                         if let Some(sel) = state.handle_key(key).await? {
-                            return Ok(sel);
+                            break sel;
                         }
                     }
                     TuiEvent::Paste(pasted) => {
@@ -843,18 +851,65 @@ async fn run_session_picker_event_loop(
             }
             Some(event) = background_events.next() => {
                 if let Some(selection) = state.handle_background_event(event).await? {
-                    return Ok(selection);
+                    break selection;
                 }
             }
             Some(available) = repo_filter_events.next() => {
                 state.set_repo_filter_available(available);
             }
-            else => break,
+            else => break SessionSelection::StartFresh,
         }
-    }
+    };
+    Ok(state.finish(selection))
+}
 
-    // Fallback – treat as cancel/new
-    Ok(SessionSelection::StartFresh)
+#[cfg(test)]
+pub(crate) async fn archive_then_restore_in_picker(
+    server: &AppServerSession,
+    config: &Config,
+    current: ThreadId,
+    target: ThreadId,
+) -> Result<PickerOutcome> {
+    let backend = server.backend_id();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let background = spawn_app_server_page_loader(
+        false,
+        server.request_view(),
+        server.request_handle(),
+        false,
+        raw_reasoning_visibility(config),
+        Some(config.clone()),
+        tx,
+    );
+    let mut state = PickerState::new(
+        backend,
+        FrameRequester::test_dummy(),
+        background.loader,
+        ProviderFilter::All,
+        true,
+        None,
+        SessionPickerAction::Resume,
+    );
+    state.launch_context = SessionPickerLaunchContext::ExistingSession {
+        current_thread_id: Some(current),
+    };
+    let mut row = tests::make_row("saved.jsonl", "2026-01-01T00:00:00Z", "Saved conversation");
+    row.thread_id = Some(target);
+    state.filtered_rows.push(row);
+    state.request_archive_for_selected_session();
+    let archive = events.recv().await.expect("archive result");
+    assert!(state.handle_background_event(archive).await?.is_none());
+    assert!(state.archived.contains(&(backend, target)));
+    state.request_unarchive(target, backend);
+    let restore = events.recv().await.expect("unarchive result");
+    let selection = state
+        .handle_background_event(restore)
+        .await?
+        .expect("restored selection");
+    let outcome = state.finish(selection);
+    drop(events);
+    background.task.await?;
+    Ok(outcome)
 }
 
 fn raw_reasoning_visibility(config: &Config) -> RawReasoningVisibility {
@@ -1052,7 +1107,7 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                             },
                         })
                         .await
-                        .map(|_| ())
+                        .map(|_| backend_id)
                         .map_err(std::io::Error::other);
                     let _ = bg_tx.send(BackgroundEvent::Archive { thread_id, result });
                 }
@@ -1163,6 +1218,7 @@ struct PickerState {
     sort_key: ThreadSortKey,
     inline_error: Option<String>,
     archive_state: archive::ArchiveState,
+    archived: HashSet<(BackendId, ThreadId)>,
     expanded_thread_id: Option<ThreadId>,
     transcript_previews: HashMap<ThreadId, TranscriptPreviewState>,
     transcript_cells: HashMap<(BackendId, ThreadId), SessionTranscriptState>,
@@ -1321,6 +1377,13 @@ impl Row {
 }
 
 impl PickerState {
+    fn finish(self, selection: SessionSelection) -> PickerOutcome {
+        PickerOutcome {
+            selection,
+            archived: self.archived,
+        }
+    }
+
     fn new(
         backend_id: crate::backend_id::BackendId,
         requester: FrameRequester,
@@ -1370,6 +1433,7 @@ impl PickerState {
             sort_key: ThreadSortKey::UpdatedAt,
             inline_error: None,
             archive_state: archive::ArchiveState::default(),
+            archived: HashSet::new(),
             expanded_thread_id: None,
             transcript_previews: HashMap::new(),
             transcript_cells: HashMap::new(),
@@ -1958,6 +2022,9 @@ impl PickerState {
                 self.request_frame();
             }
             BackgroundEvent::Archive { thread_id, result } => {
+                let result = result.map(|backend| {
+                    self.archived.insert((backend, thread_id));
+                });
                 self.handle_archive_result(thread_id, result);
             }
             BackgroundEvent::Unarchive { thread_id, result } => {
