@@ -34,7 +34,6 @@ use crate::context::ContextualUserFragment;
 use crate::hook_runtime::run_turn_interrupt_hooks;
 use crate::session::TurnInput;
 use crate::session::session::Session;
-use crate::session::turn::McpStartupRequirements;
 use crate::session::turn::record_unsampled_inputs;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
@@ -563,7 +562,7 @@ impl Session {
                     .await;
                 }
                 // Merge-safety anchor: direct cancellation still retires an installed task; abort paths that took the slot own their cleanup.
-                let Some(requirements) = session
+                let Some(output) = session
                     .on_task_finished(Arc::clone(&ctx_for_finish), task_result)
                     .await
                 else {
@@ -573,7 +572,7 @@ impl Session {
                     Arc::clone(&session),
                     Arc::clone(&ctx_for_finish),
                     Vec::new(),
-                    requirements,
+                    output,
                     /*prewarmed_client_session*/ None,
                     task_cancellation_token.child_token(),
                 )
@@ -874,7 +873,7 @@ impl Session {
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         task_result: SessionTaskResult,
-    ) -> Option<McpStartupRequirements> {
+    ) -> Option<regular::RegularTaskOutput> {
         let (regular_output, abort_reason, task_error) = match task_result {
             Ok(output) => (output, None, None),
             Err(err) if matches!(err.details(), CodexErrorDetails::TurnAborted) => {
@@ -901,7 +900,8 @@ impl Session {
                 if state.accepts_mailbox_delivery_for_current_turn()
                     && !state.pending_input.is_empty()
                 {
-                    return regular_output.map(|output| output.mcp_startup_requirements);
+                    // Merge-safety anchor: the steer may be refused after this flush. Keep the completed answer until a new request replaces it.
+                    return regular_output;
                 }
             }
             let task = active_turn.installed_task_mut()?;

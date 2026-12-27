@@ -22,9 +22,10 @@ use super::SessionTask;
 use super::SessionTaskResult;
 
 /// The last answer and the MCP requirements needed if a steer reopens sampling.
+#[derive(Default)]
 pub(crate) struct RegularTaskOutput {
     pub(super) last_agent_message: Option<String>,
-    pub(super) mcp_startup_requirements: McpStartupRequirements,
+    mcp_startup_requirements: McpStartupRequirements,
 }
 
 #[derive(Default)]
@@ -108,7 +109,7 @@ impl SessionTask for RegularTask {
             sess,
             ctx,
             input,
-            McpStartupRequirements::default(),
+            RegularTaskOutput::default(),
             prewarmed_client_session,
             cancellation_token,
         )
@@ -122,7 +123,7 @@ impl RegularTask {
         sess: Arc<Session>,
         ctx: Arc<TurnContext>,
         mut next_input: Vec<TurnInput>,
-        mut mcp_startup_requirements: McpStartupRequirements,
+        mut output: RegularTaskOutput,
         mut prewarmed_client_session: Option<ModelClientSession>,
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'static, SessionTaskResult> {
@@ -133,11 +134,12 @@ impl RegularTask {
                 turn.id = %ctx.sub_id,
             );
             loop {
-                let last_agent_message = run_turn(
+                output.last_agent_message = run_turn(
                     Arc::clone(&sess),
                     Arc::clone(&ctx),
                     next_input,
-                    &mut mcp_startup_requirements,
+                    &mut output.mcp_startup_requirements,
+                    output.last_agent_message.take(),
                     prewarmed_client_session.take(),
                     cancellation_token.child_token(),
                 )
@@ -149,10 +151,7 @@ impl RegularTask {
                     || !sess.input_queue.has_pending_input(&sess.active_turn).await
                 {
                     // Merge-safety anchor: accepted sampling commits recovery proof; this output carries only presentation and late-steer requirements.
-                    return Ok(Some(RegularTaskOutput {
-                        last_agent_message,
-                        mcp_startup_requirements,
-                    }));
+                    return Ok(Some(output));
                 }
                 next_input = Vec::new();
             }

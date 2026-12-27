@@ -10,16 +10,22 @@ use std::time::Duration;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
+use codex_core::UserMessageAdmissionError;
+use codex_core::UserMessageAttachment;
+use codex_core::UserMessageRouting;
 use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
+use codex_protocol::turn_input::TurnInputMode;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
@@ -378,8 +384,11 @@ async fn steered_input_checkpoint_controls_next_request(
     Ok(())
 }
 
+// Merge-safety anchor: a refused steer must not erase an already flushed answer or cause another request.
+#[test_case(false; "accepted_text")]
+#[test_case(true; "refused_photo")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steer_during_final_flush_reaches_the_model_before_turn_completion() -> anyhow::Result<()> {
+async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
     let responses = responses::mount_sse_sequence(
         &server,
@@ -408,10 +417,13 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion() -> 
         checkpoints,
         next_flush: Mutex::default(),
     });
-    let test = test_codex()
-        .with_thread_store(store.clone())
-        .build_with_auto_env(&server)
-        .await?;
+    let mut builder = test_codex().with_thread_store(store.clone());
+    if refuse_photo {
+        builder = builder.with_model_info_override("gpt-5.4", |model| {
+            model.input_modalities = vec![InputModality::Text];
+        });
+    }
+    let test = builder.build_with_auto_env(&server).await?;
     let user_message = |text: &str, client_id| {
         TurnInputRequest::new(TurnInput::UserInput {
             content: vec![UserInput::Text {
@@ -437,20 +449,51 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion() -> 
     // The regular task returned its first answer and is flushing before it completes the turn.
     timeout(Duration::from_secs(10), flush.wait()).await?;
     assert_eq!(responses.requests().len(), 1);
-    let steer = timeout(
-        Duration::from_secs(10),
-        test.codex
-            .start_or_steer_turn(user_message("late steer", Some("steer-id".to_string()))),
-    )
-    .await;
-    flush.wait().await;
-    assert_eq!(
-        steer??,
-        TurnInputSubmission::Steered {
-            turn_id: turn_id.clone(),
-            root_turn_id
-        }
-    );
+    let mut request = user_message("late steer", Some("steer-id".to_string()));
+    if refuse_photo {
+        let TurnInput::UserInput { content, .. } = &mut request.input else {
+            unreachable!();
+        };
+        content.push(UserInput::Image {
+            image: ImageReference::Inline {
+                image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
+            },
+            detail: None,
+        });
+        let routed = timeout(
+            Duration::from_secs(10),
+            test.codex.submit_user_input_for_recording(
+                request,
+                TurnInputMode::Steer {
+                    expected_turn_id: turn_id.clone(),
+                },
+                Some(UserMessageAttachment::Image),
+            ),
+        )
+        .await;
+        flush.wait().await;
+        let UserMessageRouting::Pending(receipt) = routed?.expect("route photo") else {
+            panic!("expected a steer during flush");
+        };
+        assert!(matches!(
+            timeout(Duration::from_secs(10), receipt).await?,
+            Err(UserMessageAdmissionError::Admission(_))
+        ));
+    } else {
+        let steer = timeout(
+            Duration::from_secs(10),
+            test.codex.start_or_steer_turn(request),
+        )
+        .await;
+        flush.wait().await;
+        assert_eq!(
+            steer??,
+            TurnInputSubmission::Steered {
+                turn_id: turn_id.clone(),
+                root_turn_id
+            }
+        );
+    }
 
     let mut starts = 0;
     let mut client_ids = Vec::new();
@@ -469,11 +512,21 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion() -> 
         unreachable!();
     };
     assert_eq!(completed.turn_id, turn_id);
+    assert_eq!(starts, 1);
+    if refuse_photo {
+        assert!(completed.error.is_none());
+        assert_eq!(
+            completed.last_agent_message.as_deref(),
+            Some("original answer")
+        );
+        assert!(client_ids.is_empty());
+        assert_eq!(responses.requests().len(), 1);
+        return Ok(());
+    }
     assert_eq!(
         completed.last_agent_message.as_deref(),
         Some("answer to the steer")
     );
-    assert_eq!(starts, 1);
     assert_eq!(client_ids, [Some("steer-id".to_string())]);
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);

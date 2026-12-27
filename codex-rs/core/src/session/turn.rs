@@ -180,6 +180,7 @@ pub(crate) async fn run_turn(
     turn_context: Arc<TurnContext>,
     mut input: Vec<TurnInput>,
     mcp_startup_requirements: &mut McpStartupRequirements,
+    previous_answer: Option<String>,
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
@@ -457,7 +458,7 @@ pub(crate) async fn run_turn(
         // Only a late-steer restart can drain input on the first iteration. Later
         // iterations may still owe a model or tool continuation after a refusal.
         if selection.is_some() && pending_input.is_empty() && next_step_context.is_some() {
-            break;
+            return Ok(previous_answer);
         }
         if !pending_input.is_empty() {
             let model = selection.as_ref().map_or_else(
