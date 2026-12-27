@@ -70,6 +70,12 @@ Use the original reviewed report, not a newly generated stage. Readback checks t
 - To replay a verified WSL Nextest archive, use `CARGO_GUARD_RESOURCE_PROFILE=package_test ./scripts/cargo-guard.sh cargo nextest run --archive-file "$archive" --profile local-safe --test-threads 1 --no-tests fail -E "$filter"`. Use the same tested source and inputs, and supply any required cross-package executables. An archive does not compile tests. Nextest rejects build options such as `--build-jobs` with `--archive-file`. The guard omits the automatic build option but still enforces runtime limits and workflow admission.
 - `--json` prints the plan, not the final `verify` verdict. Check terminal status and the execution receipt; resolve relative command log paths against the receipt root. Summarize diagnostics with counts, deltas and pointers to the original evidence. Inspect the underlying evidence for the claim rather than treating a summary as proof.
 
+### RAM-backed WSL test builds
+
+For a temporary RAM-backed build, check both the available memory and the free space on the mount. The mount capacity is not additional RAM. Keep the normal guard limits and save logs outside the temporary target.
+
+Some filesystem tests re-execute their own binary inside [Bubblewrap](../codex-rs/linux-sandbox/src/bwrap.rs). A minimal `/dev` can hide a binary under `/dev/shm` even when the host can run it. If `bwrap: execvp` reports that a known test executable is missing there, check whether `/run/shm` is a separate mount point for the same directory: use `findmnt -T` on each path, compare the two directories with `test /run/shm -ef /dev/shm`, and verify that `readlink -f /run/shm` does not resolve under `/dev`. If these checks pass and the mount permits execution, use the same private subdirectory through `/run/shm` for `CARGO_TARGET_DIR` and `TMPDIR`. Repeat the affected guarded cases without changing sandbox permissions. If no such mount is available, use an ordinary accessible build directory.
+
 ### Session viewer integration test
 
 To check `/viewers` on Linux x86-64, build the Computer Use sidecar before running the ignored private-instance test. Use the same debug target directory for both commands and a short, fresh `TMPDIR` so the instance socket fits. The test uses an isolated Codex home, a scripted loopback model and two sleeping processes per desktop instead of Xvfb and Openbox. It checks live URLs and ownership across two sessions and a V2 child, not browser rendering or input.

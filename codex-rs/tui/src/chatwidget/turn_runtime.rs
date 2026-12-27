@@ -85,6 +85,7 @@ impl ChatWidget {
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
+        // Merge-safety anchor: the accepted ID belongs only to a pending start. Clear both fields on start, completion and early termination.
         self.input_queue.user_turn_pending_start = false;
         self.input_queue.accepted_turn_id = None;
         self.reset_safety_buffering_for_turn_start();

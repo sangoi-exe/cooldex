@@ -118,6 +118,7 @@ enum ModelTransport {
     Websocket,
 }
 
+// Merge-safety anchor: seeding a model cache here would select the parent's credentials before child isolation.
 fn write_provider_config(
     codex_home: &Path,
     model_base_url: &str,

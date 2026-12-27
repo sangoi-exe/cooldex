@@ -359,6 +359,7 @@ async fn model_list_reuses_catalog_until_account_change() -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: malformed user settings must not mask valid managed requirements on the first uncached request.
 async fn start_with_invalid_config(home: &TempDir, backend: &MockServer) -> Result<TestAppServer> {
     std::fs::write(home.path().join("config.toml"), "model = [")?;
     TestAppServer::builder()
