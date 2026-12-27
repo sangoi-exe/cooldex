@@ -964,6 +964,9 @@ fn map_steer_rejection(error: SteerInputError) -> CodexResult<NotSubmittedReason
         SteerInputError::ActiveTurnOutputSchemaMismatch => {
             Ok(NotSubmittedReason::ActiveTurnOutputSchemaMismatch)
         }
+        SteerInputError::UnsupportedAttachment => Err(CodexErr::InvalidRequest(
+            "the receiving turn cannot use this attachment".to_string(),
+        )),
         SteerInputError::EmptyInput => Ok(NotSubmittedReason::EmptyInput),
     }
 }
@@ -1065,6 +1068,7 @@ impl Session {
             // Merge-safety anchor: capture the installed task before releasing ActiveTurn; delivery ordering must not hold it while confirmed delivery waits for persistence. Revalidate this exact context and state before committing context or admitting input.
             let active_turn_context = Arc::clone(&active_task.turn_context);
             let turn_state = Arc::clone(&active_turn.turn_state);
+            let cancellation = active_task.cancellation_token.clone();
             drop(active);
             let (turn_input, client_user_message_id) = match input {
                 SubmittedTurnInput::UserInput { content, client_id } => {
@@ -1097,6 +1101,17 @@ impl Session {
                 ),
                 _ => return Err(SteerInputError::EmptyInput),
             };
+            let selection = if self
+                .pending_user_message_admissions
+                .is_attachment(&turn_input)
+            {
+                Some(
+                    self.capture_step_selection(&active_turn_context, &cancellation)
+                        .await,
+                )
+            } else {
+                None
+            };
             let active = self.active_turn.lock().await;
             if let Some(active_task) = active.as_ref().and_then(ActiveTurn::finishing_task) {
                 let done = active_task.subscribe_done();
@@ -1111,6 +1126,24 @@ impl Session {
                 })
             }) {
                 return Err(SteerInputError::NoActiveTurn(retained_input));
+            }
+            // Merge-safety anchor: a notified steer can already stop a stream or wake a wait.
+            // Commit the checked selection with this input before publishing any of those effects.
+            if let Some(selection) = selection {
+                let Ok(selection) = selection else {
+                    return Err(SteerInputError::NoActiveTurn(retained_input));
+                };
+                if !self.pending_user_message_admissions.accepts_input(
+                    &turn_input,
+                    &active_turn_context,
+                    &selection.settings.model_info,
+                    &selection.environments,
+                ) || !self
+                    .pending_user_message_admissions
+                    .bind_steer_step(&turn_input, selection)
+                {
+                    return Err(SteerInputError::UnsupportedAttachment);
+                }
             }
             // Merge-safety anchor: reject retired or replaced tasks before merging additional context; the cache and queued fragments commit under the same ActiveTurn guard.
             let mut pending_input =

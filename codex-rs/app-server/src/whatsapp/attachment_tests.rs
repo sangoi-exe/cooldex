@@ -25,6 +25,11 @@ use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::user_input::UserInput;
 use codex_wpp_server::Answer;
 use codex_wpp_server::QuestionRef;
+use core_test_support::responses;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -237,6 +242,69 @@ impl TurnInputContributor for PreparedPrompts {
     }
 }
 
+fn denied_document_fixture() -> anyhow::Result<(TestCodexBuilder, TempDir)> {
+    // A wildcard in the directory name makes the sandbox scan unrelated private directories in /tmp.
+    let directory = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
+    let pattern = format!("{}/*.denied", directory.path().display());
+    let builder = core_test_support::test_codex::test_codex().with_config(move |config| {
+        let mut policy = FileSystemSandboxPolicy::default();
+        policy.entries.push(FileSystemSandboxEntry {
+            path: FileSystemPath::GlobPattern { pattern },
+            access: FileSystemAccessMode::Deny,
+            missing_path_behavior: None,
+        });
+        config
+            .permissions
+            .set_permission_profile(PermissionProfile::from_runtime_permissions(
+                &policy,
+                NetworkSandboxPolicy::Restricted,
+            ))
+            .unwrap();
+    });
+    Ok((builder, directory))
+}
+
+fn denied_reply(original: &Answer) -> Answer {
+    let mut denied = original.clone();
+    denied.whatsapp_id = "denied-steer".into();
+    denied.text = "refused caption".into();
+    denied.attachment = Some(Attachment {
+        kind: AttachmentKind::Document,
+        filename: Some("notes.denied".into()),
+        data_base64: "bm90ZXM=".into(),
+    });
+    denied
+}
+
+async fn assert_steer_refused(
+    test: &TestCodex,
+    denied: Answer,
+    documents: &Documents,
+) -> anyhow::Result<()> {
+    let error = timeout(
+        Duration::from_secs(10),
+        admit_answer(
+            Arc::downgrade(&test.thread_manager),
+            ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf()),
+            TurnAdmission::default(),
+            denied,
+        ),
+    )
+    .await?
+    .expect_err("denied steer must settle without releasing the active turn");
+    assert_eq!(error.to_string(), "reply was not accepted");
+    let storage = documents.0.lock().unwrap();
+    assert_eq!(storage.bytes, 0);
+    assert!(
+        std::fs::read_dir(storage.directory.as_ref().unwrap().path())?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -> anyhow::Result<()>
 {
@@ -246,29 +314,10 @@ async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -
     let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
     registry.turn_lifecycle_contributor(gate.clone());
     registry.turn_input_contributor(prepared.clone());
-    // A wildcard in the directory name makes the sandbox scan unrelated private directories in /tmp.
-    let directory = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
-    let pattern = format!("{}/*.denied", directory.path().display());
     let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
-    let test = core_test_support::test_codex::test_codex()
+    let (builder, directory) = denied_document_fixture()?;
+    let test = builder
         .with_extensions(Arc::new(registry.build()))
-        .with_config(move |config| {
-            let mut policy = FileSystemSandboxPolicy::default();
-            policy.entries.push(FileSystemSandboxEntry {
-                path: FileSystemPath::GlobPattern { pattern },
-                access: FileSystemAccessMode::Deny,
-                missing_path_behavior: None,
-            });
-            config
-                .permissions
-                .set_permission_profile(PermissionProfile::from_runtime_permissions(
-                    &policy,
-                    NetworkSandboxPolicy::Restricted,
-                ))
-                .unwrap();
-        })
         .build_with_environment(
             &server,
             core_test_support::test_codex::TestEnv::local().await?,
@@ -295,45 +344,34 @@ async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -
     original.thread_id = test.session_configured.thread_id.to_string();
     original.publisher_id = install_publisher(&test.codex);
     original.whatsapp_id = "original".into();
-    let mut denied = original.clone();
-    denied.text = "refused caption".into();
-    denied.attachment = Some(Attachment {
-        kind: AttachmentKind::Document,
-        filename: Some("notes.denied".into()),
-        data_base64: "bm90ZXM=".into(),
-    });
-
-    // First refuse an idle opener. Then preempt a valid start before its first model request.
+    // An idle opener waits for the regular task. A steer must be refused before it can wake it.
     for steering in [false, true] {
-        let original_receipt = if steering {
+        let mut denied = denied_reply(&original);
+        if steering {
             let receipt = route(original.clone()).await?;
             timeout(Duration::from_secs(10), gate.entered.notified()).await?;
             denied.turn_id = test.codex.installed_turn_id().await.unwrap();
-            Some(receipt)
-        } else {
-            None
-        };
-        denied.whatsapp_id = format!("denied-{steering}");
-        let refusal = route(denied.clone()).await?;
-        if !steering {
-            timeout(Duration::from_secs(10), gate.entered.notified()).await?;
-        }
-        let path = {
-            let storage = documents.0.lock().unwrap();
-            assert_eq!(storage.bytes, 5);
-            std::fs::read_dir(storage.directory.as_ref().unwrap().path())?
-                .next()
-                .expect("pending document")?
-                .path()
-        };
-        assert_eq!(std::fs::read_to_string(&path)?, "notes");
-        gate.release.notify_one();
-        if let Some(receipt) = original_receipt {
+            assert_steer_refused(&test, denied.clone(), &documents).await?;
+            gate.release.notify_one();
             timeout(Duration::from_secs(10), receipt).await??;
+        } else {
+            denied.whatsapp_id = "denied-opener".into();
+            let refusal = route(denied.clone()).await?;
+            timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+            let path = {
+                let storage = documents.0.lock().unwrap();
+                assert_eq!(storage.bytes, 5);
+                std::fs::read_dir(storage.directory.as_ref().unwrap().path())?
+                    .next()
+                    .expect("pending document")?
+                    .path()
+            };
+            assert_eq!(std::fs::read_to_string(&path)?, "notes");
+            gate.release.notify_one();
+            assert!(timeout(Duration::from_secs(10), refusal).await?.is_err());
+            assert!(!path.exists());
+            assert_eq!(documents.0.lock().unwrap().bytes, 0);
         }
-        assert!(timeout(Duration::from_secs(10), refusal).await?.is_err());
-        assert!(!path.exists());
-        assert_eq!(documents.0.lock().unwrap().bytes, 0);
 
         let mut messages = Vec::new();
         let terminal = core_test_support::wait_for_event(&test.codex, |event| {
@@ -363,5 +401,84 @@ async fn denied_document_neither_starts_sampling_nor_cancels_preempted_input() -
         assert_eq!(*prepared.0.lock().unwrap(), messages);
     }
     test.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_document_does_not_interrupt_a_streaming_final_answer() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let (release, held) = tokio::sync::oneshot::channel();
+    let mut added = responses::ev_message_item_added("final", "");
+    let mut done = responses::ev_assistant_message("final", "Original answer");
+    for event in [&mut added, &mut done] {
+        event["item"]["phase"] = serde_json::json!("final_answer");
+    }
+    let (server, _) = start_streaming_sse_server(vec![vec![
+        StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![responses::ev_response_created("response"), added]),
+        },
+        StreamingSseChunk {
+            gate: Some(held),
+            body: responses::sse(vec![done, responses::ev_completed("response")]),
+        },
+    ]])
+    .await;
+    let (mut builder, directory) = denied_document_fixture()?;
+    let test = builder.build_with_streaming_server(&server).await?;
+    let documents = test
+        .codex
+        .thread_extension_data()
+        .get_or_init(Documents::default);
+    documents.0.lock().unwrap().directory = Some(directory);
+    let mut original = question("original request");
+    original.question = None;
+    original.thread_id = test.session_configured.thread_id.to_string();
+    original.publisher_id = install_publisher(&test.codex);
+    admit_answer(
+        Arc::downgrade(&test.thread_manager),
+        ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf()),
+        TurnAdmission::default(),
+        original.clone(),
+    )
+    .await?;
+    core_test_support::wait_for_event(
+        &test.codex,
+        |event| matches!(event, EventMsg::ItemStarted(item) if item.item.id() == "final"),
+    )
+    .await;
+    let turn_id = test.codex.installed_turn_id().await.unwrap();
+    let mut denied = denied_reply(&original);
+    denied.turn_id = turn_id.clone();
+    assert_steer_refused(&test, denied, &documents).await?;
+    release
+        .send(())
+        .expect("original stream must still be open");
+
+    let mut final_completed = false;
+    let terminal = core_test_support::wait_for_event(&test.codex, |event| {
+        assert!(!matches!(
+            event,
+            EventMsg::UserMessage(_) | EventMsg::Error(_)
+        ));
+        if matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "final") {
+            final_completed = true;
+        }
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let EventMsg::TurnComplete(completed) = terminal else {
+        unreachable!()
+    };
+    assert!(final_completed);
+    assert_eq!(completed.turn_id, turn_id);
+    assert!(completed.error.is_none());
+    assert_eq!(
+        completed.last_agent_message.as_deref(),
+        Some("Original answer")
+    );
+    assert_eq!(server.requests().await.len(), 1);
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
     Ok(())
 }

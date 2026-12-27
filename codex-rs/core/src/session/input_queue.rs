@@ -587,11 +587,16 @@ impl TurnInputQueue {
         self.items.iter().any(TurnInput::is_human_input)
     }
 
-    // Merge-safety anchor: refusing the only pending steer must also retire its wait activity.
-    pub(super) fn retain(&mut self, eligible: impl FnMut(&TurnInput) -> bool) {
-        self.items.retain(eligible);
-        if self.items.is_empty() {
-            self.notified_activity = None;
+    /// A completed task checks late attachments before it prepares another request.
+    /// Leave the session mailbox alone until there is work to resume.
+    pub(super) fn take_late_media_batch(
+        &mut self,
+        admissions: &crate::user_message_admission::PendingUserMessageAdmissions,
+    ) -> Vec<TurnInput> {
+        if self.items.iter().any(|item| admissions.is_attachment(item)) {
+            std::mem::take(self).items
+        } else {
+            Vec::new()
         }
     }
 

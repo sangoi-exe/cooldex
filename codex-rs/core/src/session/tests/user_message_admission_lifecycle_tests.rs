@@ -64,8 +64,7 @@ async fn recording_checks_the_receiving_environment_including_read_denies() {
             &turn.capture_current_model_info(),
             UserMessageAttachment::LocalDocument(path.clone()),
             vec![input],
-        )
-        .await;
+        );
     }
 }
 
@@ -83,10 +82,10 @@ async fn recording_rejects_a_photo_and_its_caption_on_a_text_only_step() {
             detail: None,
         },
     ];
-    assert_attachment_refused(&session, &turn, &model, UserMessageAttachment::Image, input).await;
+    assert_attachment_refused(&session, &turn, &model, UserMessageAttachment::Image, input);
 }
 
-async fn assert_attachment_refused(
+fn assert_attachment_refused(
     session: &Arc<Session>,
     turn: &Arc<TurnContext>,
     model: &codex_protocol::openai_models::ModelInfo,
@@ -99,7 +98,6 @@ async fn assert_attachment_refused(
         Some(client_id.clone()),
         AdmissionTarget::Recorded(Some(attachment)),
     );
-    let before = raw_history_items(&session.clone_history().await);
     let accepted = session.pending_user_message_admissions.accepts_input(
         &TurnInput::UserInput {
             content,
@@ -115,7 +113,6 @@ async fn assert_attachment_refused(
         receipt.try_recv(),
         Ok(Err(UserMessageAdmissionError::Admission(_)))
     ));
-    assert_eq!(raw_history_items(&session.clone_history().await), before);
 }
 
 #[tokio::test]

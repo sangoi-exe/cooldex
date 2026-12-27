@@ -571,7 +571,7 @@ impl Session {
                 task_result = RegularTask::run_turns(
                     Arc::clone(&session),
                     Arc::clone(&ctx_for_finish),
-                    Vec::new(),
+                    /*initial_input*/ None,
                     output,
                     /*prewarmed_client_session*/ None,
                     task_cancellation_token.child_token(),

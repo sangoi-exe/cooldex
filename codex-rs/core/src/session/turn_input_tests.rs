@@ -9,6 +9,8 @@ use crate::state::TaskKind;
 use crate::tasks::SessionTask;
 use crate::tasks::SessionTaskResult;
 use crate::test_support::GatedModelsManager;
+use crate::user_message_admission::AdmissionTarget;
+use crate::user_message_admission::UserMessageAttachment;
 use codex_config::ConfigLayerStack;
 use codex_config::RequirementSource;
 use codex_config::Sourced;
@@ -29,6 +31,7 @@ use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelAccessPrograms;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelsResponse;
@@ -1941,6 +1944,85 @@ async fn interrupted_error_wake_keeps_automatic_origin_after_drain() {
             .await
             .is_none()
     );
+}
+
+#[test_case(false; "passive context")]
+#[test_case(true; "mailbox")]
+#[tokio::test]
+async fn refused_attachment_never_signals_a_pending_steer(mail: bool) {
+    use crate::session::InputQueueActivity;
+
+    let (session, turn, _rx) = make_session_and_context_with_rx().await;
+    let mut current = turn.initial_settings.as_ref().clone();
+    Arc::make_mut(&mut current.model_info).input_modalities = vec![InputModality::Text];
+    turn.next_step_settings.store(Arc::new(current));
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let queue = &session.input_queue;
+    let state = queue
+        .turn_state_for_sub_id(&session.active_turn, &turn.sub_id)
+        .await
+        .unwrap();
+    let survivor = if mail {
+        TurnInput::InterAgentCommunication(
+            InterAgentCommunication::new(
+                AgentPath::root().join("worker").unwrap(),
+                AgentPath::root(),
+                Vec::new(),
+                "queued".into(),
+                /*trigger_turn*/ false,
+            )
+            .into(),
+        )
+    } else {
+        TurnInput::ResponseItem(ResponseItem::Other.into())
+    };
+    queue
+        .extend_pending_input_for_turn_state(&state, vec![survivor.clone()])
+        .await;
+    let (activity, _) = queue.subscribe_activity(Some(&state)).await;
+    let (_guard, _receipt) = session.pending_user_message_admissions.register(
+        "submission".into(),
+        Some("photo".into()),
+        AdmissionTarget::Recorded(Some(UserMessageAttachment::Image)),
+    );
+    let refused = handle(
+        &session,
+        TurnInputRequest::new(SubmittedTurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: "caption".into(),
+                text_elements: Vec::new(),
+            }],
+            client_id: Some("photo".into()),
+        }),
+        TurnInputMode::Steer {
+            expected_turn_id: turn.sub_id.clone(),
+        },
+        "submission".into(),
+    )
+    .await;
+    assert!(matches!(
+        refused.unwrap_err().details(),
+        CodexErrorDetails::InvalidRequest(_)
+    ));
+    assert!(!activity.has_changed().unwrap());
+    assert_eq!(
+        queue.subscribe_activity(Some(&state)).await.1,
+        mail.then_some(InputQueueActivity::Mailbox)
+    );
+    assert_eq!(
+        queue.take_pending_input_for_turn_state(&state).await,
+        vec![survivor]
+    );
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
 #[tokio::test]

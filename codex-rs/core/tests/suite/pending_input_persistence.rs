@@ -4,6 +4,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -13,6 +14,14 @@ use codex_core::TurnInputSubmission;
 use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
 use codex_core::UserMessageRouting;
+use codex_core::config::Config;
+use codex_extension_api::ContextualUserFragment;
+use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionMetrics;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnInputContext;
+use codex_extension_api::TurnInputContributor;
 use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
@@ -49,6 +58,7 @@ use codex_thread_store::ThreadPage;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreFuture;
 use codex_thread_store::UpdateThreadMetadataParams;
+use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
@@ -384,30 +394,56 @@ async fn steered_input_checkpoint_controls_next_request(
     Ok(())
 }
 
-// Merge-safety anchor: a refused steer must not erase an already flushed answer or cause another request.
-#[test_case(false; "accepted_text")]
-#[test_case(true; "refused_photo")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
-    let server = responses::start_mock_server().await;
-    let mut answers = vec![("first", "original answer")];
-    if !refuse_photo {
-        answers.push(("second", "answer to the steer"));
+struct Preparations(AtomicUsize);
+
+impl TurnInputContributor for Preparations {
+    fn contribute<'a>(
+        &'a self,
+        _input: TurnInputContext<'a>,
+        _extension_metrics: Option<Arc<dyn ExtensionMetrics>>,
+        _session_store: &'a ExtensionData,
+        _thread_store: &'a ExtensionData,
+        _turn_store: &'a ExtensionData,
+    ) -> ExtensionFuture<'a, Vec<Box<dyn ContextualUserFragment + Send>>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Vec::new() })
     }
-    let responses = responses::mount_sse_sequence(
-        &server,
-        answers
-            .into_iter()
-            .map(|(id, answer)| {
-                responses::sse(vec![
-                    responses::ev_response_created(id),
-                    responses::ev_assistant_message(id, answer),
-                    responses::ev_completed(id),
-                ])
-            })
-            .collect(),
-    )
-    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateSteer {
+    Text,
+    RefusedPhoto,
+    BlockedDocument,
+}
+
+// Merge-safety anchor: a refused steer must not reopen preparation or deferred mail, or erase the flushed answer.
+#[test_case(LateSteer::Text; "accepted_text")]
+#[test_case(LateSteer::RefusedPhoto; "refused_photo")]
+#[test_case(LateSteer::BlockedDocument; "blocked_document")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_during_final_flush(steer: LateSteer) -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let answer = |id, text| {
+        responses::sse(vec![
+            responses::ev_response_created(id),
+            responses::ev_assistant_message(id, text),
+            responses::ev_completed(id),
+        ])
+    };
+    let mut answers = vec![answer("first", "original answer")];
+    if steer == LateSteer::Text {
+        answers.push(answer("second", "answer to the steer"));
+    } else {
+        // A fresh prompt samples first. Leave a non-final boundary for deferred mail.
+        answers.push(responses::sse(vec![
+            responses::ev_response_created("next"),
+            responses::ev_reasoning_item("reading", &["Reading the prompt"], &[]),
+            responses::ev_completed("next"),
+        ]));
+        answers.push(answer("delivery", "received mail"));
+    }
+    let responses = responses::mount_sse_sequence(&server, answers).await;
     let (checkpoints, _checkpoint_requests) = mpsc::unbounded_channel();
     let store = Arc::new(GatedCheckpointStore {
         inner: InMemoryThreadStore::default(),
@@ -418,13 +454,41 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
         checkpoints,
         next_flush: Mutex::default(),
     });
-    let mut builder = test_codex().with_thread_store(store.clone());
-    if refuse_photo {
+    let preparations = Arc::new(Preparations(AtomicUsize::new(0)));
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.turn_input_contributor(preparations.clone());
+    let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_thread_store(store.clone());
+    if steer == LateSteer::RefusedPhoto {
         builder = builder.with_model_info_override("gpt-5.4", |model| {
             model.input_modalities = vec![InputModality::Text];
         });
+    } else if steer == LateSteer::BlockedDocument {
+        builder = builder
+            .with_pre_build_hook(|home| {
+                let script = home.join("block_document.py");
+                std::fs::write(
+                    &script,
+                    r#"import json, sys
+if json.load(sys.stdin)["prompt"].startswith("late steer"):
+    print(json.dumps({"decision": "block", "reason": "document blocked"}))
+"#,
+                )
+                .expect("write document hook");
+                let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{
+                    "type": "command",
+                    "command": format!("python3 {}", script.display())
+                }]}]}});
+                std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hooks");
+            })
+            .with_config(trust_discovered_hooks);
     }
-    let test = builder.build_with_auto_env(&server).await?;
+    let test = if steer == LateSteer::BlockedDocument {
+        builder.build(&server).await?
+    } else {
+        builder.build_with_auto_env(&server).await?
+    };
     let user_message = |text: &str, client_id| {
         TurnInputRequest::new(TurnInput::UserInput {
             content: vec![UserInput::Text {
@@ -451,16 +515,40 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
     timeout(Duration::from_secs(10), flush.wait()).await?;
     assert_eq!(responses.requests().len(), 1);
     let mut request = user_message("late steer", Some("steer-id".to_string()));
-    if refuse_photo {
+    assert_eq!(preparations.0.load(Ordering::SeqCst), 1);
+    if steer != LateSteer::Text {
+        test.codex
+            .submit(Op::InterAgentCommunication {
+                communication: InterAgentCommunication::new(
+                    AgentPath::try_from("/root/worker").expect("valid agent path"),
+                    AgentPath::root(),
+                    Vec::new(),
+                    "deferred update".to_string(),
+                    /*trigger_turn*/ false,
+                ),
+                start_options: Default::default(),
+            })
+            .await?;
         let TurnInput::UserInput { content, .. } = &mut request.input else {
             unreachable!();
         };
-        content.push(UserInput::Image {
-            image: ImageReference::Inline {
-                image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
-            },
-            detail: None,
-        });
+        let attachment = if steer == LateSteer::RefusedPhoto {
+            content.push(UserInput::Image {
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
+                },
+                detail: None,
+            });
+            UserMessageAttachment::Image
+        } else {
+            let path = test.cwd_path().join("document.txt");
+            std::fs::write(&path, "synthetic document")?;
+            content.push(UserInput::Text {
+                text: format!("Document: {}", path.display()),
+                text_elements: Vec::new(),
+            });
+            UserMessageAttachment::LocalDocument(path)
+        };
         let routed = timeout(
             Duration::from_secs(10),
             test.codex.submit_user_input_for_recording(
@@ -468,18 +556,25 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
                 TurnInputMode::Steer {
                     expected_turn_id: turn_id.clone(),
                 },
-                Some(UserMessageAttachment::Image),
+                Some(attachment),
             ),
         )
         .await;
         flush.wait().await;
-        let UserMessageRouting::Pending(receipt) = routed?.expect("route photo") else {
-            panic!("expected a steer during flush");
-        };
-        assert!(matches!(
-            timeout(Duration::from_secs(10), receipt).await?,
-            Err(UserMessageAdmissionError::Admission(_))
-        ));
+        if steer == LateSteer::RefusedPhoto {
+            assert!(matches!(
+                routed?,
+                Err(UserMessageAdmissionError::Admission(_))
+            ));
+        } else {
+            let UserMessageRouting::Pending(receipt) = routed?.expect("route document") else {
+                panic!("expected a pending document during flush");
+            };
+            assert!(matches!(
+                timeout(Duration::from_secs(10), receipt).await?,
+                Err(UserMessageAdmissionError::RejectedByHook)
+            ));
+        }
     } else {
         let steer = timeout(
             Duration::from_secs(10),
@@ -501,7 +596,7 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
     let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
         match event {
             EventMsg::TurnStarted(_) => starts += 1,
-            EventMsg::UserMessage(message) if message.message == "late steer" => {
+            EventMsg::UserMessage(message) if message.client_id.as_deref() == Some("steer-id") => {
                 client_ids.push(message.client_id.clone());
             }
             _ => {}
@@ -514,7 +609,7 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
     };
     assert_eq!(completed.turn_id, turn_id);
     assert_eq!(starts, 1);
-    if refuse_photo {
+    if steer != LateSteer::Text {
         assert!(completed.error.is_none());
         assert_eq!(
             completed.last_agent_message.as_deref(),
@@ -522,6 +617,39 @@ async fn steer_during_final_flush(refuse_photo: bool) -> anyhow::Result<()> {
         );
         assert!(client_ids.is_empty());
         assert_eq!(responses.requests().len(), 1);
+        assert_eq!(preparations.0.load(Ordering::SeqCst), 1);
+        test.submit_text_turn("next prompt").await?;
+        let requests = responses.requests();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[1]
+                .message_input_texts("user")
+                .iter()
+                .any(|text| text == "next prompt")
+        );
+        assert!(
+            requests[1]
+                .input()
+                .iter()
+                .all(|item| item["type"] != "agent_message")
+        );
+        assert_eq!(
+            requests[2]
+                .input()
+                .into_iter()
+                .filter(|item| item["type"] == "agent_message")
+                .collect::<Vec<_>>(),
+            [json!({
+                "type": "agent_message", "author": "/root/worker", "recipient": "/root",
+                "content": [{"type": "input_text", "text": "deferred update"}],
+            })]
+        );
+        assert!(
+            !requests[2]
+                .message_input_texts("user")
+                .iter()
+                .any(|text| text.contains("late steer"))
+        );
         return Ok(());
     }
     assert_eq!(

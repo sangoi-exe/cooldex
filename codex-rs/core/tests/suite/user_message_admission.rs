@@ -1,17 +1,31 @@
 use anyhow::Result;
+use codex_core::RecoverTurnRequest;
+use codex_core::StartIfIdleSubmission;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::UserMessageAdmission;
 use codex_core::UserMessageAdmissionError;
+use codex_core::UserMessageAttachment;
+use codex_core::UserMessageRouting;
+use codex_extension_api::ExtensionData;
+use codex_extension_api::ExtensionFuture;
+use codex_extension_api::ExtensionRegistryBuilder;
+use codex_extension_api::TurnLifecycleContributor;
+use codex_extension_api::TurnStartPhase;
 use codex_history::RolloutItem;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
+use codex_protocol::protocol::AdditionalContextEntry;
+use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::turn_input::TurnInputMode;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
 use core_test_support::responses::ev_completed;
@@ -19,11 +33,15 @@ use core_test_support::responses::ev_response_created;
 use core_test_support::responses::start_mock_server;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event_match;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -37,6 +55,150 @@ fn persisted_user_input_request(text: &str, client_id: &str) -> TurnInputRequest
         }],
         client_id: Some(client_id.to_string()),
     })
+}
+
+fn text_only_codex() -> TestCodexBuilder {
+    test_codex().with_model_info_override("gpt-5.4", |model| {
+        model.input_modalities = vec![InputModality::Text];
+    })
+}
+
+fn photo_request() -> TurnInputRequest {
+    TurnInputRequest::new(TurnInput::UserInput {
+        client_id: Some("photo-id".into()),
+        content: vec![
+            UserInput::Image {
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==".into(),
+                },
+                detail: None,
+            },
+            UserInput::Text {
+                text: "refused photo caption".into(),
+                text_elements: Vec::new(),
+            },
+        ],
+    })
+}
+
+#[derive(Default)]
+struct RecoveryStartup {
+    entered: Notify,
+    release: Notify,
+}
+
+impl TurnLifecycleContributor for RecoveryStartup {
+    fn turn_start_phase(&self, _: &ExtensionData) -> TurnStartPhase {
+        TurnStartPhase::RegularTaskStart
+    }
+
+    fn on_turn_start<'a>(
+        &'a self,
+        _: codex_extension_api::TurnStartInput<'a>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn refused_photo_during_startup_preserves_empty_input_recovery() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("recovered")).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    let test = text_only_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let turn_id = "recovering-turn".to_string();
+    let submission = thread
+        .recover_turn_if_idle(RecoverTurnRequest {
+            turn_id: turn_id.clone(),
+            thread_settings: Default::default(),
+            trace: None,
+            cyber_access_program: None,
+        })
+        .await?;
+    assert_eq!(
+        submission,
+        StartIfIdleSubmission::Started {
+            turn_id: turn_id.clone(),
+            root_turn_id: turn_id.clone(),
+        }
+    );
+    timeout(Duration::from_secs(5), startup.entered.notified()).await?;
+    let routing = timeout(
+        Duration::from_secs(5),
+        thread.submit_user_input_for_recording(
+            photo_request(),
+            TurnInputMode::Steer {
+                expected_turn_id: turn_id,
+            },
+            Some(UserMessageAttachment::Image),
+        ),
+    )
+    .await?;
+    startup.release.notify_one();
+    assert!(matches!(
+        routing,
+        Err(UserMessageAdmissionError::Admission(_))
+    ));
+    wait_for_successful_turn(thread).await;
+    let request = requests.single_request();
+    assert!(request.message_input_image_urls("user").is_empty());
+    assert!(!request.body_contains_text("refused photo caption"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_photo_with_additional_context_does_not_start_sampling() -> Result<()> {
+    let server = start_mock_server().await;
+    let requests = responses::mount_sse_once(&server, responses::sse_completed("accepted")).await;
+    let test = text_only_codex().build_with_auto_env(&server).await?;
+    let thread = &test.codex;
+    let context = BTreeMap::from([(
+        "browser_info".to_string(),
+        AdditionalContextEntry::new("current tab title".into(), AdditionalContextKind::Untrusted),
+    )]);
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(
+            photo_request().with_additional_context(context.clone()),
+            TurnInputMode::StartOrSteer,
+            Some(UserMessageAttachment::Image),
+        )
+        .await
+        .expect("route idle photo")
+    else {
+        panic!("idle photo must be checked by the starting turn");
+    };
+    assert!(matches!(
+        timeout(Duration::from_secs(5), receipt).await?,
+        Err(UserMessageAdmissionError::Admission(_))
+    ));
+    wait_for_event_match(thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_)).then_some(())
+    })
+    .await;
+    assert!(requests.requests().is_empty());
+
+    thread
+        .start_or_steer_turn(
+            persisted_user_input_request("inspect the tab", "text-id")
+                .with_additional_context(context),
+        )
+        .await?;
+    wait_for_successful_turn(thread).await;
+    let request = requests.single_request();
+    assert!(request.body_contains_text("inspect the tab"));
+    assert!(request.body_contains_text("current tab title"));
+    assert!(!request.body_contains_text("refused photo caption"));
+    assert!(request.message_input_image_urls("user").is_empty());
+    Ok(())
 }
 
 async fn persisted_user_message_texts(codex: &codex_core::CodexThread) -> Result<Vec<String>> {

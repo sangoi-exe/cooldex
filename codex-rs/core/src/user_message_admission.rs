@@ -1,6 +1,8 @@
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::TurnEnvironmentState;
+use crate::hook_runtime::HookRuntimeOutcome;
 use crate::session::TurnInput;
+use crate::session::step_context::StepSelection;
 use crate::session::turn_context::TurnContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -115,6 +117,8 @@ struct PendingUserMessageAdmission {
     client_id: Option<String>,
     sender: oneshot::Sender<Result<UserMessageAdmission, UserMessageAdmissionError>>,
     target: AdmissionTarget,
+    steer_step: Option<StepSelection>,
+    approved_hook: Option<HookRuntimeOutcome>,
     state: PendingUserMessageAdmissionState,
 }
 
@@ -151,6 +155,8 @@ impl PendingUserMessageAdmissions {
                     client_id: client_id.filter(|_| !matches!(target, AdmissionTarget::Routed)),
                     sender,
                     target,
+                    steer_step: None,
+                    approved_hook: None,
                     state,
                 },
             );
@@ -207,12 +213,49 @@ impl PendingUserMessageAdmissions {
             .map(|entry| entry.target.clone())
     }
 
-    pub(crate) fn has_pending_attachment(&self) -> bool {
+    pub(crate) fn is_attachment(&self, input: &TurnInput) -> bool {
+        matches!(input, TurnInput::UserInput { client_id: Some(id), .. }
+            if matches!(self.target(id), Some(AdmissionTarget::Recorded(Some(_)))))
+    }
+
+    fn with_input<T>(
+        &self,
+        input: &TurnInput,
+        update: impl FnOnce(&mut PendingUserMessageAdmission) -> T,
+    ) -> Option<T> {
+        let TurnInput::UserInput {
+            client_id: Some(id),
+            ..
+        } = input
+        else {
+            return None;
+        };
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|entry| matches!(entry.target, AdmissionTarget::Recorded(Some(_))))
+            .values_mut()
+            .find(|entry| entry.client_id.as_ref() == Some(id))
+            .map(update)
+    }
+
+    pub(crate) fn bind_steer_step(&self, input: &TurnInput, step: StepSelection) -> bool {
+        self.with_input(input, |entry| entry.steer_step = Some(step))
+            .is_some()
+    }
+
+    pub(crate) fn take_steer_step(&self, input: &TurnInput) -> Option<StepSelection> {
+        self.with_input(input, |entry| entry.steer_step.take())
+            .flatten()
+    }
+
+    pub(crate) fn approve_reopen(&self, input: &TurnInput, hook: HookRuntimeOutcome) -> bool {
+        self.with_input(input, |entry| entry.approved_hook = Some(hook))
+            .is_some()
+    }
+
+    pub(crate) fn take_approved_hook(&self, input: &TurnInput) -> Option<HookRuntimeOutcome> {
+        self.with_input(input, |entry| entry.approved_hook.take())
+            .flatten()
     }
 
     pub(crate) fn accepts_input(

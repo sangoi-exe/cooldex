@@ -333,6 +333,7 @@ pub enum SteerInputError {
     ExpectedTurnMismatch { expected: String, actual: String },
     ActiveTurnNotSteerable { turn_kind: NonSteerableTurnKind },
     ActiveTurnOutputSchemaMismatch,
+    UnsupportedAttachment,
     EmptyInput,
 }
 

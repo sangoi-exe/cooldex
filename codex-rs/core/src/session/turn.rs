@@ -178,12 +178,22 @@ pub(crate) struct McpStartupRequirements {
 pub(crate) async fn run_turn(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
-    mut input: Vec<TurnInput>,
+    initial_input: Option<Vec<TurnInput>>,
     mcp_startup_requirements: &mut McpStartupRequirements,
     previous_answer: Option<String>,
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<String>> {
+    // Merge-safety anchor: an empty initial batch can be recovery or automatic work.
+    // Only a reopened task has a prior result and late input to check before preparation.
+    let reopening = initial_input.is_none();
+    let mut input = match initial_input {
+        Some(input) => input,
+        None => match prepare_reopened_media(&sess, &turn_context).await? {
+            Some(input) => input,
+            None => return Ok(previous_answer),
+        },
+    };
     if input.iter().any(turn_input_has_uploaded_audio_file) {
         let result =
             record_unsampled_inputs(&sess, &turn_context, input, PersistContext::TurnStart).await;
@@ -194,15 +204,12 @@ pub(crate) async fn run_turn(
     }
     // Merge-safety anchor: reject the whole attachment, including its caption, before
     // estimating input tokens or resolving skill, plugin and MCP dependencies.
-    let first_selection = select_attachment_step(
-        &sess,
-        &turn_context,
-        &mut input,
-        /*selection*/ None,
-        &cancellation_token,
-    )
-    .await?;
-    if first_selection.is_some() && input.is_empty() {
+    let mut attachment_step =
+        select_attachment_step(&sess, &turn_context, &mut input, &cancellation_token).await?;
+    if attachment_step.is_some() && user_input_items(&input).next().is_none() {
+        // The context cache already merged passive fragments. Keep them for the next
+        // valid prompt without treating them as the refused opener.
+        record_unsampled_inputs(&sess, &turn_context, input, PersistContext::TurnStart).await?;
         return Ok(None);
     }
     let auto_compaction_enabled = sess
@@ -300,7 +307,7 @@ pub(crate) async fn run_turn(
         .capture_step_context_with_required_mcp_servers(
             Arc::clone(&turn_context),
             &cancellation_token,
-            first_selection,
+            attachment_step.clone(),
             required_servers,
             required_plugins,
         )
@@ -364,7 +371,12 @@ pub(crate) async fn run_turn(
         &turn_context,
         &first_step_context.settings.model_info,
         &input,
-        PersistContext::TurnStart,
+        if reopening {
+            PersistContext::SteeredUserInput
+        } else {
+            PersistContext::TurnStart
+        },
+        &mut attachment_step,
     )
     .await?
     {
@@ -433,12 +445,11 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, while a model/tool continuation is pending and no human input is queued.
 
     let mut next_step_context = Some(first_step_context);
-    let mut next_selection = None;
     loop {
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
         // may support this, the model might not.
-        let mut pending_input = if can_drain_pending_input {
+        let pending_input = if can_drain_pending_input {
             sess.input_queue
                 .get_pending_input(&sess.active_turn)
                 .await
@@ -447,30 +458,15 @@ pub(crate) async fn run_turn(
             Vec::new()
         };
 
-        let selection = select_attachment_step(
-            &sess,
-            &turn_context,
-            &mut pending_input,
-            next_selection.take(),
-            &cancellation_token,
-        )
-        .await?;
-        // Only a late-steer restart can drain input on the first iteration. Later
-        // iterations may still owe a model or tool continuation after a refusal.
-        if selection.is_some() && pending_input.is_empty() && next_step_context.is_some() {
-            return Ok(previous_answer);
-        }
         if !pending_input.is_empty() {
-            let model = selection.as_ref().map_or_else(
-                || turn_context.capture_current_model_info(),
-                |selection| Arc::clone(&selection.settings.model_info),
-            );
+            let model = turn_context.capture_current_model_info();
             if run_hooks_and_record_inputs(
                 &sess,
                 &turn_context,
                 &model,
                 &pending_input,
                 PersistContext::SteeredUserInput,
+                &mut attachment_step,
             )
             .await?
             {
@@ -513,7 +509,7 @@ pub(crate) async fn run_turn(
                 sess.capture_step_context_with_required_mcp_servers(
                     Arc::clone(&turn_context),
                     &cancellation_token,
-                    selection,
+                    attachment_step.clone(),
                     required_servers,
                     required_plugins,
                 )
@@ -554,7 +550,7 @@ pub(crate) async fn run_turn(
             run_sampling_request(
                 Arc::clone(&sess),
                 Arc::clone(&step_context),
-                Arc::clone(&turn_context.extension_data),
+                &mut attachment_step,
                 Arc::clone(&turn_diff_tracker),
                 &mut client_session,
                 sampling_request_input,
@@ -580,7 +576,7 @@ pub(crate) async fn run_turn(
                 can_drain_pending_input = true;
                 // Process async hooks only after sampling and its tools have finished.
                 drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ false).await;
-                let (mut has_pending_input, token_status) = async {
+                let (has_pending_input, token_status) = async {
                     let has_pending_input =
                         sess.input_queue.has_pending_input(&sess.active_turn).await;
                     let token_status = super::context_window::context_window_token_status(
@@ -592,33 +588,6 @@ pub(crate) async fn run_turn(
                 }
                 .instrument(trace_span!("run_turn.collect_post_sampling_state"))
                 .await;
-                // If the model finished, an unusable steer must not suppress stop hooks or
-                // solicit another answer. Keep eligible work queued through compaction.
-                if !model_needs_follow_up
-                    && has_pending_input
-                    && sess
-                        .pending_user_message_admissions
-                        .has_pending_attachment()
-                {
-                    let receiving = sess
-                        .capture_step_selection(&turn_context, &cancellation_token)
-                        .await?;
-                    if let Some(state) = sess
-                        .input_queue
-                        .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
-                        .await
-                    {
-                        state
-                            .lock()
-                            .await
-                            .pending_input
-                            .retain(|item| receiving.accepts_input(&sess, &turn_context, item));
-                    }
-                    has_pending_input = sess.input_queue.has_pending_input(&sess.active_turn).await;
-                    if has_pending_input {
-                        next_selection = Some(receiving);
-                    }
-                }
                 let needs_follow_up = model_needs_follow_up || has_pending_input;
                 let token_limit_reached = token_status.token_limit_reached;
 
@@ -942,35 +911,83 @@ async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, Pat
     display_roots
 }
 
+/// Inspect late media before compaction or mailbox delivery. Accepted hook output
+/// stays with the admission so the normal recorder can apply it once, in order.
+async fn prepare_reopened_media(
+    sess: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+) -> CodexResult<Option<Vec<TurnInput>>> {
+    let Some(state) = sess
+        .input_queue
+        .turn_state_for_sub_id(&sess.active_turn, &turn.sub_id)
+        .await
+    else {
+        return Err(CodexErr::TurnAborted);
+    };
+    let admissions = &sess.pending_user_message_admissions;
+    let batch = state
+        .lock()
+        .await
+        .pending_input
+        .take_late_media_batch(admissions);
+    if batch.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut accepted = Vec::with_capacity(batch.len());
+    for item in batch {
+        if admissions.is_attachment(&item) {
+            let hook = inspect_pending_input(sess, turn, &item).await;
+            if hook.should_stop {
+                reject_pending_input(sess, &item);
+                record_additional_contexts(sess, turn, hook.additional_contexts).await;
+                continue;
+            }
+            if !admissions.approve_reopen(&item, hook) {
+                continue;
+            }
+        }
+        accepted.push(item);
+    }
+    if accepted.iter().any(|item| {
+        matches!(
+            item,
+            TurnInput::UserInput { .. } | TurnInput::FunctionCallOutput(_)
+        )
+    }) {
+        return Ok(Some(accepted));
+    }
+    sess.input_queue
+        .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn.sub_id)
+        .await;
+    record_unsampled_inputs(sess, turn, accepted, PersistContext::Standard).await?;
+    Ok(None)
+}
+
 async fn select_attachment_step(
     sess: &Arc<Session>,
     turn: &Arc<TurnContext>,
     input: &mut Vec<TurnInput>,
-    selection: Option<StepSelection>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<Option<StepSelection>> {
-    if input.is_empty()
-        || !sess
-            .pending_user_message_admissions
-            .has_pending_attachment()
-    {
-        return Ok(selection);
+    let admissions = &sess.pending_user_message_admissions;
+    let Some(attachment) = input.iter().find(|item| admissions.is_attachment(item)) else {
+        return Ok(None);
+    };
+    if let Some(selection) = admissions.take_steer_step(attachment) {
+        return Ok(Some(selection));
     }
-    let selection = match selection {
-        Some(selection) => selection,
-        None => match sess.capture_step_selection(turn, cancellation_token).await {
-            Ok(selection) => selection,
-            Err(err) => {
-                let _ = record_unsampled_inputs(
-                    sess,
-                    turn,
-                    std::mem::take(input),
-                    PersistContext::Standard,
-                )
-                .await;
-                return Err(err);
-            }
-        },
+    let selection = match sess.capture_step_selection(turn, cancellation_token).await {
+        Ok(selection) => selection,
+        Err(err) => {
+            let _ = record_unsampled_inputs(
+                sess,
+                turn,
+                std::mem::take(input),
+                PersistContext::Standard,
+            )
+            .await;
+            return Err(err);
+        }
     };
     input.retain(|item| selection.accepts_input(sess, turn, item));
     Ok(Some(selection))
@@ -996,10 +1013,9 @@ pub(crate) async fn record_unsampled_inputs(
     persist_context: PersistContext,
 ) -> CodexResult<()> {
     let model = turn_context.capture_current_model_info();
-    if !input.is_empty()
-        && sess
-            .pending_user_message_admissions
-            .has_pending_attachment()
+    if input
+        .iter()
+        .any(|item| sess.pending_user_message_admissions.is_attachment(item))
     {
         let environments = turn_context.initial_environments.refresh_readiness();
         input.retain(|item| {
@@ -1011,7 +1027,15 @@ pub(crate) async fn record_unsampled_inputs(
             )
         });
     }
-    run_hooks_and_record_inputs(sess, turn_context, &model, &input, persist_context).await?;
+    run_hooks_and_record_inputs(
+        sess,
+        turn_context,
+        &model,
+        &input,
+        persist_context,
+        &mut None,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1022,12 +1046,17 @@ async fn run_hooks_and_record_inputs(
     model_info: &ModelInfo,
     input: &[TurnInput],
     persist_context: PersistContext,
+    attachment_step: &mut Option<StepSelection>,
 ) -> CodexResult<bool> {
     let mut blocked_input = false;
     let mut accepted_user_input = false;
     for input_item in recordable_inputs(input) {
         let input_item = input_item?;
-        let hook_outcome = inspect_pending_input(sess, turn_context, &input_item).await;
+        let admissions = &sess.pending_user_message_admissions;
+        let hook_outcome = match admissions.take_approved_hook(&input_item) {
+            Some(approved) => approved,
+            None => inspect_pending_input(sess, turn_context, &input_item).await,
+        };
         if hook_outcome.should_stop {
             blocked_input = true;
             // Merge-safety anchor: rejected UserPromptSubmit input must resolve durable admission
@@ -1047,10 +1076,16 @@ async fn run_hooks_and_record_inputs(
             } else {
                 persist_context
             };
+            if attachment_step.is_none() {
+                *attachment_step = admissions.take_steer_step(&input_item);
+            }
+            let recording_model = attachment_step
+                .as_ref()
+                .map_or(model_info, |step| &step.settings.model_info);
             record_pending_input(
                 sess,
                 turn_context,
-                model_info,
+                recording_model,
                 input_item.into_owned(),
                 hook_outcome.additional_contexts,
                 input_persist_context,
@@ -1911,7 +1946,7 @@ impl SamplingAcceptance {
 async fn run_sampling_request(
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
+    attachment_step: &mut Option<StepSelection>,
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &mut ModelClientSession,
     input: crate::context_manager::ContextManager,
@@ -2003,7 +2038,7 @@ async fn run_sampling_request(
             tool_runtime.clone(),
             Arc::clone(&sess),
             Arc::clone(&step_context),
-            Arc::clone(&turn_store),
+            attachment_step,
             client_session,
             &responses_metadata,
             Arc::clone(&turn_diff_tracker),
@@ -2520,7 +2555,7 @@ async fn try_run_sampling_request(
     tool_runtime: ToolCallRuntime,
     sess: Arc<Session>,
     step_context: Arc<StepContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
+    attachment_step: &mut Option<StepSelection>,
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     turn_diff_tracker: SharedTurnDiffTracker,
@@ -2675,6 +2710,9 @@ async fn try_run_sampling_request(
             return Err(error);
         }
     };
+    // Merge-safety anchor: a steer can skip an unopened attempt after recording.
+    // Rebuild its tools and prompt on the same selection until a stream actually opens.
+    *attachment_step = None;
     let can_interrupt = turn_context
         .config
         .features
@@ -2880,7 +2918,7 @@ async fn try_run_sampling_request(
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
-                    turn_store: Arc::clone(&turn_store),
+                    turn_store: Arc::clone(&turn_context.extension_data),
                     tool_runtime: tool_runtime.clone(),
                     defer_tool_dispatch: defer_tool_dispatch || cancel_for_mailbox,
                     cancellation_token: cancellation_token.child_token(),

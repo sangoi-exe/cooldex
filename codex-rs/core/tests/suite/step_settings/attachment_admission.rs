@@ -1,5 +1,7 @@
 use super::*;
+use codex_core::SteerSubmission;
 use codex_core::UserMessageAdmission;
+use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
 use codex_core::UserMessageRouting;
 use codex_protocol::models::ImageReference;
@@ -8,33 +10,22 @@ use codex_protocol::turn_input::TurnInputMode;
 use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steered_photo_keeps_checked_model_across_prompt_hook_switch() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    const CAPTION: &str = "inspect the steered photo";
-    const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+const CAPTION: &str = "inspect the steered photo";
+const TEXT: &str = "ordinary text steer";
+const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-    let server = start_mock_server().await;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            paused_response("initial", "before-photo"),
-            paused_response("receiving", "after-photo"),
-            sse_completed("done"),
-        ],
-    )
-    .await;
-    let test = step_settings_test()
-        .with_pre_build_hook(|home| {
+fn gated_prompt(prompt: &'static str) -> TestCodexBuilder {
+    step_settings_test()
+        .with_pre_build_hook(move |home| {
             let command = format!(
                 r#"input=$(cat)
 case "$input" in
-  *"{CAPTION}"*)
+  *"{prompt}"*)
     printf '%s\n' "$input" > '{}'
     while test ! -e '{}'; do sleep 0.02; done ;;
 esac"#,
                 home.join("UserPromptSubmit.jsonl").display(),
-                home.join("release-photo").display(),
+                home.join("release-prompt").display(),
             );
             let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
                 {"type": "command", "command": command}
@@ -49,11 +40,10 @@ esac"#,
                 }
             }
         })
-        .build_with_auto_env(&server)
-        .await?;
-    let thread = &test.codex;
-    let paused = start_paused_turn(thread).await?;
-    let request = TurnInputRequest::new(TurnInput::UserInput {
+}
+
+fn photo_request() -> TurnInputRequest {
+    TurnInputRequest::new(TurnInput::UserInput {
         client_id: Some("steered-photo".into()),
         content: vec![
             UserInput::Image {
@@ -67,10 +57,46 @@ esac"#,
                 text_elements: Vec::new(),
             },
         ],
-    });
+    })
+}
+
+async fn steer_text(thread: &CodexThread, turn_id: &str) -> Result<()> {
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: TEXT.into(),
+        text_elements: Vec::new(),
+    }]);
+    assert_eq!(
+        thread.steer_turn(request, turn_id.into()).await?,
+        SteerSubmission::Steered {
+            turn_id: turn_id.into(),
+        }
+    );
+    Ok(())
+}
+
+#[test_case(false; "isolated photo")]
+#[test_case(true; "second text steer before sampling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steered_photo_keeps_checked_model_across_prompt_hook_switch(
+    second_steer: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            paused_response("initial", "before-photo"),
+            paused_response("receiving", "after-photo"),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = gated_prompt(CAPTION).build_with_auto_env(&server).await?;
+    let thread = &test.codex;
+    let paused = start_paused_turn(thread).await?;
     let UserMessageRouting::Pending(receipt) = thread
         .submit_user_input_for_recording(
-            request,
+            photo_request(),
             TurnInputMode::Steer {
                 expected_turn_id: paused.turn_id.clone(),
             },
@@ -93,7 +119,10 @@ esac"#,
         },
     )
     .await?;
-    std::fs::write(home.join("release-photo"), "")?;
+    if second_steer {
+        steer_text(thread, &paused.turn_id).await?;
+    }
+    std::fs::write(home.join("release-prompt"), "")?;
     assert_eq!(
         receipt.await.expect("record photo"),
         UserMessageAdmission::Steered {
@@ -119,11 +148,79 @@ esac"#,
     assert_eq!(receiving.message_input_image_urls("user"), [PHOTO]);
     let texts = receiving.message_input_texts("user");
     assert_eq!(texts.iter().filter(|text| *text == CAPTION).count(), 1);
+    assert_eq!(
+        texts.iter().filter(|text| *text == TEXT).count(),
+        usize::from(second_steer)
+    );
     assert!(
         !texts
             .iter()
             .any(|text| text.contains("image content omitted"))
     );
     assert_eq!(following.body_json()["model"], MODEL_B);
+    Ok(())
+}
+
+#[test_case(false; "ordinary text alone")]
+#[test_case(true; "ordinary text alongside refused photo")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_steer_uses_model_selected_after_prompt_hook(refuse_photo: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            paused_response("initial", "before-text"),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = gated_prompt(TEXT)
+        .with_model(MODEL_B)
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let paused = start_paused_turn(thread).await?;
+    steer_text(thread, &paused.turn_id).await?;
+    if refuse_photo {
+        let routing = thread
+            .submit_user_input_for_recording(
+                photo_request(),
+                TurnInputMode::Steer {
+                    expected_turn_id: paused.turn_id.clone(),
+                },
+                Some(UserMessageAttachment::Image),
+            )
+            .await;
+        assert!(matches!(
+            routing,
+            Err(UserMessageAdmissionError::Admission(_))
+        ));
+    }
+    answer_paused_turn(thread, &paused.turn_id).await?;
+    let home = test.codex_home_path();
+    wait_for_hook_inputs(home, "UserPromptSubmit", /*count*/ 1).await?;
+    apply_turn_settings(
+        thread,
+        &paused.turn_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_A.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    std::fs::write(home.join("release-prompt"), "")?;
+    wait_for_successful_turn(thread).await;
+
+    let requests = responses.requests();
+    let [initial, receiving] = requests.as_slice() else {
+        panic!("expected two model requests, got {}", requests.len());
+    };
+    assert_eq!(initial.body_json()["model"], MODEL_B);
+    assert_eq!(receiving.body_json()["model"], MODEL_A);
+    assert!(receiving.message_input_image_urls("user").is_empty());
+    let texts = receiving.message_input_texts("user");
+    assert_eq!(texts.iter().filter(|text| *text == TEXT).count(), 1);
+    assert!(!texts.iter().any(|text| text.contains(CAPTION)));
     Ok(())
 }

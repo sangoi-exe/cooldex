@@ -108,7 +108,7 @@ impl SessionTask for RegularTask {
         Self::run_turns(
             sess,
             ctx,
-            input,
+            Some(input),
             RegularTaskOutput::default(),
             prewarmed_client_session,
             cancellation_token,
@@ -122,7 +122,7 @@ impl RegularTask {
     pub(super) fn run_turns(
         sess: Arc<Session>,
         ctx: Arc<TurnContext>,
-        mut next_input: Vec<TurnInput>,
+        mut next_input: Option<Vec<TurnInput>>,
         mut output: RegularTaskOutput,
         mut prewarmed_client_session: Option<ModelClientSession>,
         cancellation_token: CancellationToken,
@@ -137,7 +137,7 @@ impl RegularTask {
                 output.last_agent_message = run_turn(
                     Arc::clone(&sess),
                     Arc::clone(&ctx),
-                    next_input,
+                    next_input.take(),
                     &mut output.mcp_startup_requirements,
                     output.last_agent_message.take(),
                     prewarmed_client_session.take(),
@@ -153,7 +153,6 @@ impl RegularTask {
                     // Merge-safety anchor: accepted sampling commits recovery proof; this output carries only presentation and late-steer requirements.
                     return Ok(Some(output));
                 }
-                next_input = Vec::new();
             }
         })
     }
