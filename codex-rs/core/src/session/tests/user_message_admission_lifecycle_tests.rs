@@ -17,7 +17,7 @@ async fn recording_checks_the_receiving_environment_including_read_denies() {
         let mut policy = PermissionProfile::read_only().file_system_sandbox_policy();
         let denied = if deny_glob {
             FileSystemPath::GlobPattern {
-                pattern: "**/*.pdf".to_string(),
+                pattern: format!("{}/**/*.pdf", directory.path().display()),
             }
         } else {
             FileSystemPath::Path {
