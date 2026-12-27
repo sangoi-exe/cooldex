@@ -218,7 +218,8 @@ impl AuthManager {
         // The exchange does not renew the session or issue refresh/ID tokens.
         updated.agent_identity = None;
         replace_if_current(auth.storage().as_ref(), &snapshot, &updated)?;
-        self.reload().await;
+        // Merge-safety anchor: verify the exact committed workspace on switch and rollback before reporting success.
+        self.activate_replacement(Some(&updated)).await?;
         Ok(WorkspaceSwitch {
             storage: auth.storage().clone(),
             previous: snapshot,
@@ -260,13 +261,12 @@ impl AuthManager {
         // The exchange also selects the workspace used by the server on the next refresh.
         self.exchange_workspace_token(&selected.access_token, previous_workspace, user)
             .await?;
-        let result = replace_if_current(
+        replace_if_current(
             switched.storage.as_ref(),
             &switched.selected,
             &switched.previous,
-        );
-        self.reload().await;
-        result
+        )?;
+        self.activate_replacement(Some(&switched.previous)).await
     }
 
     pub(super) async fn exchange_workspace_token(

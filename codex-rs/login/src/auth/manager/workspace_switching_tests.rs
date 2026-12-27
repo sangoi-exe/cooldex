@@ -90,6 +90,13 @@ async fn workspace_switch_preserves_login_and_survives_reload() -> anyhow::Resul
         .await;
     let before = *manager.auth_change_state_receiver().borrow();
     manager.switch_workspace("login-1", "business").await?;
+    assert_eq!(
+        manager
+            .auth_change_state_receiver()
+            .borrow()
+            .login_generation,
+        before.login_generation + 1
+    );
     enforce_login_restrictions(&AuthConfig {
         codex_home: home.path().to_path_buf(),
         auth_credentials_store_mode: AuthCredentialsStoreMode::File,
@@ -191,6 +198,68 @@ async fn workspace_switch_rejects_stale_agent_identity_and_rolls_back_conditiona
         io::ErrorKind::Interrupted
     );
     assert!(manager.auth_cached().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+#[serial(codex_auth_env)]
+async fn workspace_mutation_readback_failure_clears_superseded_authority() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    for (workspace, plan) in [("business", "business"), ("personal", "plus")] {
+        Mock::given(method("POST"))
+            .and(body_json(json!({"workspace_id": workspace})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": token(workspace, "user-1", plan)
+            })))
+            .mount(&server)
+            .await;
+    }
+    for rollback in [false, true] {
+        let (home, manager, snapshot) = session(&server).await?;
+        let switched = if rollback {
+            Some(manager.switch_workspace("login-1", "business").await?)
+        } else {
+            None
+        };
+        let before = *manager.auth_change_state_receiver().borrow();
+        let _env =
+            super::super::tests::EnvVarGuard::set(CODEX_ACCESS_TOKEN_ENV_VAR, "malformed-jwt");
+        let error = if let Some(switched) = switched {
+            manager
+                .rollback_workspace_switch(switched)
+                .await
+                .unwrap_err()
+        } else {
+            manager
+                .switch_workspace("login-1", "business")
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(error.to_string(), "could not verify updated credentials");
+        assert!(manager.auth_cached().is_none());
+        assert_eq!(
+            manager
+                .auth_change_state_receiver()
+                .borrow()
+                .owner_generation,
+            before.owner_generation + 1
+        );
+        let stored = create_auth_storage(
+            home.path().to_path_buf(),
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )
+        .load()?
+        .unwrap();
+        if rollback {
+            assert_eq!(stored, snapshot);
+        } else {
+            assert_eq!(
+                stored.tokens.unwrap().account_id.as_deref(),
+                Some("business")
+            );
+        }
+    }
     Ok(())
 }
 

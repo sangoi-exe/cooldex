@@ -491,8 +491,11 @@ impl AccountRequestProcessor {
             self.config.auth_keyring_backend_kind(),
         ) {
             Ok(()) => {
-                self.auth_manager.reload().await;
                 self.config_manager.clear_chatgpt_config_loader();
+                self.auth_manager
+                    .activate_login()
+                    .await
+                    .map_err(|_| internal_error("could not verify updated credentials"))?;
                 Ok(())
             }
             Err(err) => Err(internal_error(format!("failed to save api key: {err}"))),
@@ -593,8 +596,11 @@ impl AccountRequestProcessor {
                 }
             }
             .map_err(|err| internal_error(format!("failed to save Amazon Bedrock auth: {err}")))?;
-            self.auth_manager.reload().await;
             self.config_manager.clear_chatgpt_config_loader();
+            self.auth_manager
+                .activate_login()
+                .await
+                .map_err(|_| internal_error("could not verify updated credentials"))?;
             Ok(LoginAccountResponse::AmazonBedrock {})
         }
         .await;
@@ -1006,7 +1012,14 @@ impl AccountRequestProcessor {
         mut payload_v2: AccountLoginCompletedNotification,
     ) {
         if payload_v2.success {
-            self.auth_manager.reload().await;
+            // Merge-safety anchor: a persisted login is not a successful activation until readback succeeds.
+            if self.auth_manager.activate_login().await.is_err() {
+                self.config_manager.clear_chatgpt_config_loader();
+                payload_v2.success = false;
+                payload_v2.error = Some("could not verify updated credentials".into());
+                self.send_account_login_notifications(payload_v2).await;
+                return;
+            }
             let auth_changes = self.auth_manager.auth_change_state_receiver();
             let owner_generation = auth_changes.borrow().owner_generation;
             self.thread_manager.invalidate_mcp_runtimes().await;
@@ -1565,7 +1578,7 @@ pub(crate) async fn logout_configured_account(
     // account authority and its policy before selecting a grant to remove.
     // Merge-safety anchor: verify the active source, not only managed storage, before selecting a grant.
     auth_manager
-        .try_reload()
+        .reload_account_authority()
         .await
         .map_err(|_| internal_error("logout failed: could not verify current credentials"))?;
     config_manager.update_managed_config_loader(Arc::clone(auth_manager), fallback_config);

@@ -503,6 +503,7 @@ impl CodexAuth {
             auth_route_config,
             /*cached_auth*/ None,
             /*allowed_auth_modes*/ None,
+            ManagedRead::Ordinary,
         )
         .await
     }
@@ -1324,6 +1325,7 @@ impl AuthConfig {
             &self.auth_route_config,
             /*cached_auth*/ None,
             allowed_auth_modes,
+            ManagedRead::Ordinary,
         )
         .await?;
         Ok(auth.filter(|auth| self.allows_auth(auth)))
@@ -1425,6 +1427,7 @@ async fn enforce_login_restrictions_with_agent_identity_authapi_base_url(
         &config.auth_route_config,
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     else {
@@ -1568,6 +1571,12 @@ fn logout_all_stores(
     Ok(removed_ephemeral || removed_managed)
 }
 
+#[derive(Clone, Copy)]
+enum ManagedRead {
+    Ordinary,
+    Authoritative,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn load_auth(
     codex_home: &Path,
@@ -1581,6 +1590,7 @@ async fn load_auth(
     auth_route_config: &AuthRouteConfig,
     cached_auth: Option<&CodexAuth>,
     allowed_auth_modes: Option<&[AuthMode]>,
+    purpose: ManagedRead,
 ) -> std::io::Result<Option<CodexAuth>> {
     let mode_allowed = |mode| allowed_auth_modes.is_none_or(|modes| modes.contains(&mode));
     // API key via env var takes precedence over any other auth method.
@@ -1599,7 +1609,7 @@ async fn load_auth(
         AuthCredentialsStoreMode::Ephemeral,
         AuthKeyringBackendKind::default(),
     );
-    if let Some(auth_dot_json) = load_stored_auth(ephemeral_storage).await?
+    if let Some(auth_dot_json) = load_stored_auth(ephemeral_storage, ManagedRead::Ordinary).await?
         && auth_mode_is_allowed(allowed_login_methods, auth_dot_json.resolved_mode())
     {
         if !mode_allowed(auth_dot_json.resolved_mode()) {
@@ -1671,7 +1681,7 @@ async fn load_auth(
         auth_credentials_store_mode,
         keyring_backend_kind,
     );
-    let auth_dot_json = match load_stored_auth(storage).await? {
+    let auth_dot_json = match load_stored_auth(storage, purpose).await? {
         Some(auth) => auth,
         None => return Ok(None),
     };
@@ -1704,11 +1714,18 @@ async fn load_auth(
 // Blocking keyring access must not prevent an async caller's deadline from firing.
 async fn load_stored_auth(
     storage: Arc<dyn AuthStorageBackend>,
+    purpose: ManagedRead,
 ) -> std::io::Result<Option<AuthDotJson>> {
     let originator = codex_otel::auth_storage::AuthStorageOriginator::current();
-    tokio::task::spawn_blocking(move || originator.sync_scope(|| storage.load()))
-        .await
-        .map_err(|_| std::io::Error::other("credential storage read failed"))?
+    tokio::task::spawn_blocking(move || {
+        // Merge-safety anchor: only confirmed absence, not a preferred-store error, permits fallback for account authority.
+        originator.sync_scope(|| match purpose {
+            ManagedRead::Ordinary => storage.load(),
+            ManagedRead::Authoritative => storage.load_account_grant(),
+        })
+    })
+    .await
+    .map_err(|_| std::io::Error::other("credential storage read failed"))?
 }
 
 // Ordinary auth tolerates legacy metadata loss; EMA grant checks remain strict.
@@ -2824,13 +2841,21 @@ impl AuthManager {
     }
 
     /// Reload from the active source without publishing failed reads as logout.
-    /// Callers that require current account authority must propagate failures.
     pub async fn try_reload(&self) -> std::io::Result<bool> {
+        self.reload_active(ManagedRead::Ordinary).await
+    }
+
+    /// Verify active account authority without accepting an unreadable preferred store.
+    pub async fn reload_account_authority(&self) -> std::io::Result<bool> {
+        self.reload_active(ManagedRead::Authoritative).await
+    }
+
+    async fn reload_active(&self, purpose: ManagedRead) -> std::io::Result<bool> {
         tracing::info!("Reloading auth");
         loop {
             let generation = self.auth_change_state_tx.borrow().generation;
             // Merge-safety anchor: active-source reload honors external and workload identity policy, unlike the managed-only cached reload.
-            let new_auth = self.load_auth(/*cached_auth*/ None).await?;
+            let new_auth = self.load_auth(purpose).await?;
             if let Some(publication) = self.publish_reloaded_auth(generation, new_auth) {
                 return Ok(publication.changed);
             }
@@ -2862,7 +2887,9 @@ impl AuthManager {
         loop {
             let generation = self.auth_change_state_tx.borrow().generation;
             let cached = self.auth_cached();
-            let new_auth = self.try_load_managed_auth(cached.as_ref()).await?;
+            let new_auth = self
+                .try_load_managed_auth(cached.as_ref(), ManagedRead::Ordinary)
+                .await?;
             if let Some(publication) = self.publish_reloaded_auth(generation, new_auth) {
                 return Ok(publication.changed);
             }
@@ -2886,7 +2913,7 @@ impl AuthManager {
 
         loop {
             let generation = self.auth_change_state_tx.borrow().generation;
-            let new_auth = self.load_auth(/*cached_auth*/ None).await?;
+            let new_auth = self.load_auth(ManagedRead::Ordinary).await?;
             let new_account_id = new_auth.as_ref().and_then(CodexAuth::get_account_id);
 
             if new_account_id.as_deref() != Some(expected_account_id) {
@@ -2965,10 +2992,7 @@ impl AuthManager {
         }
     }
 
-    async fn load_auth(
-        &self,
-        cached_auth: Option<&CodexAuth>,
-    ) -> std::io::Result<Option<CodexAuth>> {
+    async fn load_auth(&self, purpose: ManagedRead) -> std::io::Result<Option<CodexAuth>> {
         if let Some(external_auth) = self.external_auth_provider() {
             let cached_auth = self.auth_cached();
             if cached_auth
@@ -3005,12 +3029,14 @@ impl AuthManager {
             return Ok(auth);
         }
 
-        self.try_load_managed_auth(cached_auth).await
+        self.try_load_managed_auth(/*cached_auth*/ None, purpose)
+            .await
     }
 
     async fn try_load_managed_auth(
         &self,
         cached_auth: Option<&CodexAuth>,
+        purpose: ManagedRead,
     ) -> std::io::Result<Option<CodexAuth>> {
         let allowed_auth_modes = self
             .allowed_auth_modes
@@ -3031,6 +3057,7 @@ impl AuthManager {
             &self.auth_route_config,
             cached_auth,
             allowed_auth_modes.as_deref(),
+            purpose,
         )
         .await?;
         Ok(auth.filter(|auth| {
@@ -3068,11 +3095,51 @@ impl AuthManager {
         })
     }
 
-    fn invalidate_pending_auth_reads(&self) {
-        if let Ok(_guard) = self.inner.write() {
-            self.auth_change_state_tx
-                .send_modify(|state| state.generation += 1);
+    /// Finish a committed sign-in. Never retain the superseded owner on read failure.
+    pub async fn activate_login(&self) -> std::io::Result<()> {
+        self.activate_replacement(/*expected*/ None).await
+    }
+
+    async fn activate_replacement(&self, expected: Option<&AuthDotJson>) -> std::io::Result<()> {
+        // Merge-safety anchor: fence reads begun before the write without an intermediate logout on a successful switch.
+        self.fence_credential_mutation(/*deleted*/ false)?;
+        loop {
+            let generation = self.auth_change_state_tx.borrow().generation;
+            // A failed read leaves no verified owner. A different readable owner wins the cache but cannot confirm the requested workspace.
+            let auth = self
+                .load_auth(ManagedRead::Authoritative)
+                .await
+                .unwrap_or_default();
+            let verified = auth.as_ref().is_some_and(|auth| {
+                expected
+                    .is_none_or(|expected| auth.get_current_auth_json().as_ref() == Some(expected))
+            });
+            if self.publish_reloaded_auth(generation, auth).is_some() {
+                return if verified {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(
+                        "could not verify updated credentials",
+                    ))
+                };
+            }
+            if self.inner.is_poisoned() {
+                return Err(std::io::Error::other("credential cache is unavailable"));
+            }
         }
+    }
+
+    fn fence_credential_mutation(&self, deleted: bool) -> std::io::Result<()> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| std::io::Error::other("credential cache is unavailable"))?;
+        self.auth_change_state_tx
+            .send_modify(|state| state.generation += 1);
+        if deleted {
+            self.set_cached_auth_locked(&mut guard, None);
+        }
+        Ok(())
     }
 
     fn set_cached_auth_locked(&self, guard: &mut CachedAuth, new_auth: Option<CodexAuth>) -> bool {
@@ -3494,9 +3561,8 @@ impl AuthManager {
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
         )?;
-        // Always reload to clear cached auth, even if no stored credentials were present.
-        self.invalidate_pending_auth_reads();
         self.clear_external_auth();
+        self.fence_credential_mutation(/*deleted*/ true)?;
         self.reload().await;
         Ok(removed)
     }
@@ -3515,9 +3581,8 @@ impl AuthManager {
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
         )?;
-        // Always reload to clear cached auth, even if no stored credentials were present.
-        self.invalidate_pending_auth_reads();
         self.clear_external_auth();
+        self.fence_credential_mutation(/*deleted*/ true)?;
         self.reload().await;
         Ok(result)
     }

@@ -387,6 +387,101 @@ async fn logout_account_removes_auth_and_notifies(enterprise_cleanup_failure: bo
 }
 
 #[tokio::test]
+async fn unreadable_auto_store_rejects_login_completion_and_logout_of_fallback() -> Result<()> {
+    let home = TempDir::new()?;
+    let server = MockServer::start().await;
+    create_config_toml(
+        home.path(),
+        CreateConfigTomlParams {
+            requires_openai_auth: Some(true),
+            base_url: Some(format!("{}/v1", server.uri())),
+            ..Default::default()
+        },
+    )?;
+    let mut config = read_config_toml(home.path())?;
+    config
+        .as_table_mut()
+        .unwrap()
+        .insert("cli_auth_credentials_store".into(), "auto".into());
+    config["features"]
+        .as_table_mut()
+        .unwrap()
+        .insert("secret_auth_storage".into(), true.into());
+    std::fs::write(home.path().join("config.toml"), toml::to_string(&config)?)?;
+    login_with_api_key(
+        home.path(),
+        "previous-key",
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Secrets,
+    )?;
+    write_models_cache(home.path()).await?;
+    mock_device_code_usercode(&server, /*interval_seconds*/ 0).await;
+    mock_device_code_token_success(&server).await;
+    let id_token = encode_id_token(
+        &ChatGptIdTokenClaims::new()
+            .email("device@example.com")
+            .plan_type("pro")
+            .chatgpt_account_id(WORKSPACE_ID_DEVICE),
+    )?;
+    mock_oauth_token(&server, &id_token).await;
+    let issuer = server.uri();
+    let mut mcp = TestAppServer::builder()
+        .with_mock_chatgpt_backend()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("CODEX_ACCESS_TOKEN", None),
+            (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
+        ])
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    // Fail encrypted reads before keyring access. Auto still saves the new login to the file.
+    std::fs::create_dir_all(home.path().join("secrets/codex_auth.age"))?;
+    let request_id = mcp.send_login_account_chatgpt_device_code_request().await?;
+    let login: LoginAccountResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
+    let LoginAccountResponse::ChatgptDeviceCode { login_id, .. } = login else {
+        bail!("unexpected login response: {login:?}");
+    };
+    let note = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_notification_message("account/login/completed"),
+    )
+    .await??;
+    let parsed: ServerNotification = note.try_into()?;
+    let ServerNotification::AccountLoginCompleted(payload) = parsed else {
+        bail!("expected login completion");
+    };
+    assert_eq!(payload.login_id, Some(login_id));
+    assert!(!payload.success);
+    assert_eq!(
+        payload.error.as_deref(),
+        Some("could not verify updated credentials")
+    );
+    let auth_path = home.path().join("auth.json");
+    let saved = std::fs::read(&auth_path)?;
+    let stored: AuthDotJson = serde_json::from_slice(&saved)?;
+    assert_eq!(
+        stored.tokens.unwrap().account_id.as_deref(),
+        Some(WORKSPACE_ID_DEVICE)
+    );
+    let request_id = mcp.send_logout_account_request().await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert_eq!(
+        error.error.message,
+        "logout failed: could not verify current credentials"
+    );
+    assert_eq!(std::fs::read(auth_path)?, saved);
+    Ok(())
+}
+
+#[tokio::test]
 async fn logout_account_refuses_unreadable_credentials() -> Result<()> {
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;

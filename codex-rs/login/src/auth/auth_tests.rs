@@ -554,6 +554,7 @@ async fn stored_agent_identity_jwt_keeps_auth_json_unchanged() -> anyhow::Result
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -750,6 +751,7 @@ async fn chatgpt_auth_registers_agent_identity_when_enabled() -> anyhow::Result<
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -841,6 +843,7 @@ async fn chatgpt_auth_registers_agent_identity_when_enabled() -> anyhow::Result<
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should reload");
@@ -886,6 +889,7 @@ async fn chatgpt_auth_retries_transient_agent_identity_registration() -> anyhow:
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -955,6 +959,7 @@ async fn chatgpt_auth_registration_retry_exhaustion_is_fallback_eligible() -> an
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -1019,6 +1024,7 @@ async fn chatgpt_auth_task_registration_retry_exhaustion_is_fallback_eligible() 
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -1078,6 +1084,7 @@ async fn chatgpt_auth_non_retryable_registration_error_is_hard_failure() -> anyh
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await?
     .expect("auth should load");
@@ -1226,6 +1233,7 @@ async fn pro_account_with_no_api_key_uses_chatgpt_auth() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .unwrap()
@@ -1306,6 +1314,7 @@ async fn loads_api_key_from_auth_json() {
             &crate::test_support::transport_default_auth_route_config(),
             /*cached_auth*/ None,
             /*allowed_auth_modes*/ None,
+            ManagedRead::Ordinary,
         )
         .await
         .unwrap()
@@ -1424,6 +1433,7 @@ async fn refresh_failure_is_scoped_to_the_matching_auth_snapshot() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")
@@ -1845,7 +1855,7 @@ async fn workspace_policy_change_rejects_pending_transient_auth_fallback() {
         .expect("external auth should install");
 
     let generation = manager.auth_change_state_receiver().borrow().generation;
-    let fallback = manager.load_auth(/*cached_auth*/ None).await.unwrap();
+    let fallback = manager.load_auth(ManagedRead::Ordinary).await.unwrap();
     assert_eq!(
         fallback
             .as_ref()
@@ -2303,14 +2313,14 @@ async fn build_config(
 /// Use sparingly.
 /// TODO (gpeal): replace this with an injectable env var provider.
 #[cfg(test)]
-struct EnvVarGuard {
+pub(super) struct EnvVarGuard {
     key: &'static str,
     original: Option<std::ffi::OsString>,
 }
 
 #[cfg(test)]
 impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
+    pub(super) fn set(key: &'static str, value: &str) -> Self {
         let original = env::var_os(key);
         unsafe {
             env::set_var(key, value);
@@ -2471,6 +2481,7 @@ async fn load_auth_reads_access_token_from_env() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("env auth should load")
@@ -2522,6 +2533,7 @@ async fn load_auth_reads_personal_access_token_from_env() {
             &crate::test_support::transport_default_auth_route_config(),
             /*cached_auth*/ None,
             /*allowed_auth_modes*/ None,
+            ManagedRead::Ordinary,
         )
         .await
         .expect("env auth should load")
@@ -2698,6 +2710,7 @@ async fn load_auth_keeps_codex_api_key_env_precedence() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("env auth should load")
@@ -3389,6 +3402,7 @@ async fn plan_type_maps_known_plan() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")
@@ -3424,6 +3438,7 @@ async fn plan_type_maps_self_serve_business_usage_based_plan() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")
@@ -3462,6 +3477,7 @@ async fn plan_type_maps_enterprise_cbp_usage_based_plan() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")
@@ -3500,6 +3516,7 @@ async fn plan_type_maps_unknown_to_unknown() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")
@@ -3535,6 +3552,7 @@ async fn missing_plan_type_maps_to_unknown() {
         &crate::test_support::transport_default_auth_route_config(),
         /*cached_auth*/ None,
         /*allowed_auth_modes*/ None,
+        ManagedRead::Ordinary,
     )
     .await
     .expect("load auth")

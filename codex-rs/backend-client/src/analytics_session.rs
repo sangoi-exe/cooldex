@@ -92,7 +92,7 @@ impl AnalyticsSession {
     /// Reject responses or cached data after a local account or user change.
     pub async fn ensure_identity(&self) -> Result<(), String> {
         self.auth_manager
-            .try_reload()
+            .reload_account_authority()
             .await
             .map_err(|_| "Couldn't verify account. Press R to retry Analytics.")?;
         let current = self.auth_manager.auth().await;

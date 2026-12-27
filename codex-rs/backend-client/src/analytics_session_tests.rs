@@ -95,6 +95,53 @@ async fn analytics_refuses_cached_identity_when_credentials_cannot_be_read() {
     assert!(session.auth_manager.auth_cached().is_some());
 }
 
+#[tokio::test]
+async fn analytics_requires_confirmed_empty_preferred_store_for_auto_fallback() -> anyhow::Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let auth = analytics_auth();
+    let record = serde_json::json!({
+        "auth_mode": codex_protocol::auth::AuthMode::Chatgpt,
+        "tokens": auth.get_token_data()?,
+        "last_refresh": "2099-01-01T00:00:00Z",
+    });
+    std::fs::write(home.path().join("auth.json"), record.to_string())?;
+    let manager = AuthManager::new(
+        home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        codex_login::AuthCredentialsStoreMode::Auto,
+        /*forced_chatgpt_workspace_id*/ None,
+        /*chatgpt_base_url*/ None,
+        codex_login::AuthKeyringBackendKind::Secrets,
+        codex_login::test_support::transport_default_auth_route_config(),
+    )
+    .await;
+    let session = AnalyticsSession {
+        account: AnalyticsAccount {
+            id: "account-a".into(),
+            email: None,
+            plan_type: auth.account_plan_type(),
+        },
+        client: Client::new_without_redirects(
+            "https://example.com",
+            HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        ),
+        auth_manager: Arc::new(manager),
+        auth,
+    };
+    assert_eq!(session.ensure_identity().await, Ok(()));
+    // A directory fails the encrypted file read before any platform keyring access.
+    let preferred = home.path().join("secrets/codex_auth.age");
+    std::fs::create_dir_all(&preferred)?;
+    assert_eq!(
+        session.ensure_identity().await.unwrap_err(),
+        "Couldn't verify account. Press R to retry Analytics."
+    );
+    std::fs::remove_dir(preferred)?;
+    assert_eq!(session.ensure_identity().await, Ok(()));
+    Ok(())
+}
+
 async fn assert_unauthorized_after_recovery(outcome: RefreshOutcome, expected_requests: u64) {
     let auth = analytics_auth();
     let auth_manager = AuthManager::from_auth_for_testing(auth.clone());
