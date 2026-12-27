@@ -79,6 +79,7 @@ impl EventSender {
         self.writer.wait().await;
     }
 
+    // Merge-safety anchor: wait for queue space outside the session lock, then publish under it with the receipt registered.
     pub(super) async fn reserve(
         &self,
         event: proto::session_event::Event,

@@ -26,6 +26,7 @@ impl Default for VimSearchKeymap {
 
 impl RuntimeKeymap {
     pub(super) fn configure_fallback_bindings(&mut self, config: &TuiKeymap) -> Result<(), String> {
+        // Merge-safety anchor: implicit navigation and draft edits yield to configured keys before joint conflict validation.
         for (context, action) in [
             (KeymapContext::Global, "back"),
             (KeymapContext::Global, "forward"),

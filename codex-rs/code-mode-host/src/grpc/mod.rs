@@ -165,6 +165,7 @@ impl GrpcCodeModeHost {
     ) -> Result<Response<proto::AcknowledgeNotificationResponse>, Status> {
         let _permit = self.state.control_permit()?;
         let session = self.state.session(&request.session_id)?;
+        // Merge-safety anchor: a valid receipt returns callback capacity, even after the cell closes.
         session.acknowledge_notification(validation::uuid(
             &request.notification_id,
             "notification ID",

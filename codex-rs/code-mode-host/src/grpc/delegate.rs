@@ -89,6 +89,7 @@ impl CodeModeSessionDelegate for GrpcDelegate {
                 .session
                 .upgrade()
                 .ok_or_else(|| "code-mode session is closed".to_string())?;
+            // Merge-safety anchor: transfer both permits to the session; enqueue is not delivery.
             let permits = session.delegate_permit()?;
             let execution_id = session
                 .execution_id(cell_id.as_str(), &cancellation)

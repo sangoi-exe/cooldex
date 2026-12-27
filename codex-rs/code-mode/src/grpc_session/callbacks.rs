@@ -304,7 +304,7 @@ impl SessionInner {
     }
 
     async fn acknowledge_notification(&self, notification_id: String) {
-        // Cancellation settles delivery; it must not cancel the receipt that returns host credit.
+        // Merge-safety anchor: cancellation settles delivery; it must not cancel the receipt that returns host credit.
         let _permit = tokio::select! {
             biased;
             _ = self.stopped.cancelled() => return,

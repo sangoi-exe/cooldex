@@ -95,6 +95,7 @@ impl RecentIds {
 pub(super) struct SessionState {
     executions: HashMap<String, ExecutionRecord>,
     invocations: HashMap<String, ActiveCallback>,
+    // Merge-safety anchor: cancellation names one notification, not every pending callback on its cell.
     notifications: HashMap<String, ActiveCallback>,
     seen_invocations: RecentIds,
     cancelled_invocations: RecentIds,
