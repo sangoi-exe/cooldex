@@ -304,7 +304,7 @@ async fn interrupt_yields_observations_without_stopping_the_cell() {
 }
 
 #[tokio::test]
-async fn session_execution_limits_are_isolated_on_a_shared_process_host() {
+async fn process_host_applies_session_yield_limit_to_execute_and_wait() {
     let provider: Arc<dyn CodeModeSessionProvider> =
         Arc::new(ProcessOwnedGrpcCodeModeSessionProvider::with_host_program(
             codex_utils_cargo_bin::cargo_bin("codex-code-mode-host").expect("host binary"),

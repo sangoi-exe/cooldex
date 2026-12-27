@@ -68,6 +68,7 @@ pub(super) struct SessionState {
     pub(super) subscriptions: Vec<ToolSubscription>,
     pub(super) next_subscription: usize,
     pub(super) pending_invocations: HashMap<Uuid, PendingInvocation>,
+    pending_notifications: HashMap<Uuid, [OwnedSemaphorePermit; 2]>,
     pub(super) seen_invocations: BoundedIds<Uuid>,
     pub(super) waits: HashMap<String, ActiveWait>,
     pub(super) seen_waits: BoundedIds,
@@ -262,6 +263,7 @@ impl GrpcSession {
                 wait.cancellation.cancel();
             }
             state.pending_invocations.clear();
+            state.pending_notifications.clear();
             state.subscriptions.clear();
         }
         let result = self.runtime.shutdown().await.map_err(Status::internal);
@@ -438,12 +440,43 @@ impl GrpcSession {
         Ok([client, host])
     }
 
-    pub(super) async fn send_event(
+    pub(super) async fn send_notification(
         &self,
-        event: proto::session_event::Event,
+        execution_id: String,
+        cell_id: CellId,
+        call_id: String,
+        text: String,
+        permits: [OwnedSemaphorePermit; 2],
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
-        self.events.send(event, cancellation).await
+        let id = Uuid::new_v4();
+        let event = proto::session_event::Event::Notification(proto::Notification {
+            notification_id: id.to_string(),
+            execution_id,
+            cell_id: cell_id.to_string(),
+            call_id,
+            text,
+        });
+        let (message, queue_permit) = self.events.reserve(event, cancellation).await?;
+        // Merge-safety anchor: publish only after both callback credits belong to the lease, not the cell.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closed.is_cancelled() || cancellation.is_cancelled() {
+            return Err("code-mode session event was cancelled".to_string());
+        }
+        state.pending_notifications.insert(id, permits);
+        if let Err(error) = self.events.enqueue(message, queue_permit, None) {
+            state.pending_notifications.remove(&id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn acknowledge_notification(&self, id: Uuid) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_notifications
+            .remove(&id);
     }
 
     pub(super) fn send_event_now(

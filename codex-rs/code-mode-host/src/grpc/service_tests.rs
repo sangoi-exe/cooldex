@@ -463,7 +463,7 @@ async fn notifications_do_not_delay_cell_completion() {
         notification_id: notification.notification_id,
     }))
     .await
-    .expect("legacy notification acknowledgments remain accepted");
+    .expect("acknowledge after cell closure");
 }
 
 #[tokio::test]

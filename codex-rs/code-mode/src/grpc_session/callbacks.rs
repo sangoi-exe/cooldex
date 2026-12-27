@@ -84,7 +84,13 @@ impl SessionInner {
             grpc::session_event::Event::Notification(notification) => {
                 self.handle_notification(notification)
             }
-            grpc::session_event::Event::NotificationCancelled(_) => Ok(()),
+            grpc::session_event::Event::NotificationCancelled(cancelled) => {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .cancel_notification(&cancelled.notification_id);
+                Ok(())
+            }
             grpc::session_event::Event::CellClosed(closed) => {
                 let cell = self
                     .state
@@ -229,13 +235,19 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .admit_notification(&notification)?;
+        let notification_id = notification.notification_id;
         let (cancellation, delegate, trace) = match admission {
             CallbackAdmission::Active(cancellation, delegate, trace) => {
                 (cancellation, delegate, trace)
             }
-            CallbackAdmission::Cancelled | CallbackAdmission::Closed => return Ok(()),
-            CallbackAdmission::Rejected(error) => {
-                warn!("code-mode notification was dropped: {error}");
+            inactive => {
+                if let CallbackAdmission::Rejected(error) = inactive {
+                    warn!("code-mode notification was dropped: {error}");
+                }
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    inner.acknowledge_notification(notification_id).await;
+                });
                 return Ok(());
             }
         };
@@ -249,7 +261,6 @@ impl SessionInner {
         if let Some(trace) = trace {
             codex_otel::set_parent_from_w3c_trace_context(&span, &trace);
         }
-        let execution_id = notification.execution_id;
         let inner = Arc::clone(self);
         // Delegate callbacks stay outside the tracked session tasks so shutdown can cancel
         // them without waiting for arbitrary delegate work to complete.
@@ -261,7 +272,7 @@ impl SessionInner {
                             notification.call_id,
                             CellId::new(notification.cell_id),
                             notification.text,
-                            cancellation,
+                            cancellation.clone(),
                         )
                         .await
                 })
@@ -269,23 +280,55 @@ impl SessionInner {
                 let result = tokio::select! {
                     biased;
                     _ = inner.stopped.cancelled() => return,
-                    result = callback => result,
+                    result = callback, if !cancellation.is_cancelled() => Some(result),
+                    _ = cancellation.cancelled() => None,
                 };
                 match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => warn!("code-mode notification delegate failed: {error}"),
-                    Err(_) => warn!("code-mode notification delegate panicked"),
+                    None | Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(error))) => {
+                        warn!("code-mode notification delegate failed: {error}")
+                    }
+                    Some(Err(_)) => warn!("code-mode notification delegate panicked"),
                 }
                 let cell = inner
                     .state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .finish_notification(&execution_id);
+                    .finish_notification(&notification_id);
+                inner.acknowledge_notification(notification_id).await;
                 inner.report_closed_cell(cell);
             }
             .instrument(span),
         );
         Ok(())
+    }
+
+    async fn acknowledge_notification(&self, notification_id: String) {
+        // Cancellation settles delivery; it must not cancel the receipt that returns host credit.
+        let _permit = tokio::select! {
+            biased;
+            _ = self.stopped.cancelled() => return,
+            permit = self.completion_permits.acquire() => match permit {
+                Ok(permit) => permit,
+                Err(_) => return self.fail("code-mode completion queue is closed".to_string()),
+            },
+        };
+        let request = grpc::AcknowledgeNotificationRequest {
+            session_id: self.id.clone(),
+            notification_id,
+        };
+        if let Err(error) = deadline::request(
+            self,
+            "notification acknowledgment",
+            Duration::ZERO,
+            self.client()
+                .acknowledge_notification(self.request(request)),
+        )
+        .await
+            && !self.stopped.is_cancelled()
+        {
+            self.fail(error);
+        }
     }
 }
 

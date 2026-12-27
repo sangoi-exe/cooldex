@@ -143,7 +143,7 @@ fn cell_closure_drains_notifications_and_cancels_tool_callbacks() {
     );
     assert_eq!(
         state
-            .finish_notification("execution")
+            .finish_notification(&Uuid::from_u128(1).to_string())
             .map(|(cell_id, _)| cell_id),
         Some(CellId::new("cell".to_string()))
     );
@@ -520,7 +520,7 @@ fn notifications_and_tools_share_the_pending_delegate_limit() {
     }
 
     assert!(matches!(
-        state.admit_notification(&notification("execution", /*notification_id*/ 2_000)),
+        state.admit_notification(&notification("execution", /*notification_id*/ 4_097)),
         Ok(CallbackAdmission::Rejected(error))
             if error == "code-mode host exceeded its pending delegate callback limit"
     ));
@@ -530,7 +530,11 @@ fn notifications_and_tools_share_the_pending_delegate_limit() {
             if error == "code-mode host exceeded its pending delegate callback limit"
     ));
     assert_eq!(state.require_open(), Ok(()));
-    assert!(state.finish_notification("execution").is_none());
+    assert!(
+        state
+            .finish_notification(&Uuid::from_u128(1).to_string())
+            .is_none()
+    );
     assert!(matches!(
         state.admit_invocation(&tool_call("execution", /*invocation_id*/ 2)),
         Ok(CallbackAdmission::Active(..))
@@ -553,7 +557,11 @@ fn terminated_cells_cancel_pending_notifications() {
     state.cancel_notifications(&CellId::new("cell".to_string()));
 
     assert!(cancellation.is_cancelled());
-    assert!(state.finish_notification("execution").is_none());
+    assert!(
+        state
+            .finish_notification(&Uuid::from_u128(1).to_string())
+            .is_none()
+    );
 }
 
 #[test]

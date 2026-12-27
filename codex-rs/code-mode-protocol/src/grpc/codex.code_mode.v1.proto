@@ -30,6 +30,8 @@ service CodeModeHost {
   // NOT_FOUND may identify a missing invocation rather than a missing session.
   rpc CompleteToolCall(CompleteToolCallRequest)
       returns (CompleteToolCallResponse);
+  // Acknowledge each notification after delivery or cancellation, even after CellClosed.
+  // A duplicate receipt is harmless. An outstanding receipt holds callback capacity until the lease ends.
   rpc AcknowledgeNotification(AcknowledgeNotificationRequest)
       returns (AcknowledgeNotificationResponse);
 
@@ -61,7 +63,7 @@ message OpenSessionRequest {
   // Absent preserves the legacy client-side truncation behavior.
   optional OutputTruncation output_truncation = 2;
   // Merge-safety anchor: the client must declare a positive callback capacity.
-  // The host also enforces its shared limit across sessions.
+  // Pending tool calls and unacknowledged notifications share this limit and the host-wide limit.
   uint32 max_pending_delegate_calls = 3;
 }
 

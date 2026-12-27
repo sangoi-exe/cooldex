@@ -25,6 +25,7 @@ struct Cli {
     )]
     codex_ui_plugin_process: bool,
 
+    // Merge-safety anchor: advertise only the retained gRPC transports, not framed stdio.
     /// Transport endpoint: `grpc+stdio://` or `grpc://IP:PORT`.
     #[arg(
         long,

@@ -6,18 +6,28 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use codex_code_mode_protocol::CellId;
+use codex_code_mode_protocol::CodeModeNestedToolCall;
 use codex_code_mode_protocol::CodeModeOutputTruncation;
+use codex_code_mode_protocol::CodeModeSessionDelegate;
+use codex_code_mode_protocol::NotificationFuture;
+use codex_code_mode_protocol::ToolInvocationFuture;
+use codex_code_mode_protocol::grpc;
+use http_body_util::BodyExt;
 use http_body_util::Full;
 use pretty_assertions::assert_eq;
+use prost::Message;
 use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tonic::body::Body;
 use tonic::codegen::Bytes;
+use tonic::codegen::http::Request;
 use tonic::codegen::http::Response;
 use tower::service_fn;
 use tower::util::BoxCloneSyncService;
+use uuid::Uuid;
 
 use super::super::GrpcClient;
 use super::super::MAX_IN_FLIGHT_COMPLETIONS;
@@ -25,6 +35,107 @@ use super::super::state::SessionState;
 use super::super::transport::SharedTransport;
 use super::super::wait_for_watch;
 use super::SessionInner;
+
+struct StalledNotification {
+    started: Notify,
+    dropped: CancellationToken,
+}
+
+impl CodeModeSessionDelegate for StalledNotification {
+    fn invoke_tool<'a>(
+        &'a self,
+        _: CodeModeNestedToolCall,
+        _: CancellationToken,
+    ) -> ToolInvocationFuture<'a> {
+        panic!("unexpected tool call")
+    }
+
+    fn notify<'a>(
+        &'a self,
+        _: String,
+        _: CellId,
+        _: String,
+        _: CancellationToken,
+    ) -> NotificationFuture<'a> {
+        Box::pin(async {
+            let _guard = self.dropped.clone().drop_guard();
+            self.started.notify_one();
+            std::future::pending().await
+        })
+    }
+
+    fn cell_closed(&self, _: &CellId) {}
+}
+
+#[tokio::test]
+async fn cancelling_a_stalled_notification_returns_credit_through_the_completion_window() {
+    let (sent, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+    let client = GrpcClient::new(BoxCloneSyncService::new(service_fn(
+        move |request: Request<Body>| {
+            let sent = sent.clone();
+            async move {
+                assert!(request.uri().path().ends_with("/AcknowledgeNotification"));
+                let frame = request.into_body().collect().await.unwrap().to_bytes();
+                sent.send(grpc::AcknowledgeNotificationRequest::decode(&frame[5..]).unwrap())
+                    .unwrap();
+                Ok(tonic::Status::unavailable("receipt lost").into_http())
+            }
+        },
+    )));
+    let session = session(client);
+    let delegate = Arc::new(StalledNotification {
+        started: Notify::new(),
+        dropped: CancellationToken::new(),
+    });
+    session
+        .state
+        .lock()
+        .unwrap()
+        .begin_execution(
+            &grpc::ExecuteRequest {
+                execution_id: "execution".to_string(),
+                tool_call_id: "call".to_string(),
+                ..Default::default()
+            },
+            delegate.clone(),
+        )
+        .unwrap();
+    let notification_id = Uuid::new_v4().to_string();
+    session
+        .handle_notification(grpc::Notification {
+            notification_id: notification_id.clone(),
+            execution_id: "execution".to_string(),
+            cell_id: "cell".to_string(),
+            call_id: "call".to_string(),
+            text: "pending".to_string(),
+        })
+        .unwrap();
+    delegate.started.notified().await;
+    assert!(receipts.try_recv().is_err());
+    let capacity = session.completion_permits.try_acquire_many(64).unwrap();
+    session
+        .handle_session_event(grpc::SessionEvent {
+            event: Some(grpc::session_event::Event::NotificationCancelled(
+                grpc::NotificationCancelled {
+                    notification_id: notification_id.clone(),
+                },
+            )),
+        })
+        .unwrap();
+    delegate.dropped.cancelled().await;
+    assert!(receipts.try_recv().is_err());
+    drop(capacity);
+    assert_eq!(
+        receipts.recv().await.unwrap(),
+        grpc::AcknowledgeNotificationRequest {
+            session_id: "session".to_string(),
+            notification_id,
+        }
+    );
+    session.stopped.cancelled().await;
+    assert!(session.require_open().unwrap_err().contains("receipt lost"));
+    assert!(receipts.try_recv().is_err());
+}
 
 #[tokio::test]
 async fn missing_invocation_completion_racing_cancellation_preserves_session() {

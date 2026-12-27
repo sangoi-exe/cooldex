@@ -16,6 +16,7 @@ use codex_code_mode::CodeModeOutputTruncation;
 use codex_code_mode::CodeModeSessionOptions;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeSessionProviderFuture;
+use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_core::StartThreadOptions;
@@ -76,6 +77,7 @@ use codex_tools::ToolName;
 use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 use codex_tools::ToolSpec;
+use codex_utils_process::background_command;
 use codex_web_search_extension::install as install_web_search_extension;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::AppsTestToolLoading;
@@ -106,6 +108,7 @@ use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_mcp_server;
+use hyper_util::rt::TokioIo;
 use image::DynamicImage;
 use image::GenericImageView;
 use image::ImageBuffer;
@@ -123,6 +126,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -131,7 +135,14 @@ use std::time::Duration;
 use std::time::Instant;
 use test_case::test_case;
 use test_case::test_matrix;
+use tokio::process::Command;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
+use tonic::body::Body;
+use tonic::codegen::http::Request as HttpRequest;
+use tonic::transport::Endpoint;
+use tower::ServiceExt;
+use tower::service_fn;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::Request;
@@ -4784,19 +4795,66 @@ try {
     Ok(())
 }
 
-/// A stalled host wait must return its timeout to the model and reconnect for the next exec.
+// Merge-safety anchor: isolate the Wait deadline from the process provider's independent HTTP/2 keepalive.
+async fn host_with_stalled_wait(
+    wait_started: Arc<Notify>,
+) -> Result<(tokio::process::Child, GrpcCodeModeSessionProvider)> {
+    let program = codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?;
+    let mut child = Command::from(background_command(program))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("host stdout")?;
+    let stdin = child.stdin.take().context("host stdin")?;
+    let mut pipes = Some(TokioIo::new(tokio::io::join(stdout, stdin)));
+    let channel = Endpoint::from_static("http://code-mode-host")
+        .connect_with_connector(service_fn(move |_| {
+            std::future::ready(
+                pipes
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("host pipes already used")),
+            )
+        }))
+        .await?;
+    let transport = service_fn(move |request: HttpRequest<Body>| {
+        let channel = channel.clone();
+        let wait_started = Arc::clone(&wait_started);
+        async move {
+            if request.uri().path() == "/codex.code_mode.v1.CodeModeHost/Wait" {
+                wait_started.notify_one();
+                return std::future::pending().await;
+            }
+            channel
+                .oneshot(request)
+                .await
+                .map_err(|error| tonic::Status::unavailable(error.to_string()))
+        }
+    });
+    Ok((
+        child,
+        GrpcCodeModeSessionProvider::with_transport(transport),
+    ))
+}
+
+/// A stalled wait must time out, report the reset without replay and admit a fresh exec.
 #[tokio::test(flavor = "current_thread")]
 async fn code_mode_wait_timeout_reconnects_on_next_exec() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
-    let mut builder = test_codex()
-        .with_model("test-gpt-5.1-codex")
+    let wait_started = Arc::new(Notify::new());
+    let (_host, provider) = host_with_stalled_wait(Arc::clone(&wait_started)).await?;
+    let mut builder = OutputHost::DefaultClient
+        .test_codex()
         .with_config(|config| {
             config
                 .features
-                .enable(Feature::CodeMode)
-                .expect("code mode should be enabled");
+                .disable(Feature::CodeModeHost)
+                .expect("use the injected provider");
+        })
+        .with_thread_manager(move |manager| {
+            manager.with_code_mode_session_provider(Arc::new(provider))
         });
     let test = builder.build_with_auto_env(&server).await?;
 
@@ -4845,25 +4903,15 @@ async fn code_mode_wait_timeout_reconnects_on_next_exec() -> Result<()> {
             text_elements: Vec::new(),
         }]))
         .await?;
-    wait_for_event_match(&test.codex, |event| match event {
-        EventMsg::RawResponseItem(raw) => match &raw.item {
-            ResponseItem::FunctionCall { call_id, .. } if call_id == "call-2" => Some(()),
-            _ => None,
-        },
-        _ => None,
-    })
-    .await;
-
-    tokio::time::pause();
-    for _ in 0..130 {
-        tokio::time::advance(Duration::from_secs(1)).await;
-        if timeout_completion
-            .function_call_output_text("call-2")
-            .is_some()
-        {
-            break;
+    tokio::select! {
+        _ = wait_started.notified() => {}
+        _ = wait_for_event(&test.codex, |event| matches!(event, EventMsg::TurnComplete(_))) => {
+            anyhow::bail!("turn completed without sending the Wait RPC");
         }
     }
+    tokio::time::pause();
+    // Cross the 60s yield, 1s grace and 60s transport deadline in one step.
+    tokio::time::advance(Duration::from_secs(122)).await;
     tokio::time::resume();
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -4886,23 +4934,39 @@ async fn code_mode_wait_timeout_reconnects_on_next_exec() -> Result<()> {
                 ev_custom_tool_call(
                     "call-3",
                     "exec",
-                    r#"text("reconnected"); yield_control(); await new Promise(() => {});"#,
+                    r#"store("replayed", true);"#,
                 ),
                 ev_completed("resp-5"),
             ]),
             sse(vec![
-                ev_assistant_message("msg-3", "reconnected"),
+                ev_response_created("resp-6"),
+                ev_custom_tool_call(
+                    "call-4",
+                    "exec",
+                    r#"text(load("replayed") ? "replayed" : "reconnected"); yield_control(); await new Promise(() => {});"#,
+                ),
                 ev_completed("resp-6"),
+            ]),
+            sse(vec![
+                ev_assistant_message("msg-3", "reconnected"),
+                ev_completed("resp-7"),
             ]),
         ],
     )
     .await;
 
     test.submit_turn("run a cell after the timeout").await?;
-    let reconnect_request = reconnect_turn
-        .last_request()
-        .expect("replacement exec should be returned to the model");
-    let reconnect_items = custom_tool_output_items(&reconnect_request, "call-3");
+    let requests = reconnect_turn.requests();
+    let (reset, _) = custom_tool_output_body_and_success(&requests[1], "call-3");
+    assert!(
+        reset.contains("The exec runtime was replaced. Stored values and running cells were lost."),
+        "{reset}"
+    );
+    assert!(
+        reset.contains("You may continue with a fresh exec call."),
+        "{reset}"
+    );
+    let reconnect_items = custom_tool_output_items(&requests[2], "call-4");
     assert_eq!(
         extract_running_cell_id(text_item(&reconnect_items, /*index*/ 0)),
         "g2:1"

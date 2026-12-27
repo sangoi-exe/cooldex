@@ -6,7 +6,6 @@ use codex_code_mode_protocol::CodeModeNestedToolCall;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::NotificationFuture;
 use codex_code_mode_protocol::ToolInvocationFuture;
-use codex_code_mode_protocol::grpc as proto;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -90,22 +89,12 @@ impl CodeModeSessionDelegate for GrpcDelegate {
                 .session
                 .upgrade()
                 .ok_or_else(|| "code-mode session is closed".to_string())?;
-            let _permit = session.delegate_permit()?;
+            let permits = session.delegate_permit()?;
             let execution_id = session
                 .execution_id(cell_id.as_str(), &cancellation)
                 .await?;
-            let notification_id = Uuid::new_v4();
             session
-                .send_event(
-                    proto::session_event::Event::Notification(proto::Notification {
-                        notification_id: notification_id.to_string(),
-                        execution_id,
-                        cell_id: cell_id.to_string(),
-                        call_id,
-                        text,
-                    }),
-                    &cancellation,
-                )
+                .send_notification(execution_id, cell_id, call_id, text, permits, &cancellation)
                 .await
         })
     }

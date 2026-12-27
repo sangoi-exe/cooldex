@@ -34,6 +34,7 @@ async fn grpc_listener_disables_nagle() {
 #[test]
 fn only_grpc_stdio_is_accepted_for_local_pipes() {
     assert_eq!(super::DEFAULT_LISTEN_URL, "grpc+stdio://");
+    // Merge-safety anchor: the framed stdio aliases must not select a gRPC host.
     for legacy in ["stdio", "stdio://"] {
         assert!(parse_listen_url(legacy).is_err());
     }

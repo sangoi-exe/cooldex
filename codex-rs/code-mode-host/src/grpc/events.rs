@@ -79,11 +79,11 @@ impl EventSender {
         self.writer.wait().await;
     }
 
-    pub(super) async fn send(
+    pub(super) async fn reserve(
         &self,
         event: proto::session_event::Event,
         cancellation: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(proto::SessionEvent, OwnedSemaphorePermit), String> {
         let message = validate_event(event)?;
         let permit = tokio::select! {
             biased;
@@ -96,7 +96,7 @@ impl EventSender {
             permit = Arc::clone(&self.permits).acquire_owned() => permit
                 .map_err(|_| "code-mode session event queue is closed".to_string())?,
         };
-        self.enqueue(message, permit, /*cell_permit*/ None)
+        Ok((message, permit))
     }
 
     pub(super) fn send_now(
@@ -121,7 +121,7 @@ impl EventSender {
         }
     }
 
-    fn enqueue(
+    pub(super) fn enqueue(
         &self,
         message: proto::SessionEvent,
         permit: OwnedSemaphorePermit,
