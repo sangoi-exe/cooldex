@@ -273,6 +273,10 @@ elif kind == "Stop":
         .await?;
     let home = test.home.path();
     let listener = UnixListener::bind(home.join("post.sock"))?;
+    let documents = test
+        .codex
+        .thread_extension_data()
+        .get_or_init(Documents::default);
     let config =
         ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
     let mut original = question("original request");
@@ -307,10 +311,6 @@ elif kind == "Stop":
     assert_eq!(error.to_string(), "reply was not recorded");
     let path = std::fs::read_to_string(home.join("observed"))?;
     assert!(!Path::new(&path).exists());
-    let documents = test
-        .codex
-        .thread_extension_data()
-        .get_or_init(Documents::default);
     assert_eq!(documents.0.lock().unwrap().bytes, 0);
 
     let terminal = core_test_support::wait_for_event(&test.codex, |event| {
