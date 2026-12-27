@@ -696,11 +696,19 @@ async fn omitted_terminal_retires_captured_answers_in_store_and_snapshot() {
     let mut snapshot = {
         let mut store = app.ensure_thread_channel(id).store.lock().await;
         store.input_state = Some(input);
+        store.capacity = 1;
+        store.set_turns(vec![test_turn(
+            "source-turn",
+            TurnStatus::InProgress,
+            vec![],
+        )]);
         store.push_notification(turn_completed_notification(
             id,
             "source-turn",
             TurnStatus::Interrupted,
         ));
+        store.push_notification(turn_started_notification(id, "later"));
+        assert_eq!(store.turns[0].status, TurnStatus::Interrupted);
         store.snapshot()
     };
     app.apply_refreshed_snapshot_thread(
@@ -778,7 +786,12 @@ async fn replay_does_not_release_a_newer_turn_queue_on_late_completion() {
 
 #[tokio::test]
 async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Result<()> {
-    for (parked, terminal) in [(true, true), (true, false), (false, true)] {
+    for (parked, terminal, evict) in [
+        (true, true, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+    ] {
         let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
         let id = create_history_rollout(&app.config, "Saved conversation")?;
         let (mut server, requests, proxy) =
@@ -809,12 +822,27 @@ async fn live_reattachment_settles_only_questions_with_terminal_evidence() -> Re
             Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
             assert_eq!(app.current_displayed_thread_id(), Some(side));
         }
+        if evict {
+            let mut store = app.thread_event_channels[&id].store.lock().await;
+            store.capacity = 1;
+            store.set_turns(vec![test_turn(
+                "source-turn",
+                TurnStatus::InProgress,
+                vec![],
+            )]);
+        }
         if terminal {
             app.enqueue_thread_notification(
                 id,
                 turn_completed_notification(id, "source-turn", TurnStatus::Interrupted),
             )
             .await?;
+        }
+        if evict {
+            let mut store = app.thread_event_channels[&id].store.lock().await;
+            store.push_notification(turn_started_notification(id, "later"));
+            assert_eq!(store.turns[0].status, TurnStatus::Interrupted);
+            assert_eq!(store.buffer.len(), 1);
         }
         Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
         drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;

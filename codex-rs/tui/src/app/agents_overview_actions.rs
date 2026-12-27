@@ -403,6 +403,10 @@ impl App {
                 .send(AppEvent::ResetTranscriptForThreadSwitch);
             self.detach_current_thread_for_navigation(app_server, /*destination*/ None)
                 .await;
+            // Merge-safety anchor: the dashboard retains ephemeral sides across root removal. Park the foreground receiver so a later close is handled offscreen.
+            if self.active_side_parent_thread_id().is_some() {
+                self.store_active_thread_receiver().await;
+            }
             self.reset_thread_event_state().await;
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,

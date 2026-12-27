@@ -505,7 +505,7 @@ impl App {
                 // Merge-safety anchor: a bounded resume can omit a terminal still known to the outgoing replay channel.
                 if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
                     ThreadEventStore::settle_refreshed_questions(
-                        &turns,
+                        store.turns.iter().chain(&turns),
                         store.buffer.iter(),
                         Some(input),
                     );
@@ -523,9 +523,9 @@ impl App {
             }
         }
         let mut store = channel.store.lock().await;
+        store.rebase_buffer_for_session_refresh(&turns);
         store.set_session(session, turns);
         store.merge_recap_progress(recap_progress);
-        store.rebase_buffer_after_session_refresh();
         Ok(live_attached)
     }
 

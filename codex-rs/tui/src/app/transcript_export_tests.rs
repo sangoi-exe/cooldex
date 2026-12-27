@@ -25,7 +25,9 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
     use crate::chatwidget::tests::helpers::handle_turn_started;
     use crate::exec_cell::ExecCell;
     use codex_app_server_protocol::CommandExecutionOutputDeltaNotification;
+    use codex_app_server_protocol::ErrorNotification;
     use codex_app_server_protocol::ServerNotification;
+    use codex_app_server_protocol::TurnError;
     use codex_protocol::ThreadId;
 
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
@@ -48,8 +50,31 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
         Ok(std::fs::read_to_string(path)?)
     };
 
+    let report_error = |app: &mut App, message: &str| {
+        app.chat_widget.handle_server_notification(
+            ServerNotification::Error(ErrorNotification {
+                thread_id: thread.to_string(),
+                turn_id: "other-turn".into(),
+                will_retry: false,
+                error: TurnError {
+                    message: message.into(),
+                    codex_error_info: None,
+                    additional_details: None,
+                    misalignment: None,
+                },
+            }),
+            None,
+        );
+    };
     let command = begin_exec(&mut app.chat_widget, "cmd", "echo hello");
+    report_error(&mut app, "Failed during command");
     let running = export(&mut app, "running.md").await?;
+    assert!(running.contains("Failed during command"));
+    assert!(
+        !app.transcript_cells
+            .iter()
+            .any(|cell| cell.as_any().is::<ExecCell>())
+    );
     assert!(running.contains("echo hello"));
     app.chat_widget.handle_server_notification(
         ServerNotification::CommandExecutionOutputDelta(CommandExecutionOutputDeltaNotification {
@@ -83,6 +108,8 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
     assert_eq!(export(&mut app, "running.md").await?, running);
     assert_eq!(app.transcript_cells.len(), before_refusal);
 
+    // Merge-safety anchor: a different turn's diagnostic must not split the run of assistant fragments.
+    report_error(&mut app, "Failed during answer");
     handle_agent_message_delta(&mut app.chat_widget, " line\n");
     app.chat_widget.on_commit_tick();
     complete_assistant_message(
@@ -94,6 +121,20 @@ async fn live_file_exports_preserve_running_command_and_stream_consolidation()
     let finished = export(&mut app, "finished.md").await?;
     assert_eq!(finished.matches("First").count(), 1);
     assert!(finished.contains("## Assistant\n\nFirst **line**\nsecond line"));
+    assert_eq!(finished.matches("Failed during answer").count(), 1);
+    assert!(finished.find("second line").unwrap() < finished.find("Failed during answer").unwrap());
+    assert_eq!(
+        app.transcript_cells
+            .iter()
+            .filter(|cell| cell.as_any().is::<AgentMarkdownCell>())
+            .count(),
+        1
+    );
+    assert!(
+        !app.transcript_cells
+            .iter()
+            .any(|cell| cell.as_any().is::<crate::history_cell::AgentMessageCell>())
+    );
     server.shutdown().await?;
     Ok(())
 }

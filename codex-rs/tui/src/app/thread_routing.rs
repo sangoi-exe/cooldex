@@ -1714,17 +1714,21 @@ impl App {
         let AppServerStartedThread { session, turns, .. } = started;
         if let Some(channel) = self.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
+            store.rebase_buffer_for_session_refresh(&turns);
             store.set_session(session.clone(), turns.clone());
-            store.rebase_buffer_after_session_refresh();
             snapshot.active_reasoning_item = store.active_reasoning_item.clone();
         }
         snapshot.session = Some(session);
-        snapshot.turns = turns;
+        // Merge-safety anchor: settle the editor selected for replay before replacing the old bounded page.
         let settled = ThreadEventStore::settle_refreshed_questions(
-            &snapshot.turns,
+            snapshot.turns.iter().chain(&turns),
             snapshot.events.iter(),
-            snapshot.input_state.as_mut(),
+            snapshot
+                .input_state
+                .as_mut()
+                .or_else(|| self.agents_overview.input_states.get_mut(&thread_id)),
         );
+        snapshot.turns = turns;
         snapshot
             .events
             .retain_mut(|event| ThreadEventStore::event_survives_session_refresh(event, &settled));

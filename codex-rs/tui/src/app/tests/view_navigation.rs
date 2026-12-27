@@ -351,20 +351,172 @@ async fn failed_back_does_not_restore_a_sent_prompt_after_new_session() -> Resul
     Ok(())
 }
 
+fn saved_conversation_in_test_project(app: &mut App) -> Result<ThreadId> {
+    // The saved rollout uses the filesystem root. Resume in the test project without a directory picker.
+    app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
+    crate::legacy_core::config::set_project_trust_level(
+        app.config.codex_home.as_path(),
+        app.config.cwd.as_path(),
+        codex_protocol::config_types::TrustLevel::Trusted,
+    )
+    .map_err(std::io::Error::other)?;
+    super::external_writer_fork_tests::saved_conversation(app)
+}
+
+async fn restore_archived_conversation(
+    app: &mut App,
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    id: ThreadId,
+) -> Result<()> {
+    assert_eq!(app.primary_thread_id, None);
+    app.record_conversation(server.backend_id());
+    server.thread_unarchive(id).await?;
+    Box::pin(app.handle_app_server_event(
+        server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadUnarchived(ThreadUnarchivedNotification {
+                thread_id: id.to_string(),
+            }),
+        )),
+    ))
+    .await;
+    Box::pin(app.select_agents_overview_thread(tui, server, id)).await?;
+    drain_app_events(app, tui, server, events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(id));
+    app.record_conversation(server.backend_id());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restored_current_visit_is_reachable_by_forward_after_back() -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let saved = saved_conversation_in_test_project(&mut app)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let first = server.start_thread(&app.config).await?;
+    let first_id = first.session.thread_id;
+    app.agents_overview
+        .blank_sessions
+        .insert(first_id, first.clone());
+    app.enqueue_primary_thread_session(first.session, first.turns)
+        .await?;
+    app.record_conversation(server.backend_id());
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, saved)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(saved));
+    app.record_conversation(server.backend_id());
+    Box::pin(app.archive_current_thread(&mut tui, &mut server)).await?;
+    Box::pin(restore_archived_conversation(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+        saved,
+    ))
+    .await?;
+    let mut backends = BackendSessions::new(server);
+    for (key, expected) in [('h', first_id), ('l', saved)] {
+        app.record_conversation(backends.displayed_owner());
+        Box::pin(navigate_with_key(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+        ))
+        .await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(expected));
+        let slot = backends.displayed;
+        drain_app_events(
+            &mut app,
+            &mut tui,
+            backends.session_at_mut(slot),
+            &mut events,
+        )
+        .await?;
+    }
+    backends.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dashboard_archive_parks_displayed_side_until_close_and_allows_a_fresh_side() -> Result<()>
+{
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+    let parent = saved_conversation_in_test_project(&mut app)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, parent)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    app.record_conversation(server.backend_id());
+    Box::pin(app.handle_start_side(&mut tui, &mut server, parent, None)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let side = app.side_thread_for_parent(parent).expect("original side");
+    assert_eq!(app.current_displayed_thread_id(), Some(side));
+    app.record_conversation(server.backend_id());
+    app.chat_widget.insert_str("only on the original side");
+    super::session_lifecycle_requests::type_question_answer(&mut app, side);
+    app.open_agents_overview(&server);
+    Box::pin(app.run_agents_overview_action(
+        &mut tui,
+        &mut server,
+        parent,
+        crate::app_event::AgentsOverviewAction::Archive,
+    ))
+    .await?;
+    assert_eq!(app.primary_thread_id, None);
+    let channel = &app.thread_event_channels[&side];
+    assert!(channel.receiver.is_some());
+    {
+        let store = channel.store.lock().await;
+        assert!(!store.active);
+        assert!(store.input_state.as_ref().unwrap().questions.is_some());
+    }
+    Box::pin(app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            thread_closed_notification(side),
+        )),
+    ))
+    .await;
+    assert_eq!(app.side_thread_for_parent(parent), None);
+    assert!(!app.thread_event_channels.contains_key(&side));
+    assert!(!app.agents_overview.input_states.contains_key(&side));
+    assert!(!app.agents_overview.detached_answers.contains_key(&side));
+    Box::pin(restore_archived_conversation(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+        parent,
+    ))
+    .await?;
+    Box::pin(app.handle_start_side(&mut tui, &mut server, parent, None)).await?;
+    let fresh = app.side_thread_for_parent(parent).expect("fresh side");
+    assert_ne!(fresh, side);
+    assert_eq!(app.current_displayed_thread_id(), Some(fresh));
+    assert!(app.chat_widget.composer_text_with_pending().is_empty());
+    assert!(
+        app.chat_widget
+            .capture_thread_input_state()
+            .unwrap()
+            .questions
+            .is_none()
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn closed_side_drops_both_parked_inputs_with_and_without_a_primary() -> Result<()> {
     for archive in [false, true] {
         let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        // The saved rollout uses the filesystem root. Resume in the test project without a directory picker.
-        app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
-        crate::legacy_core::config::set_project_trust_level(
-            app.config.codex_home.as_path(),
-            app.config.cwd.as_path(),
-            codex_protocol::config_types::TrustLevel::Trusted,
-        )
-        .map_err(std::io::Error::other)?;
-        let other = super::external_writer_fork_tests::saved_conversation(&app)?;
+        let other = saved_conversation_in_test_project(&mut app)?;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let (older, parent) = Box::pin(open_two_conversations(
             &mut app,

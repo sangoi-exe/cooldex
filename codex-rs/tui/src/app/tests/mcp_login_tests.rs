@@ -207,7 +207,7 @@ async fn mcp_login_results_survive_thread_switch_and_session_refresh() {
         assert!(events.try_recv().is_err());
         let snapshot = {
             let mut store = app.thread_event_channels[&origin].store.lock().await;
-            store.rebase_buffer_after_session_refresh();
+            store.rebase_buffer_for_session_refresh(&[]);
             store.snapshot()
         };
         assert_eq!(snapshot.events.len(), 1);

@@ -219,6 +219,8 @@ pub(crate) struct ThreadInputState {
     pub(super) status_surface_overrides: StatusSurfaceOverrides,
     pub(super) task_running: bool,
     pub(super) agent_turn_running: bool,
+    // Merge-safety anchor: keep the running input owner's identity across a thread switch, not just its busy flag.
+    pub(super) input_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -930,6 +932,7 @@ impl ThreadInputState {
     // Merge-safety anchor: fork handoffs can carry local prompt input, never the original thread's question identities.
     pub(crate) fn for_fork(mut self) -> Self {
         self.questions = None;
+        self.input_turn_id = None;
         self
     }
 

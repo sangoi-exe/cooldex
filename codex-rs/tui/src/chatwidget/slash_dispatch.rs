@@ -75,18 +75,28 @@ impl ChatWidget {
     }
 
     pub(super) fn handle_service_tier_command_dispatch(&mut self, command: ServiceTierCommand) {
+        self.dispatch_service_tier_command_from_source(command, SlashCommandDispatchSource::Live);
+        self.bottom_pane.record_pending_slash_command_history();
+    }
+
+    // Merge-safety anchor: queued tier commands own neither the current draft nor its staged slash history.
+    fn dispatch_service_tier_command_from_source(
+        &mut self,
+        command: ServiceTierCommand,
+        source: SlashCommandDispatchSource,
+    ) {
         self.transcript.last_status_copy_targets = None;
         if self.active_side_conversation {
             self.add_error_message(format!(
                 "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
                 command.name
             ));
-            self.bottom_pane.drain_pending_submission_state();
-            self.bottom_pane.record_pending_slash_command_history();
+            if source == SlashCommandDispatchSource::Live {
+                self.bottom_pane.drain_pending_submission_state();
+            }
             return;
         }
         self.toggle_service_tier_from_ui(command);
-        self.bottom_pane.record_pending_slash_command_history();
     }
 
     /// Dispatch an inline slash command and record its staged local-history entry.
@@ -1185,7 +1195,10 @@ impl ChatWidget {
                 self.queued_command_drain_result(cmd)
             }
             QueuedSlash::Bare(SlashCommandItem::ServiceTier(command)) => {
-                self.handle_service_tier_command_dispatch(command);
+                self.dispatch_service_tier_command_from_source(
+                    command,
+                    SlashCommandDispatchSource::Queued,
+                );
                 QueueDrain::Continue
             }
             QueuedSlash::Inline {

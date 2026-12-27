@@ -105,7 +105,7 @@ impl ThreadEventStore {
 
     // Merge-safety anchor: capture explicit terminals before discarding buffered events. An absent turn in a bounded page is not a terminal.
     pub(super) fn settle_refreshed_questions<'a>(
-        turns: &[Turn],
+        turns: impl Iterator<Item = &'a Turn>,
         events: impl Iterator<Item = &'a ThreadBufferedEvent>,
         input: Option<&mut ThreadInputState>,
     ) -> HashSet<String> {
@@ -132,7 +132,6 @@ impl ThreadEventStore {
             }
         });
         let settled = turns
-            .iter()
             .filter(|turn| turn.status != TurnStatus::InProgress)
             .map(|turn| turn.id.clone())
             .chain(buffered)
@@ -214,9 +213,10 @@ impl ThreadEventStore {
         self.set_turns(turns);
     }
 
-    pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
+    pub(super) fn rebase_buffer_for_session_refresh(&mut self, incoming: &[Turn]) {
+        // Merge-safety anchor: an evicted terminal may survive only on the outgoing header.
         let settled = Self::settle_refreshed_questions(
-            &self.turns,
+            self.turns.iter().chain(incoming),
             self.buffer.iter(),
             self.input_state.as_mut(),
         );
@@ -1084,7 +1084,7 @@ mod tests {
             },
         ));
 
-        store.rebase_buffer_after_session_refresh();
+        store.rebase_buffer_for_session_refresh(&[]);
 
         let snapshot = store.snapshot();
         assert!(snapshot.events.is_empty());
@@ -1107,7 +1107,7 @@ mod tests {
         });
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
         store.push_notification(serde_json::from_value(expected.clone()).unwrap());
-        store.rebase_buffer_after_session_refresh();
+        store.rebase_buffer_for_session_refresh(&[]);
         expected["params"]["item"]["text"] = serde_json::json!("");
         let ThreadBufferedEvent::Notification(actual) = &store.snapshot().events[0] else {
             panic!("missing live question");
@@ -1122,7 +1122,7 @@ mod tests {
         store.push_notification(hook_started_notification(thread_id, "turn-hook"));
         store.push_notification(hook_completed_notification(thread_id, "turn-hook"));
 
-        store.rebase_buffer_after_session_refresh();
+        store.rebase_buffer_for_session_refresh(&[]);
 
         let snapshot = store.snapshot();
         let hook_notifications = snapshot
@@ -1161,7 +1161,7 @@ mod tests {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
         store.push_notification_ref(&notification);
 
-        store.rebase_buffer_after_session_refresh();
+        store.rebase_buffer_for_session_refresh(&[]);
 
         let snapshot = store.snapshot();
         let actual = match snapshot.events.as_slice() {

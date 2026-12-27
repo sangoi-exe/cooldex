@@ -425,6 +425,29 @@ impl ChatWidget {
         true
     }
 
+    pub(super) fn show_interruption_notice(
+        &mut self,
+        reason: TurnAbortReason,
+        steer_notice: Option<&str>,
+    ) {
+        if self.interrupted_turn_notice_mode == InterruptedTurnNoticeMode::Suppress {
+            return;
+        }
+        if let Some(message) = steer_notice {
+            self.add_to_history(history_cell::new_info_event(
+                message.to_owned(),
+                /*hint*/ None,
+            ));
+        } else {
+            self.add_to_history(match reason {
+                TurnAbortReason::BudgetLimited => history_cell::new_error_event(
+                    "Goal budget reached - the turn was stopped.".to_string(),
+                ),
+                TurnAbortReason::Interrupted => history_cell::new_interruption_notice(),
+            });
+        }
+    }
+
     /// Handle a turn aborted due to user interrupt (Esc) or budget exhaustion.
     /// When there are queued user messages, restore them into the composer
     /// separated by newlines rather than auto-submitting the next one.
@@ -443,30 +466,16 @@ impl ChatWidget {
         let retry_requested =
             std::mem::take(&mut self.input_queue.submit_pending_steers_after_interrupt);
         let retry = retry_requested && !self.input_queue.pending_steers.is_empty();
-        if self.interrupted_turn_notice_mode != InterruptedTurnNoticeMode::Suppress {
-            let steer_notice = if retry {
-                Some("Model interrupted to submit steer instructions.")
-            } else if !retry_requested || reason == TurnAbortReason::BudgetLimited {
-                None
-            } else if turn_pending_start || self.has_queued_follow_up_messages() {
-                Some("Interrupted.")
-            } else {
-                Some("Interrupted. Send a follow-up to continue.")
-            };
-            if let Some(message) = steer_notice {
-                self.add_to_history(history_cell::new_info_event(
-                    message.to_owned(),
-                    /*hint*/ None,
-                ));
-            } else {
-                self.add_to_history(match reason {
-                    TurnAbortReason::BudgetLimited => history_cell::new_error_event(
-                        "Goal budget reached - the turn was stopped.".to_string(),
-                    ),
-                    TurnAbortReason::Interrupted => history_cell::new_interruption_notice(),
-                });
-            }
-        }
+        let steer_notice = if retry {
+            Some("Model interrupted to submit steer instructions.")
+        } else if !retry_requested || reason == TurnAbortReason::BudgetLimited {
+            None
+        } else if turn_pending_start || self.has_queued_follow_up_messages() {
+            Some("Interrupted.")
+        } else {
+            Some("Interrupted. Send a follow-up to continue.")
+        };
+        self.show_interruption_notice(reason, steer_notice);
 
         // The server has already discarded pending input by the time the
         // interrupted turn reaches the UI, so any unacknowledged steers still
@@ -745,6 +754,10 @@ impl ChatWidget {
             status_surface_overrides: self.status_surface_overrides.clone(),
             task_running: self.bottom_pane.is_task_running(),
             agent_turn_running: self.turn_lifecycle.agent_turn_running,
+            input_turn_id: self
+                .last_turn_id()
+                .filter(|_| self.turn_lifecycle.agent_turn_running)
+                .map(str::to_owned),
         })
     }
 
@@ -761,6 +774,9 @@ impl ChatWidget {
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
         if let Some(input_state) = input_state {
             self.restore_question_state(input_state.questions);
+            self.input_queue.restored_input_turn_id = input_state
+                .input_turn_id
+                .filter(|_| preserve_in_flight_turn);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.picker_input_release = input_state.picker_input_release;
             self.input_queue.startup_submission = input_state.startup_submission;

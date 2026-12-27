@@ -27,10 +27,11 @@ impl ChatWidget {
                     && error.error.codex_error_info
                         != Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation)
                 {
-                    // A failed operation can report a diagnostic without owning the active exec or its stream.
-                    self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
-                        history_cell::new_error_event(error.error.message),
-                    )));
+                    self.defer_or_handle(
+                        error.error.message,
+                        InterruptManager::push_diagnostic,
+                        Self::insert_diagnostic_now,
+                    );
                 }
             }
             return;
@@ -540,7 +541,18 @@ impl ChatWidget {
                 } else {
                     TurnAbortReason::Interrupted
                 };
-                self.on_interrupted_turn(reason);
+                // Merge-safety anchor: an old header or buffered interruption cannot drain input captured during a later turn.
+                if replay_kind.is_some()
+                    && self.input_queue.restored_input_turn_id.as_deref()
+                        != Some(notification.turn.id.as_str())
+                {
+                    if self.last_turn_id() == Some(notification.turn.id.as_str()) {
+                        self.finalize_turn();
+                    }
+                    self.show_interruption_notice(reason, /*steer_notice*/ None);
+                } else {
+                    self.on_interrupted_turn(reason);
+                }
             }
             TurnStatus::Failed => {
                 self.retire_questions(Some(&notification.turn.id));

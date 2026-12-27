@@ -852,6 +852,70 @@ async fn pending_precaution_blocks_input_only_when_latest_before_paging() {
 }
 
 #[tokio::test]
+async fn older_interruption_preserves_later_queue_and_draft_through_matching_completion() {
+    for capacity in [1, 2] {
+        let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+        let (mut before_switch, _tx, _rx, _ops) = make_chatwidget_manual_with_sender().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        before_switch.handle_thread_session(session.clone());
+        let mut store = ThreadEventStore::new_with_session(
+            capacity,
+            session,
+            vec![test_turn("older", TurnStatus::InProgress, vec![])],
+        );
+        store.push_notification(turn_completed_notification(
+            id,
+            "older",
+            TurnStatus::Interrupted,
+        ));
+        let started = turn_started_notification(id, "current");
+        store.push_notification_ref(&started);
+        before_switch.handle_server_notification(started, None);
+        before_switch.apply_external_edit("queued follow-up".into());
+        before_switch.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        before_switch.apply_external_edit("unsent draft".into());
+        store.input_state = before_switch.capture_thread_input_state();
+        assert_eq!(store.buffer.len(), capacity);
+        app.replay_thread_snapshot(store.snapshot(), /*resume_restored_queue*/ true);
+        assert_eq!(app.chat_widget.last_turn_id(), Some("current"));
+        assert!(app.chat_widget.is_user_turn_pending_or_running());
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            vec!["queued follow-up"]
+        );
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "unsent draft");
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        let notices = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, AppEvent::InsertHistoryCell(cell)
+                if lines_to_single_string(&cell.display_lines(100)).contains("Conversation interrupted")))
+            .count();
+        assert_eq!(notices, 1);
+        app.chat_widget.handle_server_notification(
+            turn_completed_notification(id, "current", TurnStatus::Completed),
+            None,
+        );
+        let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+            unreachable!();
+        };
+        assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: "queued follow-up".into(),
+                text_elements: vec![],
+            }]
+        );
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "unsent draft");
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+    }
+}
+
+#[tokio::test]
 async fn evicted_completion_keeps_loaded_history_without_restarting_the_old_turn() {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let id = ThreadId::new();

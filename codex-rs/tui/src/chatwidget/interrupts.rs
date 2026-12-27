@@ -1,4 +1,4 @@
-//! Defer prompt overlays and tool activity until assistant streams finish.
+//! Defer prompt overlays, tool activity and diagnostics until assistant streams finish.
 //!
 //! Turn termination settles background activity without opening queued prompts.
 
@@ -27,6 +27,7 @@ pub(crate) enum QueuedInterrupt {
     RequestUserInput(UserInputRequest),
     ItemStarted(ThreadItemPayload),
     ItemCompleted(ThreadItemPayload),
+    Diagnostic(String),
 }
 
 #[derive(Default)]
@@ -95,7 +96,11 @@ impl InterruptManager {
         self.queue.push_back(QueuedInterrupt::ItemCompleted(item));
     }
 
-    /// Settle background activity at turn end without opening queued prompts.
+    pub(crate) fn push_diagnostic(&mut self, message: String) {
+        self.queue.push_back(QueuedInterrupt::Diagnostic(message));
+    }
+
+    /// Merge-safety anchor: termination must also deliver deferred diagnostics without opening queued prompts.
     pub(crate) fn flush_activity(&mut self, chat: &mut ChatWidget) {
         let mut pending_prompts = VecDeque::new();
         while let Some(queued) = self.queue.pop_front() {
@@ -104,6 +109,7 @@ impl InterruptManager {
                 QueuedInterrupt::ItemCompleted(item) => {
                     chat.handle_queued_item_completed_now(item);
                 }
+                QueuedInterrupt::Diagnostic(message) => chat.insert_diagnostic_now(message),
                 prompt => pending_prompts.push_back(prompt),
             }
         }
@@ -123,6 +129,7 @@ impl InterruptManager {
     pub(crate) fn flush_all(&mut self, chat: &mut ChatWidget) {
         while let Some(q) = self.queue.pop_front() {
             match q {
+                QueuedInterrupt::Diagnostic(message) => chat.insert_diagnostic_now(message),
                 QueuedInterrupt::ExecApproval(ev) => chat.handle_exec_approval_now(ev),
                 QueuedInterrupt::ApplyPatchApproval(ev) => chat.handle_apply_patch_approval_now(ev),
                 QueuedInterrupt::Elicitation { request_id, params } => {
@@ -164,7 +171,9 @@ impl QueuedInterrupt {
                 matches!(request, ResolvedAppServerRequest::UserInput { request_id, thread_id }
                     if &ev.request_id == request_id && ev.thread_id.to_string() == *thread_id)
             }
-            QueuedInterrupt::ItemStarted(_) | QueuedInterrupt::ItemCompleted(_) => false,
+            QueuedInterrupt::ItemStarted(_)
+            | QueuedInterrupt::ItemCompleted(_)
+            | QueuedInterrupt::Diagnostic(_) => false,
         }
     }
 }

@@ -175,6 +175,47 @@ async fn stale_snapshot_completion_and_errors_leave_the_active_question_and_queu
 }
 
 #[tokio::test]
+async fn interruption_delivers_other_turn_diagnostic_after_partial_answer() {
+    let (mut chat, mut events, _ops) = make_chatwidget_manual(None).await;
+    let id = ThreadId::new();
+    chat.thread_id = Some(id);
+    handle_turn_started(&mut chat, "turn");
+    handle_agent_message_delta(&mut chat, "Partial answer\n");
+    chat.on_commit_tick();
+    chat.handle_server_notification(
+        ServerNotification::Error(ErrorNotification {
+            thread_id: id.to_string(),
+            turn_id: "previous".into(),
+            will_retry: false,
+            error: AppServerTurnError {
+                message: "Previous turn failed".into(),
+                codex_error_info: None,
+                additional_details: None,
+                misalignment: None,
+            },
+        }),
+        None,
+    );
+    handle_turn_interrupted(&mut chat, "turn");
+    // Merge-safety anchor: interrupted turns settle diagnostics through the activity-only flush.
+    let output = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::ConsolidateAgentMessage { source, .. } => Some(source.trim_end().to_string()),
+            AppEvent::InsertHistoryCell(cell)
+                if cell
+                    .raw_lines()
+                    .iter()
+                    .any(|line| line.to_string().contains("Previous turn failed")) =>
+            {
+                Some("diagnostic".into())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(output, ["Partial answer", "diagnostic"]);
+}
+
+#[tokio::test]
 async fn supersession_and_snapshot_completion_retire_only_their_own_requests() {
     let (mut chat, _rx, mut ops) = make_chatwidget_manual(None).await;
     chat.thread_id = Some(ThreadId::new());

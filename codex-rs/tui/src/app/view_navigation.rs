@@ -29,6 +29,7 @@ pub(super) enum Direction {
 pub(super) struct Navigation {
     visits: Vec<Visit>,
     cursor: usize,
+    detached: bool,
     pub(super) pending: Option<Direction>,
     opening: Option<Destination>,
     activation: Option<ActivationKeyGuard>,
@@ -43,11 +44,15 @@ impl Navigation {
     }
 
     fn visit(&mut self, destination: Destination) {
-        if self
-            .visits
-            .get(self.cursor)
-            .is_some_and(|visit| visit.destination == destination)
+        let detached = std::mem::take(&mut self.detached);
+        if let Some(current) = self.visits.get_mut(self.cursor)
+            && current.destination == destination
         {
+            // Merge-safety anchor: a redraw cannot revive a removed conversation. A fresh attachment after departure replaces only this retired slot.
+            if detached && current.retired {
+                current.retired = false;
+                self.visits.truncate(self.cursor + 1);
+            }
             return;
         }
         self.visits.truncate(self.cursor + 1);
@@ -142,6 +147,8 @@ impl App {
     pub(super) fn record_conversation(&mut self, backend: BackendId) {
         if let Some(destination) = self.displayed_conversation(backend) {
             self.navigation.visit(destination);
+        } else if self.primary_thread_id.is_none() {
+            self.navigation.detached = true;
         }
     }
 
@@ -358,6 +365,8 @@ mod tests {
         }
         history.arrive(2, child);
         history.retire(root.backend, id);
+        history.visit(child);
+        assert!(history.visits[2].retired);
         assert_eq!(history.next(Direction::Forward), Some((3, standalone)));
         // A new arrival replaces the old forward branch, even after the current visit was retired.
         let fresh = Destination {

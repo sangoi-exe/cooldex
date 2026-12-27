@@ -14,6 +14,103 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
+async fn queued_fast_dispatch_preserves_the_next_rich_draft_on_success_and_side_denial() {
+    for side in [true, false] {
+        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+        chat.thread_id = Some(ThreadId::new());
+        set_chatgpt_auth(&mut chat);
+        set_fast_mode_test_catalog(&mut chat);
+        chat.set_feature_enabled(Feature::FastMode, true);
+        chat.set_side_conversation_active(side);
+        assert!(
+            chat.current_model_service_tier_commands()
+                .iter()
+                .any(|command| {
+                    command.name == "fast" && command.id == ServiceTier::Fast.request_value()
+                })
+        );
+        handle_turn_started(&mut chat, "turn-1");
+        chat.handle_paste("/fast ".into());
+        chat.handle_key_event(KeyCode::Tab.into());
+        assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+        let queued = &chat.input_queue.queued_user_messages[0];
+        assert_eq!(queued.text, "/fast");
+        assert_eq!(queued.action, QueuedInputAction::ParseSlash);
+        assert_eq!(chat.current_service_tier(), None);
+
+        let mention = MentionBinding {
+            sigil: '$',
+            mention: "file".into(),
+            path: "/skills/file/SKILL.md".into(),
+        };
+        chat.bottom_pane.set_composer_text_with_mention_bindings(
+            "inspect $file ".into(),
+            Vec::new(),
+            Vec::new(),
+            vec![mention.clone()],
+            crate::bottom_pane::ShellPrefixHandling::Interpret,
+        );
+        let path = PathBuf::from("next-draft.png");
+        chat.bottom_pane.attach_image(path.clone());
+        let draft = chat.bottom_pane.composer_text();
+        assert!(draft.contains("[Image #1]"));
+        handle_turn_completed(&mut chat, "turn-1", None);
+        assert!(chat.input_queue.queued_user_messages.is_empty());
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(events.iter().any(|event| matches!(event, AppEvent::InsertHistoryCell(cell)
+            if lines_to_single_string(&cell.display_lines(80)).contains("'/fast' is unavailable in side conversations"))), side);
+        assert_eq!(
+            events.iter().any(|event| matches!(
+                event,
+                AppEvent::CodexOp(Op::OverrideTurnContext {
+                    service_tier: Some(_),
+                    ..
+                })
+            )),
+            !side
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::PersistServiceTierSelection { .. })),
+            !side
+        );
+        assert_eq!(
+            chat.current_service_tier(),
+            (!side).then_some(ServiceTier::Fast.request_value())
+        );
+        assert_no_submit_op(&mut op_rx);
+        assert_eq!(chat.bottom_pane.composer_text(), draft);
+        assert_eq!(chat.bottom_pane.composer_local_image_paths(), vec![path]);
+        assert_eq!(
+            chat.bottom_pane.composer_draft_snapshot().mention_bindings,
+            vec![mention]
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_side_denied_fast_consumes_attachments_and_records_recall() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
+    set_fast_mode_test_catalog(&mut chat);
+    chat.set_feature_enabled(Feature::FastMode, true);
+    chat.set_side_conversation_active(true);
+    chat.handle_paste("/fast ".into());
+    let images = vec!["https://example.com/live.png".to_string()];
+    chat.set_remote_image_urls(images.clone());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(drain_insert_history(&mut rx).iter().any(|cell| {
+        lines_to_single_string(cell).contains("'/fast' is unavailable in side conversations")
+    }));
+    assert_eq!(chat.current_service_tier(), None);
+    assert!(chat.bottom_pane.composer_text().is_empty());
+    assert!(chat.remote_image_urls().is_empty());
+    chat.handle_key_event(KeyCode::Up.into());
+    assert_eq!(chat.bottom_pane.composer_text(), "/fast");
+    assert_eq!(chat.remote_image_urls(), images);
+}
+
+#[tokio::test]
 async fn side_rejected_inline_rename_preserves_rich_draft_through_undo_and_redo() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(None).await;
     chat.set_side_conversation_active(true);
@@ -2469,6 +2566,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         status_surface_overrides: StatusSurfaceOverrides::default(),
         task_running: true,
         agent_turn_running: true,
+        input_turn_id: None,
     };
     chat.restore_thread_input_state(
         Some(input_state.clone()),

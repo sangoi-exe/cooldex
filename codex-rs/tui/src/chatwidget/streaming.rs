@@ -467,7 +467,14 @@ impl ChatWidget {
         self.interrupts = mgr;
     }
 
-    /// Move a lifecycle payload into the interrupt queue or its immediate handler.
+    // Merge-safety anchor: a non-owner diagnostic follows stream consolidation but must not flush the active exec via add_to_history.
+    pub(super) fn insert_diagnostic_now(&mut self, message: String) {
+        self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+            history_cell::new_error_event(message),
+        )));
+    }
+
+    /// Move a payload into the interrupt queue or its immediate handler.
     #[inline]
     pub(super) fn defer_or_handle<T>(
         &mut self,
