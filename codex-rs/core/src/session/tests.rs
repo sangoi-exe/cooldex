@@ -6965,7 +6965,6 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
             crate::context::PostCompactRecoveryContext::new(
                 &identity.compaction_window_id,
                 &boundary_id,
-                prepared_handoff.recovery_instructions(),
                 prepared_handoff.handoff_text(),
             )
             .unwrap()
@@ -13680,7 +13679,6 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
     let packet = crate::context::PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "test recovery instructions",
         Some("inherited handoff"),
     )
     .expect("recovery packet");
@@ -13711,7 +13709,7 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
             let mut input = vec![user_message("old question"), checkpoint.clone()];
             assert_eq!(
                 session
-                    .prepare_post_compact_recovery(&turn_context, &mut input)
+                    .prepare_post_compact_recovery(&mut input)
                     .await
                     .unwrap(),
                 None
@@ -13766,7 +13764,6 @@ async fn recovery_application_retains_live_recovery_until_durable_proof_returns(
     let recovery_packet = crate::context::PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "test recovery instructions",
         None,
     )
     .expect("recovery packet");

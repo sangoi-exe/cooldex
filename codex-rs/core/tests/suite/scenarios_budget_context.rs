@@ -198,7 +198,7 @@ async fn host_budget_context_refreshes_after_remote_compaction() -> Result<()> {
     for request in &requests {
         assert!(!request.has_content_kinds(&["rollout_budget.remaining_tokens"]));
     }
-    // Merge-safety anchor: the seven requests include verified note synthesis, not an extra roster turn. Only the one-shot recovery directive expires before comparing the full wire prefix, including item IDs.
+    // Merge-safety anchor: the seven requests include verified note synthesis, not an extra roster turn. Only the one-shot recovery boundary expires before comparing the full wire prefix, including item IDs.
     for (previous, next) in [(0, 1), (1, 2), (4, 5)] {
         let mut previous_input = requests[previous].input();
         if previous == 4 {

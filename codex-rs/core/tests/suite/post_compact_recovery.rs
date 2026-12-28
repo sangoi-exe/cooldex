@@ -88,7 +88,6 @@ const PRE_STOP_REPLY: &str = "draft before stop hook";
 const STOP_CONTINUATION_PROMPT: &str = "continue after the blocking stop hook";
 const AFTER_RECOVERY_USER: &str = "start a genuinely new turn";
 const STEER_DURING_STOP: &str = "steer while the stop hook is waiting";
-const CUSTOM_RECOVERY_INSTRUCTIONS: &str = "Use the configured post-compact recovery instructions.";
 
 type RecoveryFragment = (usize, String);
 
@@ -140,11 +139,20 @@ fn continuation_note(request: &ResponsesRequest) -> RecoveryFragment {
     note
 }
 
-fn recovery_fragments(request: &ResponsesRequest) -> (RecoveryFragment, RecoveryFragment) {
-    let recovery = recovery_fragment(request, "<post_compact_recovery>", "developer");
+fn recovery_fragments(
+    request: &ResponsesRequest,
+) -> ((usize, serde_json::Value), RecoveryFragment) {
+    let (index, text) = recovery_fragment(request, "<post_compact_recovery>", "developer");
+    let boundary: serde_json::Value = serde_json::from_str(
+        text.strip_prefix("<post_compact_recovery>")
+            .and_then(|text| text.strip_suffix("</post_compact_recovery>"))
+            .expect("recovery markers"),
+    )
+    .expect("recovery document");
+    assert!(boundary.get("directive").is_none());
     let note = continuation_note(request);
-    assert_eq!(note.0, recovery.0 + 1);
-    (recovery, note)
+    assert_eq!(note.0, index + 1);
+    ((index, boundary), note)
 }
 
 fn assert_applied_note(request: &ResponsesRequest, expected: &str) -> usize {
@@ -1292,8 +1300,6 @@ else:
             trust_discovered_hooks(config);
             config.model_provider.name = "OpenAI-compatible test provider".to_string();
             config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
-            config.post_compact_recovery_instructions =
-                Some(CUSTOM_RECOVERY_INSTRUCTIONS.to_string());
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         });
@@ -1310,8 +1316,7 @@ else:
 
     let requests = requests.requests();
     assert_eq!(requests.len(), 7);
-    let ((failed_recovery_index, failed_recovery), failed_handoff) =
-        recovery_fragments(&requests[2]);
+    let ((failed_recovery_index, _), failed_handoff) = recovery_fragments(&requests[2]);
     let ((retry_recovery_index, _), retry_handoff) = recovery_fragments(&requests[3]);
     let failed_input = requests[2].input();
     let retry_input = requests[3].input();
@@ -1325,7 +1330,6 @@ else:
         &failed_input[failed_recovery_index..=failed_handoff.0],
         &retry_input[retry_recovery_index..=retry_handoff.0]
     );
-    assert!(failed_recovery.contains(CUSTOM_RECOVERY_INSTRUCTIONS));
     for request in [&requests[4], &requests[5], &requests[6]] {
         assert_applied_note(request, &retry_handoff.1);
         assert!(!request.body_contains_message_text_outside_handoff(FIRST_USER));
@@ -1438,8 +1442,6 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
     skip_if_no_network!(Ok(()));
     const NOTE: &str = "  Pending note\nliteral <tag> & more\n  last line  ";
     const ESCAPED_NOTE: &str = "\n  Pending note\nliteral \\u003ctag\\u003e \\u0026 more\n  last line  \n</codex_internal_context>";
-    const OLD_INSTRUCTIONS: &str = "Instructions before checkpoint.";
-    const CURRENT_INSTRUCTIONS: &str = "Current recovery instructions after restart.";
     let server = start_mock_server().await;
     let requests = mount_sse_sequence(
         &server,
@@ -1478,7 +1480,6 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
             .expect("disable remote compaction v2");
         config.model_provider.name = "OpenAI-compatible test provider".to_string();
         config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
-        config.post_compact_recovery_instructions = Some(OLD_INSTRUCTIONS.to_string());
         config.model_provider.request_max_retries = Some(0);
         config.model_provider.stream_max_retries = Some(0);
     });
@@ -1523,7 +1524,6 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
 
     let mut resume_builder = test_codex().with_config(|config| {
         config.model_provider.name = "OpenAI-compatible test provider".to_string();
-        config.post_compact_recovery_instructions = Some(CURRENT_INSTRUCTIONS.to_string());
         config.model_provider.request_max_retries = Some(0);
         config.model_provider.stream_max_retries = Some(0);
     });
@@ -1539,16 +1539,9 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
 
     let sent = requests.requests();
     assert_eq!(sent.len(), 3);
-    let ((recovery_index, recovery_text), (handoff_index, handoff_text)) =
+    let ((recovery_index, recovery_document), (handoff_index, handoff_text)) =
         recovery_fragments(&sent[2]);
     assert!(handoff_text.ends_with(ESCAPED_NOTE));
-    let recovery_document: serde_json::Value = serde_json::from_str(
-        recovery_text
-            .strip_prefix("<post_compact_recovery>")
-            .and_then(|text| text.strip_suffix("</post_compact_recovery>"))
-            .expect("recovery markers"),
-    )?;
-    assert_eq!(recovery_document["directive"], CURRENT_INSTRUCTIONS);
     assert_eq!(recovery_document["compaction_window_id"], window_id);
     assert_eq!(recovery_document["boundary_item_id"], boundary_id);
     let input = sent[2].input();
@@ -1592,7 +1585,6 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
     );
 
     let mut second_resume_builder = test_codex().with_config(|config| {
-        config.post_compact_recovery_instructions = Some(CURRENT_INSTRUCTIONS.to_string());
         config.model_provider.request_max_retries = Some(0);
         config.model_provider.stream_max_retries = Some(0);
     });

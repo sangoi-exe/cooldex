@@ -25,7 +25,6 @@ fn sampling_success_builds_application_for_the_exact_cached_packet_without_clear
         let packet = PostCompactRecoveryContext::new(
             &identity.compaction_window_id,
             &identity.boundary_item_id,
-            "fixed boundary",
             handoff,
         )
         .expect("recovery packet");
@@ -54,7 +53,6 @@ fn sampling_success_rejects_mismatched_identity_or_empty_turn() {
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "fixed boundary",
         None,
     )
     .expect("recovery packet");
@@ -85,7 +83,6 @@ fn matching_durable_application_clears_pending_state() {
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "fixed boundary",
         None,
     )
     .expect("recovery packet");
@@ -133,7 +130,6 @@ fn projection_snapshot_reads_saved_note_without_preparing_the_developer_packet()
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "fixed boundary",
         Some(text),
     )
     .expect("recovery packet");
@@ -163,7 +159,6 @@ fn pending_with_packet_publishes_one_immutable_handoff_recovery_packet() {
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "fixed boundary",
         Some("operation-local handoff"),
     )
     .expect("recovery packet");

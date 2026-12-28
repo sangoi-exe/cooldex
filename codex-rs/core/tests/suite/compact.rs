@@ -1957,7 +1957,7 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
         assert_eq!(
             recovery_indices.len(),
             1,
-            "request after compaction at index {i} should contain one recovery directive"
+            "request after compaction at index {i} should contain one recovery boundary"
         );
         let summary_index = input
             .iter()
@@ -5569,7 +5569,7 @@ async fn manual_compact_twice_replaces_the_window_note() {
     assert_eq!(
         recovery_indices.len(),
         1,
-        "final request should contain exactly one recovery directive"
+        "final request should contain exactly one recovery boundary"
     );
     let summary_index = final_request_input
         .iter()
@@ -7699,7 +7699,7 @@ async fn local_pre_compact_handoff_excludes_unadmitted_input_and_follows_recover
             item.get("role").and_then(Value::as_str) == Some("developer")
                 && response_item_text_starts_with(item, "<post_compact_recovery>")
         })
-        .expect("follow-up should contain the fixed recovery boundary");
+        .expect("follow-up should contain the structured recovery boundary");
     let incoming = input
         .iter()
         .position(|item| response_item_text_starts_with(item, "LOCAL_UNADMITTED_THREE"))

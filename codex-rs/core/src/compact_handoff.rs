@@ -8,7 +8,6 @@ use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::compact::CompactionProgress;
 use crate::compact::validate_compaction_request;
-use crate::context::PostCompactRecoveryContext;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -185,7 +184,6 @@ impl PreCompactHandoffOutcome {
 pub(crate) struct PreparedPreCompactHandoff {
     source: PreCompactHandoffSource,
     outcome: PreCompactHandoffOutcome,
-    recovery_instructions: String,
 }
 
 impl PreparedPreCompactHandoff {
@@ -195,10 +193,6 @@ impl PreparedPreCompactHandoff {
 
     pub(crate) fn source(&self) -> &PreCompactHandoffSource {
         &self.source
-    }
-
-    pub(crate) fn recovery_instructions(&self) -> &str {
-        &self.recovery_instructions
     }
 
     pub(crate) fn handoff_preparation(&self) -> HandoffPreparation {
@@ -228,13 +222,6 @@ pub(crate) async fn prepare_pre_compact_handoff(
     let settings = PreCompactHandoffSettings::from_step_context(step_context);
     let snapshot = sess.snapshot_pre_compact_handoff_input(&settings).await?;
     let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
-    let recovery_instructions = step_context
-        .turn
-        .config
-        .post_compact_recovery_instructions
-        .as_deref()
-        .unwrap_or(PostCompactRecoveryContext::default_instructions())
-        .to_string();
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
@@ -242,7 +229,6 @@ pub(crate) async fn prepare_pre_compact_handoff(
         return Ok(PreparedPreCompactHandoff {
             source,
             outcome: PreCompactHandoffOutcome::NotAttempted,
-            recovery_instructions,
         });
     }
 
@@ -260,7 +246,6 @@ pub(crate) async fn prepare_pre_compact_handoff(
         return Ok(PreparedPreCompactHandoff {
             source,
             outcome: PreCompactHandoffOutcome::NotAttempted,
-            recovery_instructions,
         });
     }
     if cancellation_token.is_cancelled() {
@@ -293,11 +278,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
             "pre-compaction handoff synthesis unavailable; continuing with boundary-only recovery"
         );
     }
-    Ok(PreparedPreCompactHandoff {
-        source,
-        outcome,
-        recovery_instructions,
-    })
+    Ok(PreparedPreCompactHandoff { source, outcome })
 }
 
 async fn synthesize_pre_compact_handoff(

@@ -281,11 +281,6 @@ pub struct ConfigToml {
     /// Compact prompt used for history compaction.
     pub compact_prompt: Option<String>,
 
-    // Merge-safety anchor: fork-owned top-level `post_compact_recovery_instructions` remains an
-    // explicit config seam, independent of developer-instruction precedence.
-    /// Model-visible developer instructions included in post-compact recovery context.
-    pub post_compact_recovery_instructions: Option<String>,
-
     /// When set, restricts ChatGPT login to one or more workspace identifiers.
     #[serde(default)]
     pub forced_chatgpt_workspace_id: Option<ForcedChatgptWorkspaceIds>,

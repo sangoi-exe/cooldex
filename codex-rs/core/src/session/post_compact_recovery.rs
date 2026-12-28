@@ -30,7 +30,6 @@ use crate::tool_batch::complete_trailing_tool_batch;
 impl Session {
     pub(super) async fn prepare_post_compact_recovery(
         &self,
-        turn_context: &TurnContext,
         input: &mut Vec<ResponseItem>,
     ) -> CodexResult<Option<PostCompactRecoveryIdentity>> {
         let state = self.state.lock().await;
@@ -56,15 +55,9 @@ impl Session {
         let packet = match content {
             PendingPostCompactRecoveryContent::Prepared(packet) => packet,
             PendingPostCompactRecoveryContent::Unprepared { handoff_text } => {
-                let instructions = turn_context
-                    .config
-                    .post_compact_recovery_instructions
-                    .as_deref()
-                    .unwrap_or(PostCompactRecoveryContext::default_instructions());
                 let packet = match PostCompactRecoveryContext::new(
                     &identity.compaction_window_id,
                     &identity.boundary_item_id,
-                    instructions,
                     handoff_text.as_deref(),
                 ) {
                     Ok(packet) => packet,
@@ -211,7 +204,7 @@ pub(super) fn insert_post_compact_recovery_packet(
     let Some(boundary_index) = boundary_index else {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     };
-    let (directive, reminder) = match projection {
+    let (boundary, reminder) = match projection {
         RecoveryProjection::Pending(packet) => {
             let reminder = packet.handoff().cloned();
             (Some(packet), reminder)
@@ -259,7 +252,7 @@ pub(super) fn insert_post_compact_recovery_packet(
         index
     };
     let compaction_window_id = &identity.compaction_window_id;
-    if let Some(packet) = directive {
+    if let Some(packet) = boundary {
         let mut recovery_item = ContextualUserFragment::into(packet);
         recovery_item.set_id(Some(ResponseItemId::with_suffix(
             "msg",

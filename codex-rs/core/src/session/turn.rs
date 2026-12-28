@@ -2117,7 +2117,7 @@ async fn run_sampling_request(
             notify_messages = legacy_notify_input_messages(&prompt_input);
         }
         let recovery = sess
-            .prepare_post_compact_recovery(turn_context.as_ref(), &mut prompt_input)
+            .prepare_post_compact_recovery(&mut prompt_input)
             .await?;
         CodexResult::Ok(SamplingAttempt {
             prompt: build_prompt(

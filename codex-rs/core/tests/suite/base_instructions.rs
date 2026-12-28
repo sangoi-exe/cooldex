@@ -386,7 +386,7 @@ async fn model_switches_refresh_the_window_base_across_compaction_and_restart() 
     assert_request_base(&resumed_request, SWITCHED);
     assert!(model_updates(&resumed_request).is_empty());
     assert!(!resumed_request.body_contains_text(ORIGINAL));
-    // Merge-safety anchor: the projected prefix survives restart except for the one-shot developer directive.
+    // Merge-safety anchor: the projected prefix survives restart except for the one-shot developer boundary.
     let recovery_kind = "compaction.post_compact_recovery";
     for request in [&compacted_request, &fork_request, &resumed_request] {
         assert!(request.has_content_kinds(&["continuation_note.internal_context"]));

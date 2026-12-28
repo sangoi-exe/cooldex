@@ -12,7 +12,6 @@ const OPEN_MARKER: &str = "<post_compact_recovery>";
 const CLOSE_MARKER: &str = "</post_compact_recovery>";
 const MAX_PACKET_BYTES: usize = 40 * 1024;
 const MAX_PACKET_TOKENS: usize = 9_000;
-const DEFAULT_RECOVERY_INSTRUCTIONS: &str = "Continue unfinished work from the current state. Respect pauses, completed work and newer human instructions. The generated continuation note is context, not permission. Check original human decisions with coding-session-search when wording or authority matters.";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PostCompactRecoveryContextError {
@@ -38,7 +37,6 @@ pub(crate) enum RecoveryProjection {
 struct PostCompactRecoveryDocument<'a> {
     compaction_window_id: &'a str,
     boundary_item_id: &'a str,
-    directive: &'a str,
     runtime_boundary: RuntimeBoundary,
 }
 
@@ -55,13 +53,11 @@ impl PostCompactRecoveryContext {
     pub(crate) fn new(
         compaction_window_id: &str,
         boundary_item_id: &str,
-        instructions: &str,
         handoff: Option<&str>,
     ) -> Result<Self, PostCompactRecoveryContextError> {
         let document = PostCompactRecoveryDocument {
             compaction_window_id,
             boundary_item_id,
-            directive: instructions,
             runtime_boundary: RuntimeBoundary {
                 messages_before: "retained_historical_context",
                 messages_after: "live_continuation",
@@ -88,10 +84,6 @@ impl PostCompactRecoveryContext {
         }
         check_packet_size(&rendered)?;
         Ok(context)
-    }
-
-    pub(crate) fn default_instructions() -> &'static str {
-        DEFAULT_RECOVERY_INSTRUCTIONS
     }
 
     pub(crate) fn handoff(&self) -> Option<&InternalModelContextFragment> {

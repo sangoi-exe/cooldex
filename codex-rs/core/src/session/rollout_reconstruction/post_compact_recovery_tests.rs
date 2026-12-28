@@ -176,8 +176,8 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
         },
     ];
     let native_batch = input.clone();
-    let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
-        .expect("recovery packet");
+    let packet =
+        PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).expect("recovery packet");
 
     insert_post_compact_recovery_packet(&mut input, &identity, RecoveryProjection::Pending(packet))
         .expect("place recovery before the complete native batch");
@@ -242,7 +242,7 @@ fn applied_reminder_preserves_media_annotations_and_nonhuman_context() {
 
 #[tokio::test]
 async fn budget_recovery_distinguishes_retained_and_live_siblings_after_restart() {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, _) = crate::session::tests::make_session_and_context().await;
     let output = ResponseItem::FunctionCallOutput {
         id: Some(ResponseItemId::from_server("standalone".into())),
         call_id: None,
@@ -282,7 +282,7 @@ async fn budget_recovery_distinguishes_retained_and_live_siblings_after_restart(
                 reconstruct(std::slice::from_ref(&saved));
             let mut input = installed.clone();
             let identity = session
-                .prepare_post_compact_recovery(&turn, &mut input)
+                .prepare_post_compact_recovery(&mut input)
                 .await
                 .unwrap()
                 .unwrap();
@@ -352,7 +352,7 @@ fn invalid_first_live_id_cannot_reclassify_installed_history() {
 
 #[tokio::test]
 async fn restored_checkpoint_places_recovery_before_live_input_on_retry_and_after_application() {
-    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let (session, _) = crate::session::tests::make_session_and_context().await;
     let mut live = session.response_item_from_user_input(vec![UserInput::Text {
         text: "live direction".into(),
         text_elements: Vec::new(),
@@ -414,13 +414,13 @@ async fn restored_checkpoint_places_recovery_before_live_input_on_retry_and_afte
             for _ in 0..2 {
                 let mut input = installed.clone();
                 let identity = session
-                    .prepare_post_compact_recovery(&turn, &mut input)
+                    .prepare_post_compact_recovery(&mut input)
                     .await
                     .unwrap()
                     .unwrap();
                 assert_eq!(identity.boundary_item_id, BOUNDARY_ID);
                 assert_eq!(&input[3..], &installed[2..]);
-                let directive = if note.is_some() {
+                let boundary = if note.is_some() {
                     assert_eq!(input[0], checkpoint);
                     assert!(
                         matches!(&input[2], ResponseItem::Message { role, content, .. } if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }] if text.contains("saved note")))
@@ -431,7 +431,7 @@ async fn restored_checkpoint_places_recovery_before_live_input_on_retry_and_afte
                     &input[2]
                 };
                 assert!(
-                    matches!(directive, ResponseItem::Message { role, .. } if role == "developer")
+                    matches!(boundary, ResponseItem::Message { role, .. } if role == "developer")
                 );
             }
             let proof = {
@@ -446,7 +446,7 @@ async fn restored_checkpoint_places_recovery_before_live_input_on_retry_and_afte
             let mut input = installed.clone();
             assert_eq!(
                 session
-                    .prepare_post_compact_recovery(&turn, &mut input)
+                    .prepare_post_compact_recovery(&mut input)
                     .await
                     .unwrap(),
                 None
@@ -471,7 +471,7 @@ fn checkpoint_keeps_delayed_notification_with_its_completed_call() {
         boundary_item_id: BOUNDARY_ID.into(),
         first_live_item_id: None,
     };
-    let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None).unwrap();
+    let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).unwrap();
     let output = |id: &str, text: &str| ResponseItem::CustomToolCallOutput {
         id: Some(ResponseItemId::from_server(id.into())),
         call_id: "exec-call".into(),
@@ -641,8 +641,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
     };
     let mut standalone_input = vec![standalone_output.clone()];
     let standalone_packet =
-        PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
-            .expect("recovery packet");
+        PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).expect("recovery packet");
 
     insert_post_compact_recovery_packet(
         &mut standalone_input,
@@ -666,8 +665,8 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         internal_chat_message_metadata_passthrough: None,
     };
     let mut server_input = vec![server_output.clone()];
-    let server_packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
-        .expect("recovery packet");
+    let server_packet =
+        PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).expect("recovery packet");
 
     insert_post_compact_recovery_packet(
         &mut server_input,

@@ -380,10 +380,10 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         [CAPTION].into_iter().chain((!hard_limit).then_some(TEXT)),
     )?;
     let input = receiving.input();
-    let directive = input[..note].last().expect("directive before note");
-    assert_eq!(directive["role"], "developer");
+    let boundary = input[..note].last().expect("boundary before note");
+    assert_eq!(boundary["role"], "developer");
     assert!(
-        directive["content"][0]["text"]
+        boundary["content"][0]["text"]
             .as_str()
             .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
     );

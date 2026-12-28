@@ -290,7 +290,7 @@ fn assert_compact_request_omits_harness_metadata(request: &responses::ResponsesR
 }
 
 // Merge-safety anchor: remote V2 checkpoints durably bind replacement-history ids before
-// publishing the one-shot directive and the window's continuation note.
+// publishing the one-shot boundary and the window's continuation note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()> {
     skip_if_no_network!(Ok(()));

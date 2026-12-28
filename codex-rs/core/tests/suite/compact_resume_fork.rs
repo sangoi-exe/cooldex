@@ -43,7 +43,7 @@ use std::sync::Arc;
 use wiremock::MockServer;
 
 // Merge-safety anchor: compare the projected window note across resume and fork;
-// only the developer recovery directive is consumed by the first accepted response.
+// only the developer recovery boundary is consumed by the first accepted response.
 const AFTER_SECOND_RESUME: &str = "AFTER_SECOND_RESUME";
 const CHECKPOINT_METADATA_KEY: &str = "replacement_history_metadata";
 

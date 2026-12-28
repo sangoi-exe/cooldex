@@ -181,7 +181,6 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
     let packet = crate::context::PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "fixed recovery boundary",
         None,
     )
     .expect("recovery packet");
@@ -339,7 +338,6 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "one-shot directive",
         Some("active work"),
     )
     .unwrap();
@@ -413,7 +411,6 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
         let packet = PostCompactRecoveryContext::new(
             &identity.compaction_window_id,
             &identity.boundary_item_id,
-            "resume at checkpoint",
             note,
         )
         .unwrap();
@@ -469,7 +466,6 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
-        "resume",
         None,
     )
     .unwrap();
@@ -840,7 +836,6 @@ async fn stale_prepared_source_rejects_installation_before_replacement() {
     let prepared = PreparedPreCompactHandoff {
         source,
         outcome: PreCompactHandoffOutcome::Available("operation-local handoff".to_string()),
-        recovery_instructions: PostCompactRecoveryContext::default_instructions().to_string(),
     };
     session
         .record_conversation_items(

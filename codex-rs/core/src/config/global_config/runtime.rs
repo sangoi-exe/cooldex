@@ -93,7 +93,6 @@ const ROOTS: &[&str] = &[
     "notify",
     "orchestrator",
     "personality",
-    "post_compact_recovery_instructions",
     "profile",
     "profiles",
     "project_doc_fallback_filenames",
@@ -171,12 +170,10 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             BUILT_IN_WORKSPACE_PROFILE,
             "Omission permits trust, requirements, and existing permission syntax to select the profile.",
         )?,
-        ["developer_instructions" | "instructions" | "post_compact_recovery_instructions"] => {
-            commented(
-                "Custom instructions.",
-                "Omission leaves this instruction override unset.",
-            )?
-        }
+        ["developer_instructions" | "instructions"] => commented(
+            "Custom instructions.",
+            "Omission leaves this instruction override unset.",
+        )?,
         [
             "developer_instructions_file"
             | "experimental_compact_prompt_file"

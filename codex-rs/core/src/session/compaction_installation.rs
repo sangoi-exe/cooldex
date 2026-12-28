@@ -427,7 +427,6 @@ impl Session {
                 PostCompactRecoveryContext::new(
                     &identity.compaction_window_id,
                     &identity.boundary_item_id,
-                    prepared_handoff.recovery_instructions(),
                     prepared_handoff.handoff_text(),
                 )
                 .map_err(|error| {
