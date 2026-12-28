@@ -45,6 +45,9 @@ pub(super) struct CodeModeDispatchBroker {
 pub(super) struct CodeModeCellDelegate {
     pub(super) broker: Arc<CodeModeDispatchBroker>,
     pub(super) step_context: Arc<StepContext>,
+    // Merge-safety anchor: the delegate, not a sampling worker, owns the cell's
+    // original call until the last callback has transferred it to the turn queue.
+    pub(super) exec_call: Option<Arc<ResponseItem>>,
 }
 
 struct CellDispatchGate {
@@ -140,6 +143,7 @@ impl CodeModeDispatchBroker {
                 };
                 match message {
                     DispatchMessage::Notify {
+                        exec_call,
                         call_id,
                         cell_id,
                         text,
@@ -154,7 +158,7 @@ impl CodeModeDispatchBroker {
                         )
                         .await
                         {
-                            host.notify(call_id, cell_id, text, output_token_limit)
+                            host.notify(call_id, cell_id, text, output_token_limit, exec_call)
                                 .await
                         } else {
                             remove_dispatch_gate(&dispatch_gates, &cell_id);
@@ -374,6 +378,7 @@ impl CodeModeSessionDelegate for CodeModeCellDelegate {
             self.broker
                 .dispatch_tx
                 .send(DispatchMessage::Notify {
+                    exec_call: self.exec_call.clone(),
                     call_id,
                     cell_id,
                     text,
@@ -415,6 +420,7 @@ enum DispatchMessage {
         response_tx: oneshot::Sender<Result<JsonValue, String>>,
     },
     Notify {
+        exec_call: Option<Arc<ResponseItem>>,
         call_id: String,
         cell_id: CellId,
         text: String,
@@ -467,6 +473,7 @@ impl CoreTurnHost {
         cell_id: CellId,
         text: String,
         output_token_limit: usize,
+        exec_call: Option<Arc<ResponseItem>>,
     ) -> Result<(), String> {
         if text.trim().is_empty() {
             return Ok(());
@@ -481,6 +488,7 @@ impl CoreTurnHost {
                     internal_chat_message_metadata_passthrough: None,
                 },
                 metadata: Some(CodexHarnessMetadata {
+                    exec_notification_origin: exec_call,
                     history_truncation_token_limit: Some(output_token_limit),
                     ..Default::default()
                 }),

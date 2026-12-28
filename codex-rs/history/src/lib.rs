@@ -64,8 +64,13 @@ pub struct ResponseItemEnvelope {
 
 /// Metadata owned by the Codex harness and persisted with a response item.
 ///
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 pub struct CodexHarnessMetadata {
+    // Merge-safety anchor: a late notify can outlive its source window. Only an output
+    // whose call was compacted away needs a private replay copy, never another raw call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_notification_origin: Option<Arc<ResponseItem>>,
+
     /// Complete retained records actually delivered by this Guardian message. Host-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardian_sources: Vec<RetainedSource>,

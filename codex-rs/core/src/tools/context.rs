@@ -130,6 +130,7 @@ pub(crate) struct ToolCallOrigin {
     /// retain their known window ID.
     pub(crate) item_id: Option<ResponseItemId>,
     pub(crate) window_id: String,
+    pub(crate) exec_call: Option<Arc<ResponseItem>>,
 }
 
 impl ToolInvocation {
@@ -143,24 +144,22 @@ impl ToolInvocation {
                 .cell_originating_call(&codex_code_mode::CellId::new(cell_id.clone()));
         }
 
-        let item_id = self
-            .session
-            .clone_history()
-            .await
-            .raw_items()
-            .rev()
-            .find_map(|item| match item {
-                ResponseItem::FunctionCall { id, call_id, .. }
-                | ResponseItem::CustomToolCall { id, call_id, .. }
-                    if call_id == &self.call_id =>
-                {
-                    id.clone()
-                }
-                _ => None,
-            });
+        let history = self.session.clone_history().await;
+        let original = history.raw_items().rev().find(|item| {
+            matches!(item,
+                ResponseItem::FunctionCall { id: Some(_), call_id, .. }
+                | ResponseItem::CustomToolCall { id: Some(_), call_id, .. }
+                if call_id == &self.call_id)
+        });
+        // Merge-safety anchor: an exec cell can notify after compaction. Keep the
+        // recorded call, not the potentially rewritten JavaScript in the invocation.
+        let exec_call = original
+            .filter(|item| matches!(item, ResponseItem::CustomToolCall { name, .. } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME))
+            .map(|item| Arc::new(item.clone()));
         Some(ToolCallOrigin {
-            item_id,
+            item_id: original.and_then(ResponseItem::id).cloned(),
             window_id: self.session.current_window_id().await,
+            exec_call,
         })
     }
 }

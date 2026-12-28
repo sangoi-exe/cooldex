@@ -2423,6 +2423,65 @@ async fn drop_last_n_user_turns_clears_reference_context_for_mixed_developer_con
     assert!(history.reference_context_item().is_none());
 }
 
+// Merge-safety anchor: only the output that actually restores the missing exec
+// carries replay evidence. Later notifications and checkpoint copies do not.
+#[test]
+fn repeated_notifications_restore_one_exec_without_copying_it_into_a_checkpoint() {
+    let call = Arc::new(
+        from_value::<ResponseItem>(json!({
+            "type": "custom_tool_call", "id": "ctc-1", "call_id": "cell",
+            "name": "exec", "input": "await work()"
+        }))
+        .unwrap(),
+    );
+    let mut outputs = ["one", "two"].map(|text| ResponseItemEnvelope {
+        item: from_value(json!({
+            "type": "custom_tool_call_output", "id": text, "call_id": "cell",
+            "name": "exec", "output": text
+        }))
+        .unwrap(),
+        metadata: Some(CodexHarnessMetadata {
+            exec_notification_origin: Some(Arc::clone(&call)),
+            ..Default::default()
+        }),
+    });
+    let mut history = ContextManager::new();
+    let policy = TruncationPolicy::Tokens(100);
+    history.record_annotated_items(&mut outputs, policy);
+    let expected = vec![
+        call.as_ref().clone(),
+        outputs[0].item.clone(),
+        outputs[1].item.clone(),
+    ];
+    assert_eq!(raw_items(&history), expected);
+    assert!(
+        outputs[0]
+            .metadata
+            .as_ref()
+            .unwrap()
+            .exec_notification_origin
+            .is_some()
+    );
+    assert!(
+        outputs[1]
+            .metadata
+            .as_ref()
+            .unwrap()
+            .exec_notification_origin
+            .is_none()
+    );
+    assert!(history.annotated_items().iter().all(|item| {
+        item.metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.exec_notification_origin.is_none())
+    }));
+    let mut replay = ContextManager::new();
+    for output in &outputs {
+        replay.replay_annotated_item(output, policy);
+    }
+    assert_eq!(raw_items(&replay), expected);
+}
+
 #[test]
 fn remove_first_item_handles_custom_tool_pair() {
     let items = vec![

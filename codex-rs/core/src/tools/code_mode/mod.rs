@@ -23,6 +23,7 @@ use codex_code_mode::CodeModeToolKind;
 use codex_code_mode::RuntimeResponse;
 use codex_protocol::ThreadId;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::ResponseItem;
 use futures::future::join_all;
 use serde_json::Value as JsonValue;
 use tokio::sync::OnceCell;
@@ -64,6 +65,39 @@ pub(crate) use wait_handler::CodeModeWaitHandler;
 pub(crate) const PUBLIC_TOOL_NAME: &str = codex_code_mode::PUBLIC_TOOL_NAME;
 pub(crate) const WAIT_TOOL_NAME: &str = codex_code_mode::WAIT_TOOL_NAME;
 pub(crate) const DEFAULT_WAIT_YIELD_TIME_MS: u64 = codex_code_mode::DEFAULT_WAIT_YIELD_TIME_MS;
+
+// Merge-safety anchor: only the original exec call can supply a delayed native
+// notification's dependency. An arbitrary paired output cannot import an item.
+pub(crate) fn notification_origin(
+    envelope: &codex_history::ResponseItemEnvelope,
+) -> Option<&ResponseItem> {
+    let origin = envelope
+        .metadata
+        .as_ref()?
+        .exec_notification_origin
+        .as_deref()?;
+    match (&envelope.item, origin) {
+        (
+            ResponseItem::CustomToolCallOutput {
+                call_id,
+                name: Some(name),
+                ..
+            },
+            ResponseItem::CustomToolCall {
+                id: Some(_),
+                call_id: source_id,
+                name: source_name,
+                ..
+            },
+        ) if call_id == source_id
+            && name == PUBLIC_TOOL_NAME
+            && source_name == PUBLIC_TOOL_NAME =>
+        {
+            Some(origin)
+        }
+        _ => None,
+    }
+}
 
 /// Returns true for the code-mode `exec` tool in the default namespace.
 pub(crate) fn is_exec_tool_name(tool_name: &ToolName) -> bool {
@@ -143,6 +177,7 @@ impl CodeModeService {
         &self,
         mut request: codex_code_mode::ExecuteRequest,
         step_context: Arc<StepContext>,
+        exec_call: Option<Arc<ResponseItem>>,
     ) -> Result<codex_code_mode::StartedCell, String> {
         request
             .yield_time_ms
@@ -151,6 +186,7 @@ impl CodeModeService {
         let delegate = Arc::new(CodeModeCellDelegate {
             broker: Arc::clone(&self.dispatch_broker),
             step_context,
+            exec_call,
         });
         self.session()
             .await?

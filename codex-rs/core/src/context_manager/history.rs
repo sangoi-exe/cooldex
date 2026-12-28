@@ -543,6 +543,19 @@ impl ContextManager {
         }
     }
 
+    // Merge-safety anchor: restore a compacted exec only for a real late output.
+    // This belongs to model history, not execution, the raw event stream or a new model turn.
+    fn restore_exec_origin(&mut self, output: &ResponseItemEnvelope) -> bool {
+        let Some(origin) = crate::tools::code_mode::notification_origin(output) else {
+            return false;
+        };
+        if self.raw_items().rev().any(|item| item.id() == origin.id()) {
+            return false;
+        }
+        Arc::make_mut(&mut self.items).push(ResponseItemEnvelope::new(origin.clone()));
+        true
+    }
+
     /// Records output and annotates the original envelopes with captured provenance.
     /// Tool output truncation applies only to live history, preserving full rollout payloads.
     pub(crate) fn record_annotated_items(
@@ -551,6 +564,11 @@ impl ContextManager {
         policy: TruncationPolicy,
     ) {
         for envelope in items {
+            if !self.restore_exec_origin(envelope)
+                && let Some(metadata) = &mut envelope.metadata
+            {
+                metadata.exec_notification_origin = None;
+            }
             if let Some(source) =
                 self.record_item_with_metadata(&envelope.item, envelope.metadata.as_ref(), policy)
             {
@@ -565,6 +583,7 @@ impl ContextManager {
         envelope: &ResponseItemEnvelope,
         policy: TruncationPolicy,
     ) {
+        self.restore_exec_origin(envelope);
         let captured =
             self.record_item_with_metadata(&envelope.item, envelope.metadata.as_ref(), policy);
         if let Some(source) = envelope
@@ -594,6 +613,10 @@ impl ContextManager {
             item: item.clone(),
             metadata: metadata.cloned(),
         };
+        // A subsequent checkpoint already includes the materialized call.
+        if let Some(metadata) = &mut processed.metadata {
+            metadata.exec_notification_origin = None;
+        }
         if let ResponseItem::FunctionCallOutput { output, .. }
         | ResponseItem::CustomToolCallOutput { output, .. } = &mut processed.item
         {

@@ -150,6 +150,7 @@ async fn detached_code_mode_callback_keeps_thread_id_on_dispatch_span() -> anyho
     let _subscriber = tracing::subscriber::set_default(subscriber);
     let delegate = CodeModeCellDelegate {
         broker: Arc::clone(&broker),
+        exec_call: None,
         step_context: Arc::clone(&step),
     };
     let _worker = broker.start_turn_worker(
@@ -210,6 +211,7 @@ async fn dropped_tool_callbacks_release_the_origin_before_dispatch() {
     ));
     let delegate = CodeModeCellDelegate {
         broker: Arc::clone(&broker),
+        exec_call: None,
         step_context: StepContext::for_test(Arc::clone(&turn)),
     };
     let origin = Arc::downgrade(&delegate.step_context);

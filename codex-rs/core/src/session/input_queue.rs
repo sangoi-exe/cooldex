@@ -6,6 +6,7 @@ use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::turn_input::TurnInputSource;
@@ -13,7 +14,7 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -631,7 +632,7 @@ impl InputQueue {
 impl TurnInputQueue {
     // Merge-safety anchor: pending exec notifications still need their original calls.
     // Reading the dependencies must not claim mail or inspect a neighboring prompt.
-    pub(super) fn pending_exec_call_ids(&self) -> HashSet<String> {
+    pub(super) fn pending_exec_origins(&self) -> HashMap<String, Option<ResponseItemId>> {
         self.items
             .iter()
             .filter_map(|input| {
@@ -643,7 +644,10 @@ impl TurnInputQueue {
                         call_id,
                         name: Some(name),
                         ..
-                    } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME => Some(call_id.clone()),
+                    } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME => {
+                        let source = crate::tools::code_mode::notification_origin(envelope);
+                        Some((call_id.clone(), source.and_then(ResponseItem::id).cloned()))
+                    }
                     _ => None,
                 }
             })
@@ -889,8 +893,8 @@ mod tests {
                 .await;
         }
         assert_eq!(
-            state.lock().await.pending_input.pending_exec_call_ids(),
-            HashSet::from(["cell-origin".to_string()])
+            state.lock().await.pending_input.pending_exec_origins(),
+            HashMap::from([("cell-origin".to_string(), None)])
         );
         let (batch, _) = queue.take_pending_input_for_turn_state(&state).await;
         assert_eq!(batch, [steer, notify]);

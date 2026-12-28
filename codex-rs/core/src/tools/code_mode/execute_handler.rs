@@ -96,7 +96,7 @@ impl CodeModeExecuteHandler {
         session: std::sync::Arc<crate::session::session::Session>,
         step_context: Arc<crate::session::step_context::StepContext>,
         call_id: String,
-        originating_call: Option<crate::tools::context::ToolCallOrigin>,
+        mut originating_call: Option<crate::tools::context::ToolCallOrigin>,
         code: String,
         telemetry: &mut CodeModeToolCallGuard,
     ) -> Result<CodeModeToolOutput, FunctionCallError> {
@@ -135,6 +135,9 @@ impl CodeModeExecuteHandler {
                     max_output_tokens: args.max_output_tokens,
                 },
                 Arc::clone(&step_context),
+                originating_call
+                    .as_mut()
+                    .and_then(|origin| origin.exec_call.take()),
             )
             .await
             .map_err(FunctionCallError::RespondToModel)?;

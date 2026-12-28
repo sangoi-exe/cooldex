@@ -439,11 +439,9 @@ notify("delayed " + "inspection result");"#,
     assert_eq!(calls[0]["call_id"], CALL);
     let input = receiving.input();
     let replies = receiving.inputs_of_type("custom_tool_call_output");
-    assert_eq!(
-        replies.len(),
-        if recorded_before_replacement { 1 } else { 2 }
-    );
-    if !recorded_before_replacement {
+    let keep_yield = timing == NotificationTiming::Queued;
+    assert_eq!(replies.len(), if keep_yield { 2 } else { 1 });
+    if keep_yield {
         let yielded = before_photo.inputs_of_type("custom_tool_call_output");
         assert_eq!(&replies[..1], yielded.as_slice());
         assert!(input[..input.len() - suffix.len()].contains(&replies[0]));
@@ -509,5 +507,37 @@ notify("delayed " + "inspection result");"#,
         .expect("installed replacement");
     assert_eq!(recorded < installed, recorded_before_replacement);
     assert_eq!(replacement.contains(original), recorded_before_replacement);
+    let mut raw_calls = items.iter().filter_map(|item| match item {
+        RolloutItem::ResponseItem(envelope)
+            if matches!(&envelope.item, ResponseItem::CustomToolCall { call_id, .. } if call_id == CALL) => Some(&envelope.item),
+        _ => None,
+    });
+    let source = raw_calls.next().expect("recorded exec");
+    assert!(raw_calls.next().is_none(), "must not record the exec twice");
+    let late = timing == NotificationTiming::AfterReplacement;
+    assert_eq!(
+        original
+            .metadata
+            .as_ref()
+            .unwrap()
+            .exec_notification_origin
+            .as_deref(),
+        late.then_some(source)
+    );
+    if late {
+        assert!(!replacement.iter().any(|entry| &entry.item == source));
+        let resumed_server = start_mock_server().await;
+        let resumed_request = mount_sse_once(&resumed_server, sse_completed("resumed")).await;
+        let resumed = smaller_photo_model()
+            .with_model(MODEL_A)
+            .resume(&resumed_server, test.home.clone(), path)
+            .await?;
+        resumed.submit_text_turn("check the late result").await?;
+        resumed.codex.shutdown_and_wait().await?;
+        let request = resumed_request.single_request();
+        assert_eq!(request.inputs_of_type("custom_tool_call"), calls);
+        assert_eq!(request.inputs_of_type("custom_tool_call_output"), replies);
+        assert!(!request.body_contains_text("exec_notification_origin"));
+    }
     Ok(())
 }

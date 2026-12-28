@@ -5,6 +5,7 @@ use codex_history::HandoffPreparation;
 use codex_history::PostCompactRecoveryMarker;
 use codex_history::ResponseItemEnvelope;
 use codex_history::RolloutItem;
+use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::TurnItem;
@@ -13,7 +14,6 @@ use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 use super::CompactionPrefix;
@@ -111,11 +111,15 @@ fn append_live_suffix(
 fn retain_pending_exec_pairs(
     items: &mut Vec<ResponseItemEnvelope>,
     history: &[ResponseItemEnvelope],
-    mut needed: HashSet<String>,
+    mut needed: HashMap<String, Option<ResponseItemId>>,
     prepared_handoff: Option<&PreparedPreCompactHandoff>,
 ) -> CodexResult<()> {
     for item in items.iter() {
-        if let ResponseItem::CustomToolCall { call_id, .. } = &item.item {
+        if let ResponseItem::CustomToolCall { id, call_id, .. } = &item.item
+            && needed
+                .get(call_id)
+                .is_some_and(|source| source.is_none() || source == id)
+        {
             needed.remove(call_id);
         }
     }
@@ -127,7 +131,11 @@ fn retain_pending_exec_pairs(
     let mut retained = Vec::new();
     for (index, entry) in history.iter().enumerate() {
         match &entry.item {
-            ResponseItem::CustomToolCall { call_id, .. } if needed.contains(call_id) => {
+            ResponseItem::CustomToolCall { id, call_id, .. }
+                if needed
+                    .get(call_id)
+                    .is_some_and(|source| source.is_none() || source == id) =>
+            {
                 calls.insert(call_id, index);
             }
             ResponseItem::CustomToolCallOutput { call_id, .. } => {
@@ -142,7 +150,9 @@ fn retain_pending_exec_pairs(
             _ => {}
         }
     }
-    if !needed.is_empty() {
+    // An earlier window may have already dropped the call. A late notification
+    // carries its own source and restores it at recording, after the queue drains.
+    if !calls.is_empty() || needed.values().any(Option::is_none) {
         return Err(CodexErr::Fatal(
             "queued exec notification has no complete source pair".into(),
         ));
@@ -353,7 +363,7 @@ impl Session {
                 .turn_state_for_sub_id(&self.active_turn, turn_id)
                 .await
         {
-            let pending = state.lock().await.pending_input.pending_exec_call_ids();
+            let pending = state.lock().await.pending_input.pending_exec_origins();
             if !pending.is_empty() {
                 let session = self.state.lock().await;
                 retain_pending_exec_pairs(
