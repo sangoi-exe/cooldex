@@ -15,55 +15,56 @@ pub(super) async fn assert_budget_recovery(test: &TestCodex) -> Result<()> {
             _ => None,
         })
         .expect("budget checkpoint");
-    let original_id = |expected: &str| {
-        items[..index]
-            .iter()
-            .find_map(|item| {
-                let RolloutItem::ResponseItem(envelope) = item else {
-                    return None;
-                };
-                let ResponseItem::Message { role, content, .. } = &envelope.item else {
-                    return None;
-                };
-                if role == "user"
-                    && content.iter().any(
-                        |part| matches!(part, ContentItem::InputText { text } if text == expected),
-                    )
-                {
-                    return envelope.item.id();
-                }
-                None
-            })
-            .expect("original recorded steer")
-    };
-    let photo = original_id(CAPTION);
-    let text = original_id(TEXT);
-    assert_ne!(photo, text);
+    let photo = items[..index].iter().find_map(|item| {
+        let RolloutItem::ResponseItem(envelope) = item else {
+            return None;
+        };
+        let ResponseItem::Message { role, content, .. } = &envelope.item else {
+            return None;
+        };
+        (role == "user"
+            && content.iter().any(|part| matches!(part, ContentItem::InputText { text } if text == CAPTION))
+            && content.iter().any(|part| matches!(part, ContentItem::InputImage { image: ImageReference::Inline { image_url }, .. } if image_url == PHOTO))
+        ).then_some(envelope)
+    }).expect("photo and caption recorded before rollover");
+    let photo_id = photo.id().expect("recorded photo ID");
+    assert!(!photo_id.is_empty());
     let marker = checkpoint
         .post_compact_recovery
         .as_ref()
         .expect("recovery marker");
-    assert_eq!(marker.first_live_item_id.as_ref(), Some(photo));
+    assert_eq!(marker.first_live_item_id.as_ref(), Some(photo_id));
     let replacement = checkpoint
         .replacement_history
         .as_ref()
         .expect("installed history");
-    assert!(
-        replacement
-            .iter()
-            .any(|entry| entry.item.id() == Some(photo))
-    );
-    assert_eq!(
-        replacement.last().and_then(|entry| entry.item.id()),
-        Some(text)
-    );
-    assert_eq!(marker.boundary_item_id, text.as_str());
-    let mut proofs = items.iter().filter_map(|item| match item {
-        RolloutItem::PostCompactRecoveryApplied(proof) => Some(proof),
-        _ => None,
-    });
-    let proof = proofs.next().expect("application proof");
+    assert!(replacement.iter().any(|entry| entry.item == photo.item));
+    let tail = replacement
+        .last()
+        .and_then(|entry| entry.id())
+        .expect("installed tail ID");
+    assert!(!tail.is_empty());
+    assert_eq!(marker.boundary_item_id, tail.as_str());
+    let mut proofs = items
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| match item {
+            RolloutItem::PostCompactRecoveryApplied(proof) => Some((position, proof)),
+            _ => None,
+        });
+    let (applied, proof) = proofs.next().expect("application proof");
     assert!(proofs.next().is_none());
+    // The text skipped the held request, but the turn recorded it only after rollover.
+    assert!(
+        items[index + 1..applied].iter().any(|item| {
+            let RolloutItem::ResponseItem(envelope) = item else {
+                return false;
+            };
+            matches!(&envelope.item, ResponseItem::Message { role, content, .. }
+            if role == "user" && content.contains(&codex_protocol::models::input_text(TEXT)))
+        }),
+        "queued steer recorded before application"
+    );
     assert_eq!(
         Some(&proof.compaction_window_id),
         checkpoint.window_id.as_ref()

@@ -27,34 +27,34 @@ const TEXT: &str = "ordinary text steer";
 pub(super) const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 pub(super) fn attachment_test() -> TestCodexBuilder {
-    step_settings_test()
-        .with_config(trust_discovered_hooks)
-        .with_config(|config| {
-            for model in &mut config.model_catalog.as_mut().expect("test models").models {
-                if model.slug == MODEL_B {
-                    model.input_modalities = vec![InputModality::Text];
-                }
+    step_settings_test().with_config(|config| {
+        for model in &mut config.model_catalog.as_mut().expect("test models").models {
+            if model.slug == MODEL_B {
+                model.input_modalities = vec![InputModality::Text];
             }
-        })
+        }
+    })
 }
 
 fn gated_prompt(prompt: &'static str) -> TestCodexBuilder {
-    attachment_test().with_pre_build_hook(move |home| {
-        let command = format!(
-            r#"input=$(cat)
+    attachment_test()
+        .with_config(trust_discovered_hooks)
+        .with_pre_build_hook(move |home| {
+            let command = format!(
+                r#"input=$(cat)
 case "$input" in
   *"{prompt}"*)
     printf '%s\n' "$input" > '{}'
     while test ! -e '{}'; do sleep 0.02; done ;;
 esac"#,
-            home.join("UserPromptSubmit.jsonl").display(),
-            home.join("release-prompt").display(),
-        );
-        let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
-            {"type": "command", "command": command}
-        ]}]}});
-        std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write prompt hook");
-    })
+                home.join("UserPromptSubmit.jsonl").display(),
+                home.join("release-prompt").display(),
+            );
+            let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+                {"type": "command", "command": command}
+            ]}]}});
+            std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write prompt hook");
+        })
 }
 
 pub(super) fn photo_request() -> TurnInputRequest {
@@ -178,6 +178,7 @@ async fn steered_photo_keeps_checked_model_across_prompt_hook_switch(
 
 fn gated_request() -> TestCodexBuilder {
     attachment_test()
+        .with_config(trust_discovered_hooks)
         .with_model(MODEL_B)
         .with_pre_build_hook(|home| {
             let command = format!(

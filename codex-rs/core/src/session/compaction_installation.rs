@@ -12,6 +12,8 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 use super::CompactionPrefix;
@@ -102,6 +104,66 @@ fn append_live_suffix(
             items.push(envelope);
         }
     }
+}
+
+// Merge-safety anchor: a queued notify is not part of the recorded suffix yet.
+// A bare call would be invalid if the checkpoint were resumed before the queue drains.
+fn retain_pending_exec_pairs(
+    items: &mut Vec<ResponseItemEnvelope>,
+    history: &[ResponseItemEnvelope],
+    mut needed: HashSet<String>,
+    prepared_handoff: Option<&PreparedPreCompactHandoff>,
+) -> CodexResult<()> {
+    for item in items.iter() {
+        if let ResponseItem::CustomToolCall { call_id, .. } = &item.item {
+            needed.remove(call_id);
+        }
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+
+    let mut calls = HashMap::new();
+    let mut retained = Vec::new();
+    for (index, entry) in history.iter().enumerate() {
+        match &entry.item {
+            ResponseItem::CustomToolCall { call_id, .. } if needed.contains(call_id) => {
+                calls.insert(call_id, index);
+            }
+            ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                if let Some(call) = calls.remove(call_id) {
+                    retained.extend([call, index]);
+                    needed.remove(call_id);
+                    if needed.is_empty() {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !needed.is_empty() {
+        return Err(CodexErr::Fatal(
+            "queued exec notification has no complete source pair".into(),
+        ));
+    }
+    // Multiple cells can yield in a different order from their original calls.
+    retained.sort_unstable();
+    let live_start = match prepared_handoff
+        .and_then(PreparedPreCompactHandoff::undispatched_input_id)
+    {
+        Some(id) => compact::undispatched_input_index(items.iter().map(|entry| &entry.item), id)?,
+        None => items.len(),
+    };
+    let before = items[..live_start]
+        .iter()
+        .rposition(|entry| super::post_compact_recovery::is_checkpoint(&entry.item))
+        .unwrap_or(live_start);
+    items.splice(
+        before..before,
+        retained.into_iter().map(|index| history[index].clone()),
+    );
+    Ok(())
 }
 
 impl Session {
@@ -285,6 +347,23 @@ impl Session {
                 )
             }
         };
+        if let Some(turn_id) = reference_context_item.turn_id.as_deref()
+            && let Some(state) = self
+                .input_queue
+                .turn_state_for_sub_id(&self.active_turn, turn_id)
+                .await
+        {
+            let pending = state.lock().await.pending_input.pending_exec_call_ids();
+            if !pending.is_empty() {
+                let session = self.state.lock().await;
+                retain_pending_exec_pairs(
+                    &mut items,
+                    session.history.annotated_items(),
+                    pending,
+                    prepared_handoff.as_ref(),
+                )?;
+            }
+        }
         crate::model_search::SearchOwner::checkpoint(
             &self.services.thread_extension_data,
             &mut items,

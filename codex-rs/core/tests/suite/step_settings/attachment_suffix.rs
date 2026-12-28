@@ -154,12 +154,14 @@ async fn skipped_input_precedes_later_photo_after_compaction(earlier: EarlierInp
                 "type": "function_call_output", "name": "inspection", "namespace": "example", "output": TEXT
             }))?;
             let request = TurnInputRequest::new(TurnInput::ResponseItem(output));
-            assert_eq!(
-                thread.steer_turn(request, paused.turn_id.clone()).await?,
-                SteerSubmission::Steered {
-                    turn_id: paused.turn_id.clone()
-                }
-            );
+            let submission = thread
+                .start_or_steer_turn(request)
+                .await
+                .expect("submit standalone output");
+            assert!(matches!(
+                submission,
+                codex_core::TurnInputSubmission::Steered { turn_id, .. } if turn_id == paused.turn_id
+            ));
         }
     }
     answer_paused_turn(thread, &paused.turn_id).await?;
@@ -269,13 +271,20 @@ impl<'call> ToolExecutor<ToolCall<'call>> for NotificationGate {
     }
 }
 
+#[test_case(true; "queued_at_soft_limit")]
+#[test_case(false; "recorded_at_hard_limit")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delayed_exec_notification_keeps_its_call_across_photo_compaction() -> Result<()> {
+async fn delayed_exec_notification_keeps_its_call_across_photo_compaction(
+    queued: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     const CALL: &str = "background-exec";
     const RESULT: &str = "delayed inspection result";
     let server = start_mock_server().await;
     let handoff = mount_suffix_handoff(&server).await;
+    // A's soft threshold is 187,200. Below it, the next drain must record the
+    // notification and large steer before the 197,600-token hard check fires.
+    let pause_usage = if queued { 190_000 } else { 180_000 };
     let responses = mount_sse_sequence(
         &server,
         vec![
@@ -293,7 +302,7 @@ notify("delayed " + "inspection result");"#,
             sse(vec![
                 ev_response_created("pause"),
                 pause_call("before-photo"),
-                ev_completed_with_tokens("pause", /*total_tokens*/ 190_000),
+                ev_completed_with_tokens("pause", pause_usage),
             ]),
             sse(vec![
                 ev_assistant_message("summary", "Dispatched history summary"),
@@ -374,9 +383,10 @@ notify("delayed " + "inspection result");"#,
             .await,
         InputWaitOutcome::Steered
     );
-    // Skip the held request and exceed A's remaining headroom on the next drain,
-    // after the notification has joined the unsent photo.
-    let text = format!("Inspect the remaining material: {}", "x".repeat(40_000));
+    let text = format!(
+        "Inspect the remaining material: {}",
+        "x".repeat(if queued { 1 } else { 90_000 })
+    );
     let request = TurnInputRequest::user_input(vec![UserInput::Text {
         text: text.clone(),
         text_elements: Vec::new(),
@@ -405,6 +415,13 @@ notify("delayed " + "inspection result");"#,
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["call_id"], CALL);
     let input = receiving.input();
+    let replies = receiving.inputs_of_type("custom_tool_call_output");
+    assert_eq!(replies.len(), if queued { 2 } else { 1 });
+    if queued {
+        let yielded = before_photo.inputs_of_type("custom_tool_call_output");
+        assert_eq!(&replies[..1], yielded.as_slice());
+        assert!(input[..input.len() - suffix.len()].contains(&replies[0]));
+    }
     let call = input
         .iter()
         .position(|item| item["type"] == "custom_tool_call")
@@ -433,16 +450,17 @@ notify("delayed " + "inspection result");"#,
     let path = thread.rollout_path().expect("rollout path");
     let history = codex_rollout::RolloutRecorder::get_rollout_history(&path).await?;
     let items = history.get_rollout_items();
-    let original = items
+    let (recorded, original) = items
         .iter()
-        .find_map(|item| match item {
+        .enumerate()
+        .find_map(|(index, item)| match item {
             RolloutItem::ResponseItem(envelope)
                 if matches!(&envelope.item,
                     ResponseItem::CustomToolCallOutput { call_id, output, .. }
                         if call_id == CALL && output.text_content() == Some(RESULT)
                 ) =>
             {
-                Some(envelope)
+                Some((index, envelope))
             }
             _ => None,
         })
@@ -453,16 +471,17 @@ notify("delayed " + "inspection result");"#,
             .as_ref()
             .is_some_and(|metadata| metadata.history_truncation_token_limit.is_some())
     );
-    let replacement = items
+    let (installed, replacement) = items
         .iter()
-        .find_map(|item| match item {
-            RolloutItem::Compacted(checkpoint) => checkpoint.replacement_history.as_ref(),
+        .enumerate()
+        .find_map(|(index, item)| match item {
+            RolloutItem::Compacted(checkpoint) => {
+                Some((index, checkpoint.replacement_history.as_ref()?))
+            }
             _ => None,
         })
         .expect("installed replacement");
-    assert!(
-        replacement.contains(original),
-        "preserve the annotated notification"
-    );
+    assert_eq!(installed < recorded, queued);
+    assert_eq!(replacement.contains(original), !queued);
     Ok(())
 }

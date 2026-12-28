@@ -279,7 +279,7 @@ pub(super) fn insert_post_compact_recovery_packet(
     Ok(())
 }
 
-fn is_checkpoint(item: &ResponseItem) -> bool {
+pub(super) fn is_checkpoint(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
         ResponseItem::Message {

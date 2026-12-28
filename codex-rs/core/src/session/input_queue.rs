@@ -13,6 +13,7 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -628,6 +629,27 @@ impl InputQueue {
 }
 
 impl TurnInputQueue {
+    // Merge-safety anchor: pending exec notifications still need their original calls.
+    // Reading the dependencies must not claim mail or inspect a neighboring prompt.
+    pub(super) fn pending_exec_call_ids(&self) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter_map(|input| {
+                let TurnInput::ResponseItem(envelope) = input else {
+                    return None;
+                };
+                match &envelope.item {
+                    ResponseItem::CustomToolCallOutput {
+                        call_id,
+                        name: Some(name),
+                        ..
+                    } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME => Some(call_id.clone()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     // Merge-safety anchor: register and signal under the queue lock. A drain detaches the batch; dropping the request retires its signals without an async cleanup.
     fn bind_sampling(&mut self, sampling: &Arc<SamplingInput>) {
         self.sampling = Arc::downgrade(sampling);
@@ -836,6 +858,42 @@ mod tests {
             *activity_rx.borrow_and_update(),
             InputQueueActivity::Mailbox
         );
+    }
+
+    #[tokio::test]
+    async fn pending_exec_dependency_behind_a_steer_preserves_queue_order() {
+        let queue = InputQueue::new();
+        let state = Mutex::new(TurnState::default());
+        let steer = TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: "first".into(),
+                text_elements: Vec::new(),
+            }],
+            client_id: None,
+            metadata: UserInputMetadata::default(),
+        };
+        let notify = TurnInput::ResponseItem(ResponseItemEnvelope::new(
+            ResponseItem::CustomToolCallOutput {
+                id: None,
+                call_id: "cell-origin".into(),
+                name: Some("exec".into()),
+                output: codex_protocol::models::FunctionCallOutputPayload::from_text(
+                    "later".into(),
+                ),
+                internal_chat_message_metadata_passthrough: None,
+            },
+        ));
+        for item in [&steer, &notify] {
+            queue
+                .extend_pending_input_and_notify_for_turn_state(&state, vec![item.clone()])
+                .await;
+        }
+        assert_eq!(
+            state.lock().await.pending_input.pending_exec_call_ids(),
+            HashSet::from(["cell-origin".to_string()])
+        );
+        let (batch, _) = queue.take_pending_input_for_turn_state(&state).await;
+        assert_eq!(batch, [steer, notify]);
     }
 
     #[tokio::test]

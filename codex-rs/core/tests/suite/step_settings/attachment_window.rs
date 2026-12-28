@@ -146,11 +146,12 @@ async fn expect_failure(
 async fn photo_window_includes_visible_catalog(large: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![seed(100), summary(), sse_completed("unexpected")],
-    )
-    .await;
+    let next = if large {
+        summary()
+    } else {
+        sse_completed("answer")
+    };
+    let responses = mount_sse_sequence(&server, vec![seed(100), next]).await;
     let test = window_test(false).build_with_auto_env(&server).await?;
     let description = "catalog payload ".repeat(if large { 22_000 } else { 1 });
     let thread = test
@@ -214,11 +215,7 @@ async fn oversized_protected_photo_fills_consuming_model_window_once() -> Result
     let server = start_mock_server().await;
     let responses = mount_sse_sequence(
         &server,
-        vec![
-            paused_response("seed", "before-photo"),
-            summary(),
-            sse_completed("unexpected"),
-        ],
+        vec![paused_response("seed", "before-photo"), summary()],
     )
     .await;
     let test = window_test(false).build_with_auto_env(&server).await?;
@@ -292,7 +289,6 @@ async fn mandatory_photo_compaction_reports_one_failure(remote: bool) -> Result<
         vec![
             seed(79_000),
             sse_failed("compact", "insufficient_quota", "quota exhausted"),
-            sse_completed("unexpected"),
         ],
     )
     .await;
@@ -334,11 +330,9 @@ async fn photo_opener_keeps_mail_deferred_across_rollover(stop: bool) -> Result<
         ]),
     )
     .await;
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            seed(79_000),
-            summary(),
+    let mut bodies = vec![seed(79_000), summary()];
+    if !stop {
+        bodies.extend([
             sse(vec![
                 ev_response_created("first"),
                 ev_reasoning_item("reasoning", &["thinking"], &[]),
@@ -348,12 +342,12 @@ async fn photo_opener_keeps_mail_deferred_across_rollover(stop: bool) -> Result<
                 ev_assistant_message("answer", "All done."),
                 ev_completed("last"),
             ]),
-        ],
-    )
-    .await;
+        ]);
+    }
+    let responses = mount_sse_sequence(&server, bodies).await;
     let mut builder = window_test(false);
     if stop {
-        builder = builder.with_pre_build_hook(|home| {
+        builder = builder.with_config(trust_discovered_hooks).with_pre_build_hook(|home| {
             let command = format!(r#"cat > '{}' && printf '%s\n' '{{"continue":false,"stopReason":"stop after compact"}}'"#, home.join("compact-start.json").display());
             let hooks = json!({"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": command}]}]}});
             std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("install stopping compact hook");
@@ -374,11 +368,9 @@ async fn photo_opener_keeps_mail_deferred_across_rollover(stop: bool) -> Result<
             start_options: Default::default(),
         })
         .await?;
-    thread.submit(Op::RealtimeConversationListVoices).await?;
-    wait_for_event(thread, |event| {
-        matches!(event, EventMsg::RealtimeConversationListVoicesResponse(_))
-    })
-    .await;
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
     open_photo(thread).await;
     wait_for_successful_turn(thread).await;
     let requests = responses.requests();

@@ -2044,19 +2044,13 @@ async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Resul
     let server = responses::start_mock_server().await;
     let mut answer = ev_message_item_done("buffered-answer", "original answer");
     answer["item"]["phase"] = json!("final_answer");
-    let responses = responses::mount_sse_sequence(
+    responses::mount_sse_once(
         &server,
-        vec![
-            responses::sse(vec![
-                ev_response_created("original"),
-                answer,
-                ev_completed("original"),
-            ]),
-            responses::sse(vec![
-                ev_response_created("unexpected"),
-                ev_completed("unexpected"),
-            ]),
-        ],
+        responses::sse(vec![
+            ev_response_created("original"),
+            answer,
+            ev_completed("original"),
+        ]),
     )
     .await;
     let gate = Arc::new(BufferedFinal::default());
@@ -2082,7 +2076,10 @@ async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Resul
     assert_hook_refusal(routed).await?;
     assert_boundary_stop(&test, Some("original answer")).await?;
     test.codex.shutdown_and_wait().await?;
-    assert_eq!(responses.requests().len(), 1);
+    assert_eq!(
+        responses::received_responses_requests(&server).await.len(),
+        1
+    );
     Ok(())
 }
 
