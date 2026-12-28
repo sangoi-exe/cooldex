@@ -166,7 +166,7 @@ Settings: same as window 1
 04:compaction:encrypted=true; chars=24; hash=68820eb5ac69d541
 05:message/developer:
     <post_compact_recovery>
-    {"compaction_window_id":"<UUID 1>","boundary_item_id":"cmp_<UUID 2>","directive":"Continue unfinished wo...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=93354a1d500ad1ea]
+    {"compaction_window_id":"<UUID 1>","boundary_item_id":"cmp_<UUID 2>","runtime_boundary":{"messages_befor...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=af7ecfeb89779ae7]
     </post_compact_recovery>
 06:message/user:
     <codex_internal_context source="continuation_note">
@@ -395,7 +395,7 @@ Settings: same as window 1
 04:compaction:encrypted=true; chars=24; hash=68820eb5ac69d541
 05:message/developer:
     <post_compact_recovery>
-    {"compaction_window_id":"<UUID 3>","boundary_item_id":"cmp_<UUID 4>","directive":"Continue unfinished wo...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=059ca31fad360bbe]
+    {"compaction_window_id":"<UUID 3>","boundary_item_id":"cmp_<UUID 4>","runtime_boundary":{"messages_befor...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=57b306671404527b]
     </post_compact_recovery>
 06:message/user:
     <codex_internal_context source="continuation_note">
@@ -627,7 +627,7 @@ Settings: same as window 1
 04:compaction:encrypted=true; chars=24; hash=68820eb5ac69d541
 05:message/developer:
     <post_compact_recovery>
-    {"compaction_window_id":"<UUID 5>","boundary_item_id":"cmp_<UUID 6>","directive":"Continue unfinished wo...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=3ebef186592d39fa]
+    {"compaction_window_id":"<UUID 5>","boundary_item_id":"cmp_<UUID 6>","runtime_boundary":{"messages_befor...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=9b463d88e2c6df57]
     </post_compact_recovery>
 06:message/user:
     <codex_internal_context source="continuation_note">

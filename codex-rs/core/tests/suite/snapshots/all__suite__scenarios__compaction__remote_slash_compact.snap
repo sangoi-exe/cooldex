@@ -259,7 +259,7 @@ Settings: same as window 1
 06:compaction:encrypted=true; chars=31; hash=8255caf138edede8
 07:message/developer:
     <post_compact_recovery>
-    {"compaction_window_id":"<UUID 1>","boundary_item_id":"cmp_<UUID 2>","directive":"Continue unfinished wo...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=93354a1d500ad1ea]
+    {"compaction_window_id":"<UUID 1>","boundary_item_id":"cmp_<UUID 2>","runtime_boundary":{"messages_befor...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=af7ecfeb89779ae7]
     </post_compact_recovery>
 08:message/user:
     <codex_internal_context source="continuation_note">

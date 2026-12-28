@@ -294,7 +294,7 @@ Settings: same as window 1
     The user is planning a release.
 08:message/developer:
     <post_compact_recovery>
-    {"compaction_window_id":"<UUID 1>","boundary_item_id":"msg_<UUID 2>","directive":"Continue unfinished wo...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=d445cb2f7b893e91]
+    {"compaction_window_id":"<UUID 1>","boundary_item_id":"msg_<UUID 2>","runtime_boundary":{"messages_befor...,"mid_turn_continuation":"continue_unfinished_work"}} [hash=edf3674620a0eae2]
     </post_compact_recovery>
 09:message/user:
     <codex_internal_context source="continuation_note">
