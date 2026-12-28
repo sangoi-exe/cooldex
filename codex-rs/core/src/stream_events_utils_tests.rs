@@ -23,6 +23,9 @@ use codex_extension_api::TurnItemContributor;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::ResponseItemId;
+use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
+use codex_protocol::dynamic_tools::DynamicToolResponse;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::memory_citation::MemoryCitation;
@@ -439,25 +442,85 @@ async fn direct_user_input_marks_only_successful_answers() {
         "header": "Choice", "question": "Pick one", "id": "choice",
         "options": [{"label":"A","description":"First"},{"label":"B","description":"Second"}]
     }]});
-    let pending = handle_output_item_done(&mut ctx, request("valid", args), None)
+    for (call_id, key, values, submitted) in [
+        ("answered", Some("choice"), vec!["my answer".into()], true),
+        ("unanswered", Some("choice"), Vec::new(), true),
+        ("empty", None, Vec::new(), false),
+        ("unrelated", Some("unknown"), vec!["other".into()], false),
+    ] {
+        let pending = handle_output_item_done(&mut ctx, request(call_id, args.clone()), None)
+            .await
+            .unwrap()
+            .tool_future
+            .unwrap();
+        let answer = async {
+            loop {
+                if let EventMsg::RequestUserInput(event) = events.recv().await.unwrap().msg {
+                    session
+                        .notify_user_input_response(
+                            &event.turn_id,
+                            RequestUserInputResponse {
+                                answers: key
+                                    .map(|id| {
+                                        (id.into(), RequestUserInputAnswer { answers: values })
+                                    })
+                                    .into_iter()
+                                    .collect(),
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            }
+        };
+        let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(pending, answer)
+        })
+        .await
+        .expect("answer should complete");
+        let output = output.unwrap();
+        assert_eq!(output.human_answer, submitted, "{call_id}");
+        assert!(
+            matches!(output.envelope.item, ResponseItem::FunctionCallOutput { output, .. } if output.success == Some(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn dynamic_request_user_input_success_is_not_a_human_answer() {
+    let (session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+            name: "request_user_input".into(),
+            description: "Machine response".into(),
+            input_schema: json!({"type": "object"}),
+            defer_loading: false,
+        })],
+        |config| config.experimental_request_user_input_enabled = false,
+    )
+    .await;
+    *session.active_turn.lock().await = crate::session::tests::active_turn_for_tests();
+    let mut ctx = output_context(Arc::clone(&session), turn).await;
+    let call = serde_json::from_value(json!({
+        "type": "function_call", "call_id": "dynamic", "name": "request_user_input", "arguments": "{}",
+    }))
+    .unwrap();
+    let pending = handle_output_item_done(&mut ctx, call, None)
         .await
         .unwrap()
         .tool_future
         .unwrap();
-    let answer = async {
+    let respond = async {
         loop {
-            if let EventMsg::RequestUserInput(event) = events.recv().await.unwrap().msg {
+            if let EventMsg::ItemStarted(event) = events.recv().await.unwrap().msg
+                && let TurnItem::DynamicToolCall(item) = event.item
+            {
                 session
-                    .notify_user_input_response(
-                        &event.turn_id,
-                        RequestUserInputResponse {
-                            answers: [(
-                                "choice".into(),
-                                RequestUserInputAnswer {
-                                    answers: vec!["my answer".into()],
-                                },
-                            )]
-                            .into(),
+                    .notify_dynamic_tool_response(
+                        &item.id,
+                        DynamicToolResponse {
+                            content_items: Vec::new(),
+                            success: true,
                         },
                     )
                     .await;
@@ -466,11 +529,15 @@ async fn direct_user_input_marks_only_successful_answers() {
         }
     };
     let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(pending, answer)
+        tokio::join!(pending, respond)
     })
     .await
-    .expect("answer should complete");
-    assert!(output.unwrap().human_answer);
+    .expect("dynamic response should complete");
+    let output = output.unwrap();
+    assert!(!output.human_answer);
+    assert!(
+        matches!(output.envelope.item, ResponseItem::FunctionCallOutput { output, .. } if output.success == Some(true))
+    );
 }
 
 #[tokio::test]

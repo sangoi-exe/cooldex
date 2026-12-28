@@ -63,6 +63,16 @@ pub use codex_tools::ToolExposure;
 /// Implementers provide the shared `ToolExecutor` behavior plus optional
 /// core-owned metadata for hooks, telemetry, tool search, and argument diffs.
 pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
+    // Merge-safety anchor: only the native question runtime can attest to a submitted answer.
+    // An external tool may legitimately use the same name and return a successful result.
+    fn handle_with_submission<'a>(
+        &'a self,
+        invocation: ToolInvocation,
+        _human_answer: &'a mut bool,
+    ) -> codex_tools::ToolExecutorFuture<'a> {
+        self.handle(invocation)
+    }
+
     /// The handler observes its cancellation token and must finish before dispatch is aborted.
     fn finishes_on_cancellation(&self) -> bool {
         false
@@ -307,6 +317,7 @@ pub(crate) trait ToolArgumentDiffConsumer: Send {
 }
 
 pub(crate) struct AnyToolResult {
+    pub(crate) human_answer: bool,
     pub(crate) call_id: String,
     pub(crate) payload: ToolPayload,
     pub(crate) result: Box<dyn ToolOutput>,
@@ -314,6 +325,17 @@ pub(crate) struct AnyToolResult {
 }
 
 impl AnyToolResult {
+    fn with_post_tool_use_feedback(self, feedback: String) -> Self {
+        Self {
+            human_answer: false,
+            result: Box::new(PostToolUseFeedbackOutput {
+                original: self.result,
+                model_visible: FunctionToolOutput::from_text(feedback, /*success*/ None),
+            }),
+            ..self
+        }
+    }
+
     pub(crate) fn into_response(self) -> ResponseItemEnvelope {
         let Self {
             call_id,
@@ -993,13 +1015,7 @@ impl ToolRegistry {
                         return Err(err);
                     }
                     if let Some(feedback_message) = outcome.feedback_message {
-                        result.result = Box::new(PostToolUseFeedbackOutput {
-                            original: result.result,
-                            model_visible: FunctionToolOutput::from_text(
-                                feedback_message,
-                                /*success*/ None,
-                            ),
-                        });
+                        result = result.with_post_tool_use_feedback(feedback_message);
                     }
                 }
                 tool.on_tool_result_accepted(&invocation, result.result.as_ref());
@@ -1039,10 +1055,14 @@ async fn handle_any_tool(
 ) -> Result<AnyToolResult, FunctionCallError> {
     let call_id = invocation.call_id.clone();
     let payload = invocation.payload.clone();
-    let output = tool.handle(invocation.clone()).await?;
+    let mut human_answer = false;
+    let output = tool
+        .handle_with_submission(invocation.clone(), &mut human_answer)
+        .await?;
     let post_tool_use_payload =
         CoreToolRuntime::post_tool_use_payload(tool, &invocation, output.as_ref());
     let result = AnyToolResult {
+        human_answer,
         call_id,
         payload,
         result: output,

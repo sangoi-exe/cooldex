@@ -675,6 +675,7 @@ fn post_tool_use_feedback_output_preserves_fallback_token_limit_override(
     expected_token_limit: usize,
 ) {
     let result = AnyToolResult {
+        human_answer: false,
         call_id: "call-1".to_string(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
@@ -717,8 +718,34 @@ fn post_tool_use_feedback_output_preserves_fallback_token_limit_override(
 }
 
 #[test]
+fn post_tool_use_feedback_replaces_the_human_submission() {
+    let answer = AnyToolResult {
+        human_answer: true,
+        call_id: "question".into(),
+        payload: ToolPayload::Function {
+            arguments: "{}".into(),
+        },
+        result: Box::new(FunctionToolOutput::from_text("answer".into(), Some(true))),
+        post_tool_use_payload: None,
+    };
+    let replaced = answer.with_post_tool_use_feedback("hook feedback".into());
+    assert!(!replaced.human_answer);
+    assert_eq!(
+        replaced.into_response(),
+        ResponseItemEnvelope::new(
+            ResponseInputItem::FunctionCallOutput {
+                call_id: "question".into(),
+                output: FunctionCallOutputPayload::from_text("hook feedback".into()),
+            }
+            .into()
+        )
+    );
+}
+
+#[test]
 fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
     let result = AnyToolResult {
+        human_answer: false,
         call_id: "call-1".to_string(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
@@ -749,6 +776,7 @@ fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
     );
 
     let result = AnyToolResult {
+        human_answer: false,
         call_id: "call-1".to_string(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
@@ -795,6 +823,7 @@ fn post_tool_use_feedback_forwards_consuming_code_mode_result_through_boxes() {
     }
 
     let result = AnyToolResult {
+        human_answer: false,
         call_id: "call-1".to_string(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),

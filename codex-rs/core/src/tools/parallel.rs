@@ -17,6 +17,7 @@ use crate::function_tool::FunctionCallError;
 use crate::function_tool::OrCancelToolExt;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::stream_events_utils::InFlightOutput;
 use crate::tools::call_trace;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
@@ -110,7 +111,7 @@ impl ToolCallRuntime {
         call: ToolCall,
         source: ToolCallSource,
         cancellation_token: CancellationToken,
-    ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
+    ) -> impl std::future::Future<Output = Result<InFlightOutput, CodexErr>> {
         let error_call = call.clone();
         let recorder = self.session.services.executed_tool_calls.clone();
         let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
@@ -127,19 +128,21 @@ impl ToolCallRuntime {
             let result = future.await;
             let mut recorded_call =
                 recorded_call.filter(|(_, recording)| recording.strong_count() > 0);
-            let mut response = match result {
+            let (mut response, human_answer) = match result {
                 Ok(result) => {
                     if let Some((call, _)) = recorded_call.as_mut()
                         && let Some(metadata) = result.result.tool_result_metadata()
                     {
                         call.set_tool_result_metadata(ToolResultMetadata::new(metadata));
                     }
-                    result.into_response()
+                    let human_answer = result.human_answer;
+                    (result.into_response(), human_answer)
                 }
                 Err(FunctionCallError::Fatal(message)) => return Err(CodexErr::Fatal(message)),
-                Err(other) => {
-                    ResponseItemEnvelope::new(Self::failure_response(error_call, other).into())
-                }
+                Err(other) => (
+                    ResponseItemEnvelope::new(Self::failure_response(error_call, other).into()),
+                    false,
+                ),
             };
             if let Some(text) = call_state.delivered_assistant_message.get() {
                 response
@@ -148,7 +151,10 @@ impl ToolCallRuntime {
                     .delivered_assistant_message = Some(text.clone());
             }
             recorder.attach_direct_call_to_output(&mut response.item, recorded_call);
-            Ok(response)
+            Ok(InFlightOutput {
+                envelope: response,
+                human_answer,
+            })
         }
     }
 
@@ -483,6 +489,7 @@ impl ToolCallRuntime {
 
     pub(crate) fn aborted_response(call: &ToolCall, elapsed_secs: Option<f32>) -> AnyToolResult {
         AnyToolResult {
+            human_answer: false,
             call_id: call.call_id.clone(),
             payload: call.payload.clone(),
             result: Box::new(Self::aborted_output(call, elapsed_secs)),
@@ -1060,8 +1067,9 @@ mod tests {
         };
         assert_eq!(
             ResponseItemEnvelope::new(expected_response.into()),
-            response
+            response.envelope
         );
+        assert!(!response.human_answer);
 
         let actual = records
             .lock()

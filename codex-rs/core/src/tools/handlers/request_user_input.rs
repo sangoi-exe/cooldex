@@ -38,7 +38,7 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     where
         ToolInvocation: 'a,
     {
-        Box::pin(self.handle_call(invocation))
+        Box::pin(self.handle_call(invocation, None))
     }
 }
 
@@ -46,6 +46,7 @@ impl RequestUserInputHandler {
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
+        human_answer: Option<&mut bool>,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let ToolInvocation {
             session,
@@ -145,6 +146,13 @@ impl RequestUserInputHandler {
             }
         }
 
+        // Merge-safety anchor: Proceed may leave every answer blank, but still submits requested keys.
+        // Client failure and expiry can instead supply an empty map.
+        if let Some(human_answer) = human_answer {
+            *human_answer = questions
+                .iter()
+                .any(|question| response.answers.contains_key(&question.id));
+        }
         Ok(boxed_tool_output(FunctionToolOutput::from_text(
             content,
             /*success*/ Some(true),
@@ -153,6 +161,14 @@ impl RequestUserInputHandler {
 }
 
 impl CoreToolRuntime for RequestUserInputHandler {
+    fn handle_with_submission<'a>(
+        &'a self,
+        invocation: ToolInvocation,
+        human_answer: &'a mut bool,
+    ) -> codex_tools::ToolExecutorFuture<'a> {
+        Box::pin(self.handle_call(invocation, Some(human_answer)))
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }

@@ -1,9 +1,11 @@
+use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ServerRequestResolvedNotification;
@@ -17,6 +19,7 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
 use codex_protocol::openai_models::ReasoningEffort;
 use core_test_support::responses;
+use serde_json::Value;
 use serde_json::json;
 use tokio::time::timeout;
 
@@ -45,8 +48,10 @@ fn create_request_user_input_sse_response(call_id: &str) -> anyhow::Result<Strin
     ]))
 }
 
+#[test_case::test_case(false; "submitted")]
+#[test_case::test_case(true; "client error")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn request_user_input_default_mode_forwards_non_blocking() -> Result<()> {
+async fn request_user_input_default_mode_forwards_non_blocking(client_error: bool) -> Result<()> {
     let codex_home = tempfile::TempDir::new()?;
     let responses = vec![
         create_request_user_input_sse_response("call1")?,
@@ -115,15 +120,22 @@ async fn request_user_input_default_mode_forwards_non_blocking() -> Result<()> {
     assert_eq!(params.auto_resolution_ms, None);
     let resolved_request_id = request_id.clone();
 
-    mcp.send_response(
-        request_id,
-        serde_json::json!({
-            "answers": {
-                "confirm_path": { "answers": ["yes"] }
-            }
-        }),
-    )
-    .await?;
+    let expected = if client_error {
+        mcp.send_error(
+            request_id,
+            JSONRPCErrorError {
+                code: -32_000,
+                message: "no reply available".to_string(),
+                data: None,
+            },
+        )
+        .await?;
+        json!({"answers": {}})
+    } else {
+        let response = json!({"answers": {"confirm_path": {"answers": ["yes"]}}});
+        mcp.send_response(request_id, response.clone()).await?;
+        response
+    };
     let mut saw_resolved = false;
     loop {
         let message = timeout(DEFAULT_READ_TIMEOUT, mcp.read_next_message()).await??;
@@ -150,5 +162,24 @@ async fn request_user_input_default_mode_forwards_non_blocking() -> Result<()> {
         }
     }
 
+    let requests = server
+        .received_requests()
+        .await
+        .context("recorded requests")?;
+    let body = requests
+        .iter()
+        .rfind(|request| request.url.path().ends_with("/responses"))
+        .context("request after question resolution")?
+        .body_json::<Value>()?;
+    let result = body["input"]
+        .as_array()
+        .context("model input")?
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "call1")
+        .context("question result")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(result["output"].as_str().context("answer JSON")?)?,
+        expected
+    );
     Ok(())
 }

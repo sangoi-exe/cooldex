@@ -18,7 +18,6 @@ use crate::tools::code_mode::is_exec_tool_name;
 use crate::tools::context::RecordedExec;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::router::ToolCall;
 use codex_memories_read::citations::parse_memory_citation;
@@ -371,23 +370,15 @@ pub(crate) async fn handle_output_item_done(
                 ToolCallSource::DirectExec(exec) => exec.item.id().cloned(),
                 _ => None,
             };
-            let asks_user = call.tool_name.is_default_namespace()
-                && call.tool_name.name == REQUEST_USER_INPUT_TOOL_NAME
-                && matches!(call.payload, ToolPayload::Function { .. });
-            let finish = move |mut envelope: ResponseItemEnvelope| {
+            let finish = move |mut output: InFlightOutput| {
                 if let Some(id) = exec_source_item_id {
-                    envelope
+                    output
+                        .envelope
                         .metadata
                         .get_or_insert_default()
                         .exec_source_item_id = Some(id);
                 }
-                // Merge-safety anchor: only the actual successful answer is live input, not a denial, abort or hook replacement.
-                let human_answer = asks_user
-                    && matches!(&envelope.item, ResponseItem::FunctionCallOutput { output, .. } if output.success == Some(true));
-                InFlightOutput {
-                    envelope,
-                    human_answer,
-                }
+                output
             };
             let cancellation_token = ctx.cancellation_token.child_token();
             let runtime = ctx.tool_runtime.clone();
@@ -399,7 +390,10 @@ pub(crate) async fn handle_output_item_done(
                         // The call is already in history; resume needs its output even if we never dispatch.
                         let output =
                             ToolCallRuntime::aborted_response(&call, /*elapsed_secs*/ None);
-                        return Ok(finish(output.into_response()));
+                        return Ok(finish(InFlightOutput {
+                            envelope: output.into_response(),
+                            human_answer: false,
+                        }));
                     }
                     runtime
                         .handle_tool_call(call, source, cancellation_token)
