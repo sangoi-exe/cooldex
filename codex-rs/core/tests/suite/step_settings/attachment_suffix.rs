@@ -271,20 +271,32 @@ impl<'call> ToolExecutor<ToolCall<'call>> for NotificationGate {
     }
 }
 
-#[test_case(true; "queued_at_soft_limit")]
-#[test_case(false; "recorded_at_hard_limit")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotificationTiming {
+    Queued,
+    Recorded,
+    AfterReplacement,
+}
+
+#[test_case(NotificationTiming::Queued; "queued_at_soft_limit")]
+#[test_case(NotificationTiming::Recorded; "recorded_at_hard_limit")]
+#[test_case(NotificationTiming::AfterReplacement; "emitted_after_replacement")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_exec_notification_keeps_its_call_across_photo_compaction(
-    queued: bool,
+    timing: NotificationTiming,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     const CALL: &str = "background-exec";
     const RESULT: &str = "delayed inspection result";
     let server = start_mock_server().await;
     let handoff = mount_suffix_handoff(&server).await;
-    // A's soft threshold is 187,200. Below it, the next drain must record the
-    // notification and large steer before the 197,600-token hard check fires.
-    let pause_usage = if queued { 190_000 } else { 180_000 };
+    // A rolls over after an interrupted attempt at 187,200 tokens. At 197,600
+    // it must compact before the first photo request even reaches its hook.
+    let pause_usage = match timing {
+        NotificationTiming::Recorded => 180_000,
+        NotificationTiming::Queued => 190_000,
+        NotificationTiming::AfterReplacement => 198_500,
+    };
     let responses = mount_sse_sequence(
         &server,
         vec![
@@ -376,6 +388,12 @@ notify("delayed " + "inspection result");"#,
     );
     let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
     assert_eq!(pre[0]["model"], MODEL_A);
+    if timing == NotificationTiming::AfterReplacement {
+        let sent = responses.requests();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[2].body_contains_text(SUMMARY_PROMPT));
+        assert_eq!(handoff.requests().len(), 1);
+    }
     release.notify_one();
     assert_eq!(
         thread
@@ -383,9 +401,14 @@ notify("delayed " + "inspection result");"#,
             .await,
         InputWaitOutcome::Steered
     );
+    let recorded_before_replacement = timing == NotificationTiming::Recorded;
     let text = format!(
         "Inspect the remaining material: {}",
-        "x".repeat(if queued { 1 } else { 90_000 })
+        "x".repeat(if recorded_before_replacement {
+            90_000
+        } else {
+            1
+        })
     );
     let request = TurnInputRequest::user_input(vec![UserInput::Text {
         text: text.clone(),
@@ -416,8 +439,11 @@ notify("delayed " + "inspection result");"#,
     assert_eq!(calls[0]["call_id"], CALL);
     let input = receiving.input();
     let replies = receiving.inputs_of_type("custom_tool_call_output");
-    assert_eq!(replies.len(), if queued { 2 } else { 1 });
-    if queued {
+    assert_eq!(
+        replies.len(),
+        if recorded_before_replacement { 1 } else { 2 }
+    );
+    if !recorded_before_replacement {
         let yielded = before_photo.inputs_of_type("custom_tool_call_output");
         assert_eq!(&replies[..1], yielded.as_slice());
         assert!(input[..input.len() - suffix.len()].contains(&replies[0]));
@@ -481,7 +507,7 @@ notify("delayed " + "inspection result");"#,
             _ => None,
         })
         .expect("installed replacement");
-    assert_eq!(installed < recorded, queued);
-    assert_eq!(replacement.contains(original), !queued);
+    assert_eq!(recorded < installed, recorded_before_replacement);
+    assert_eq!(replacement.contains(original), recorded_before_replacement);
     Ok(())
 }
