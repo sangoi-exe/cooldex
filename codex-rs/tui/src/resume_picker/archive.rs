@@ -171,7 +171,7 @@ impl PickerState {
 
         match result {
             Ok((target, receipt)) => {
-                // Restoring also proves the prior lifetime ended, even when another client archived it.
+                // Merge-safety anchor: restoring also ends the prior lifetime when another client archived it.
                 self.archived.insert((receipt.backend, receipt.thread));
                 self.restored = Some(receipt);
                 Some(SessionSelection::Resume(target))

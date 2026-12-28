@@ -759,6 +759,7 @@ impl AppServerRequestHandle {
 }
 
 impl AppServerClient {
+    // Merge-safety anchor: request views share the receiving connection’s archive order, not a new counter.
     pub fn archive_order(&self) -> Option<Arc<ArchiveOrder>> {
         match self {
             Self::InProcess(client) => Some(Arc::clone(&client.archive_order)),

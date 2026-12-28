@@ -17,6 +17,7 @@ impl App {
         event: AppServerSessionEvent,
     ) {
         if displayed_owner != event.backend_id {
+            // Merge-safety anchor: the connection has already accounted for archives, even on this parked backend.
             // A parked voice session still needs its own notifications.
             if event.backend_id == app_server.backend_id()
                 && let AppServerEvent::ServerNotification(notification) = &event.event

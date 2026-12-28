@@ -332,6 +332,7 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
     );
 }
 
+// Merge-safety anchor: distinguish deferred origin capture from looking up the latest call by provider ID.
 #[tokio::test]
 async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
     let (session, turn) = make_session_and_context().await;

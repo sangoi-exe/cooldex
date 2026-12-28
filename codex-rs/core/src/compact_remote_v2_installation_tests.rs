@@ -358,6 +358,7 @@ async fn rejected_candidate_clears_progress_without_starting_an_item() {
     server.shutdown().await;
 }
 
+// Merge-safety anchor: a copied opaque suffix is not evidence of the prepared checkpoint's producer.
 #[tokio::test]
 async fn prepared_prefix_stamps_only_its_own_checkpoint_before_live_opaque_input() {
     let (sess, mut turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;

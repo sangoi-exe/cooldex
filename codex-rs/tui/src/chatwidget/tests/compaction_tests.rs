@@ -135,6 +135,7 @@ async fn manual_compaction_shows_status_before_backend_events() {
         "Compacting context"
     );
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
+    // Merge-safety anchor: a refused manual compact has no later turn event to clear its status.
     chat.cancel_unsent_manual_start(&Op::Compact);
     assert!(!chat.is_user_turn_pending_or_running());
     assert!(!chat.bottom_pane.status_indicator_visible());

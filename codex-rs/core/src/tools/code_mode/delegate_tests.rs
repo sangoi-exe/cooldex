@@ -293,6 +293,7 @@ impl SessionTask for ReceivingTask {
     }
 }
 
+// Merge-safety anchor: cancellation of one callback cannot retire a gate still needed by the same live cell.
 #[tokio::test]
 async fn cancelled_callbacks_preserve_sibling_and_independent_notifications() {
     let (session, turn, _events) = make_session_and_context_with_rx().await;

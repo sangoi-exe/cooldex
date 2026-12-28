@@ -18,6 +18,7 @@ pub(crate) struct ModelInstructions {
 }
 
 impl ModelInstructions {
+    // Merge-safety anchor: the Complete installer recognizes this typed Lite delta, not instruction text.
     pub(crate) const KIND: &str = "model.instructions";
 }
 

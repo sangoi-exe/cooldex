@@ -703,6 +703,7 @@ impl ExecutedToolCalls {
     }
 }
 
+// Merge-safety anchor: a recorded direct exec is still the outer wrapper, not a nested tool invocation.
 fn is_code_mode_wrapper(call: &ToolCall, source: &ToolCallSource, tool_mode: ToolMode) -> bool {
     matches!(
         source,

@@ -103,6 +103,7 @@ impl ToolCallRuntime {
             .create_diff_consumer(tool_name)
     }
 
+    // Merge-safety anchor: keep the original stream source across deferred dispatch and input rewrites.
     #[instrument(level = "trace", skip_all)]
     pub(crate) fn handle_tool_call(
         self,
