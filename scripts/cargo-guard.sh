@@ -92,7 +92,7 @@ Runs Cargo with deterministic guardrails for build-like commands:
   - runs from ./codex-rs by default
   - preserves the caller cwd when `--manifest-path` is supplied so Cargo resolves that manifest/config context truthfully
   - derives the effective `target_directory` and `build_directory` from `cargo metadata` under the same Cargo cwd/config context as the guarded build
-  - selects guarded Cargo build parallelism from the active resource profile and live WSL/Linux CPU, memory, and disk signals
+  - selects guarded Cargo build parallelism from the active resource profile and live WSL/Linux CPU and disk signals; available memory is telemetry only
   - rejects Cargo build-job `-j/--jobs`, `--config build.jobs=...`, and nextest `--build-jobs` values above the selected build cap
   - treats `cargo nextest run -j/--jobs/--test-threads` as runtime test-thread controls capped by the active resource profile
   - rejects path-style `--config` and include-based `--config` job-cap bypasses
@@ -321,8 +321,6 @@ key_map = {
     "cargo_jobs_hard_max": "CARGO_GUARD_JOBS_HARD_MAX",
     "cargo_jobs_cpu_pct": "CARGO_GUARD_JOBS_CPU_PCT",
     "cargo_jobs_cpu_reserve": "CARGO_GUARD_JOBS_CPU_RESERVE",
-    "cargo_jobs_mem_per_job_mib": "CARGO_GUARD_JOBS_MEM_PER_JOB_MIB",
-    "cargo_jobs_mem_reserve_mib": "CARGO_GUARD_JOBS_MEM_RESERVE_MIB",
     "cargo_jobs_low_disk_max": "CARGO_GUARD_LOW_DISK_JOBS_MAX",
 }
 allowed_keys = set(key_map) | {"monitor"}
@@ -459,9 +457,7 @@ compute_job_contract_digest() {
         "${JOBS_HARD_MAX}" \
         "${JOBS_LOW_DISK_MAX}" \
         "${JOBS_CPU_PCT}" \
-        "${JOBS_CPU_RESERVE}" \
-        "${JOBS_MEM_PER_JOB_MIB}" \
-        "${JOBS_MEM_RESERVE_MIB}" <<'PY'
+        "${JOBS_CPU_RESERVE}" <<'PY'
 import hashlib
 import json
 import sys
@@ -477,8 +473,6 @@ payload = {
     "jobs_low_disk_max": int(sys.argv[7]),
     "jobs_cpu_pct": int(sys.argv[8]),
     "jobs_cpu_reserve": int(sys.argv[9]),
-    "jobs_mem_per_job_mib": int(sys.argv[10]),
-    "jobs_mem_reserve_mib": int(sys.argv[11]),
 }
 print(
     hashlib.sha256(
@@ -734,16 +728,13 @@ read_cpu_count() {
 read_mem_available_mib() {
     local meminfo_path="${CARGO_GUARD_MEMINFO_PATH:-/proc/meminfo}"
     local mem_kib
-    if [[ ! -f "${meminfo_path}" ]]; then
-        log error "meminfo path does not exist: ${meminfo_path}"
-        exit 2
+    if [[ -f "${meminfo_path}" ]] &&
+        mem_kib="$(awk '$1 == "MemAvailable:" && NF == 3 && $3 == "kB" { print $2; exit }' "${meminfo_path}" 2>/dev/null)" &&
+        [[ "${mem_kib}" =~ ^[0-9]{1,18}$ ]]; then
+        printf '%s\n' $((10#${mem_kib} / 1024))
+    else
+        printf 'n/a\n'
     fi
-    mem_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "${meminfo_path}")"
-    if ! [[ "${mem_kib}" =~ ^[0-9]+$ ]]; then
-        log error "MemAvailable must be present as an integer in ${meminfo_path}"
-        exit 2
-    fi
-    printf '%s\n' $((mem_kib / 1024))
 }
 
 low_disk_jobs_active() {
@@ -787,13 +778,11 @@ select_cargo_build_jobs() {
         fi
     fi
 
-    local selected_cap cpu_count cpu_scaled cpu_cap mem_available_mib usable_mem_mib memory_cap
+    local selected_cap cpu_count cpu_scaled cpu_cap
     if [[ "${mode}" == "fixed" ]]; then
         selected_cap="${profile_cap}"
         cpu_count="n/a"
         cpu_cap="n/a"
-        mem_available_mib="n/a"
-        memory_cap="n/a"
     elif [[ "${mode}" == "auto" ]]; then
         cpu_count="$(read_cpu_count)"
         cpu_scaled=$((cpu_count * JOBS_CPU_PCT / 100))
@@ -801,17 +790,7 @@ select_cargo_build_jobs() {
         if (( cpu_cap < 1 )); then
             cpu_cap=1
         fi
-        mem_available_mib="$(read_mem_available_mib)"
-        usable_mem_mib=$((mem_available_mib - JOBS_MEM_RESERVE_MIB))
-        if (( usable_mem_mib <= 0 )); then
-            memory_cap=0
-        else
-            memory_cap=$((usable_mem_mib / JOBS_MEM_PER_JOB_MIB))
-        fi
         selected_cap="${cpu_cap}"
-        if (( memory_cap < selected_cap )); then
-            selected_cap="${memory_cap}"
-        fi
         if (( profile_cap < selected_cap )); then
             selected_cap="${profile_cap}"
         fi
@@ -833,8 +812,7 @@ select_cargo_build_jobs() {
     fi
     selected_cpu_count="${cpu_count}"
     selected_cpu_cap="${cpu_cap}"
-    selected_mem_available_mib="${mem_available_mib}"
-    selected_memory_cap="${memory_cap}"
+    selected_mem_available_mib="$(read_mem_available_mib)"
     selected_nextest_test_threads=""
     selected_libtest_test_threads=""
 
@@ -1152,7 +1130,7 @@ def safe_field(value: object, *, limit: int | None = None) -> str:
 def pressure_avg10(path: str) -> str:
     try:
         line = Path(path).read_text(encoding="utf-8").splitlines()[0]
-    except (OSError, IndexError):
+    except (OSError, UnicodeError, IndexError):
         return ""
     match = re.search(r"avg10=([0-9.]+)", line)
     return match.group(1) if match else ""
@@ -1164,8 +1142,10 @@ def meminfo() -> tuple[str, str]:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             key, _, rest = line.partition(":")
             if key in values:
-                values[key] = rest.strip().split()[0]
-    except OSError:
+                fields = rest.split()
+                if len(fields) == 2 and fields[0].isascii() and fields[0].isdigit() and fields[1] == "kB":
+                    values[key] = fields[0]
+    except (OSError, UnicodeError):
         pass
     return values["MemAvailable"], values["SwapFree"]
 
@@ -2203,8 +2183,6 @@ JOBS_MAX="${CARGO_GUARD_JOBS_MAX:-${DEFAULT_CARGO_BUILD_JOBS}}"
 JOBS_HARD_MAX="${CARGO_GUARD_JOBS_HARD_MAX:-${JOBS_MAX}}"
 JOBS_CPU_PCT="${CARGO_GUARD_JOBS_CPU_PCT:-100}"
 JOBS_CPU_RESERVE="${CARGO_GUARD_JOBS_CPU_RESERVE:-0}"
-JOBS_MEM_PER_JOB_MIB="${CARGO_GUARD_JOBS_MEM_PER_JOB_MIB:-1}"
-JOBS_MEM_RESERVE_MIB="${CARGO_GUARD_JOBS_MEM_RESERVE_MIB:-0}"
 JOBS_LOW_DISK_MAX="${CARGO_GUARD_LOW_DISK_JOBS_MAX:-${JOBS_MAX}}"
 GUARD_METRICS_PATH="${CARGO_GUARD_METRICS_PATH:-}"
 GUARD_COMMAND_FINGERPRINT="${CARGO_GUARD_COMMAND_FINGERPRINT:-}"
@@ -2249,8 +2227,6 @@ require_positive_int "${JOBS_MAX}" "CARGO_GUARD_JOBS_MAX"
 require_positive_int "${JOBS_HARD_MAX}" "CARGO_GUARD_JOBS_HARD_MAX"
 require_positive_int "${JOBS_CPU_PCT}" "CARGO_GUARD_JOBS_CPU_PCT"
 require_nonnegative_int "${JOBS_CPU_RESERVE}" "CARGO_GUARD_JOBS_CPU_RESERVE"
-require_positive_int "${JOBS_MEM_PER_JOB_MIB}" "CARGO_GUARD_JOBS_MEM_PER_JOB_MIB"
-require_nonnegative_int "${JOBS_MEM_RESERVE_MIB}" "CARGO_GUARD_JOBS_MEM_RESERVE_MIB"
 require_positive_int "${JOBS_LOW_DISK_MAX}" "CARGO_GUARD_LOW_DISK_JOBS_MAX"
 if (( JOBS_MIN > JOBS_MAX )); then
     log error "CARGO_GUARD_JOBS_MIN must not exceed CARGO_GUARD_JOBS_MAX"
@@ -2610,7 +2586,7 @@ resolved_cargo_build_jobs="${selected_cargo_build_jobs}"
 
 log info "jobs-mode: ${JOBS_MODE}"
 log info "cargo-build-jobs: selected=${selected_cargo_build_jobs} cap=${selected_cargo_jobs_cap} min=${JOBS_MIN} max=${JOBS_MAX} hard-max=${JOBS_HARD_MAX} default=${JOBS_DEFAULT} source=${selected_cargo_build_jobs_source} low-disk-clamp=${low_disk_clamp}"
-log info "job-inputs: nproc=${selected_cpu_count} cpu-cap=${selected_cpu_cap} mem-available-mib=${selected_mem_available_mib} memory-cap=${selected_memory_cap}"
+log info "job-inputs: nproc=${selected_cpu_count} cpu-cap=${selected_cpu_cap} mem-available-mib=${selected_mem_available_mib}"
 resolved_rust_min_stack=""
 if [[ -n "${test_command}" ]]; then
     resolved_rust_min_stack="${RUST_MIN_STACK:-${DEFAULT_TEST_RUST_MIN_STACK}}"

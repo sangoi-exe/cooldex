@@ -23,7 +23,7 @@ dir = ".sangoi/validation"
 [windows_runtime]
 cache_root = 'F:\.cache'
 workflow_namespace = "cw"
-minimum_free_disk_gib = 120
+minimum_free_disk_gib = 20
 target = "x86_64-pc-windows-msvc"
 rust_toolchain = "1.95.0-x86_64-pc-windows-msvc"
 nextest_version = "0.9.103"
@@ -48,8 +48,6 @@ cargo_jobs_max = 16
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 80
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 1280
-cargo_jobs_mem_reserve_mib = 8192
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.check_tests]
@@ -65,8 +63,6 @@ cargo_jobs_max = 12
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 70
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 2048
-cargo_jobs_mem_reserve_mib = 10240
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.test_no_run]
@@ -82,8 +78,6 @@ cargo_jobs_max = 10
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 65
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 3072
-cargo_jobs_mem_reserve_mib = 12288
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.package_test]
@@ -103,8 +97,6 @@ cargo_jobs_max = 8
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 60
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 3072
-cargo_jobs_mem_reserve_mib = 12288
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.clippy]
@@ -120,8 +112,6 @@ cargo_jobs_max = 10
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 65
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 2560
-cargo_jobs_mem_reserve_mib = 10240
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.build]
@@ -137,8 +127,6 @@ cargo_jobs_max = 12
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 70
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 2048
-cargo_jobs_mem_reserve_mib = 10240
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.workspace_nextest]
@@ -158,8 +146,6 @@ cargo_jobs_max = 8
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 55
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 3584
-cargo_jobs_mem_reserve_mib = 14336
 cargo_jobs_low_disk_max = 4
 
 [resource_profiles.workspace_nextest_tight]
@@ -179,8 +165,6 @@ cargo_jobs_max = 6
 cargo_jobs_hard_max = 12
 cargo_jobs_cpu_pct = 50
 cargo_jobs_cpu_reserve = 4
-cargo_jobs_mem_per_job_mib = 4096
-cargo_jobs_mem_reserve_mib = 16384
 cargo_jobs_low_disk_max = 3
 
 # Native Windows nextest execution is planned separately from WSL guard profiles.
@@ -200,8 +184,6 @@ cargo_jobs_max = 16
 cargo_jobs_hard_max = 16
 cargo_jobs_cpu_pct = 100
 cargo_jobs_cpu_reserve = 0
-cargo_jobs_mem_per_job_mib = 1
-cargo_jobs_mem_reserve_mib = 0
 cargo_jobs_low_disk_max = 16
 
 # Feature profiles are intentionally absent until a package needs one. Add entries

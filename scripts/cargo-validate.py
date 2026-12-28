@@ -65,7 +65,7 @@ WINDOWS_RUNTIME_CONFIG_KEYS = frozenset(
     }
 )
 WINDOWS_RUNTIME_CACHE_ROOT = r"F:\.cache"
-WINDOWS_RUNTIME_MINIMUM_FREE_DISK_GIB = 120
+WINDOWS_RUNTIME_MINIMUM_FREE_DISK_GIB = 20
 WINDOWS_RUNTIME_WARM_MINIMUM_FREE_DISK_GIB = 5
 WINDOWS_RUNTIME_TARGET = "x86_64-pc-windows-msvc"
 WINDOWS_RUNTIME_URL_FIELDS = (
@@ -194,8 +194,6 @@ RESOURCE_PROFILE_ENV_KEYS = {
     "cargo_jobs_hard_max": "CARGO_GUARD_JOBS_HARD_MAX",
     "cargo_jobs_cpu_pct": "CARGO_GUARD_JOBS_CPU_PCT",
     "cargo_jobs_cpu_reserve": "CARGO_GUARD_JOBS_CPU_RESERVE",
-    "cargo_jobs_mem_per_job_mib": "CARGO_GUARD_JOBS_MEM_PER_JOB_MIB",
-    "cargo_jobs_mem_reserve_mib": "CARGO_GUARD_JOBS_MEM_RESERVE_MIB",
     "cargo_jobs_low_disk_max": "CARGO_GUARD_LOW_DISK_JOBS_MAX",
 }
 LEGACY_OR_ALIAS_PROFILE_KEYS = {
@@ -1407,8 +1405,6 @@ def profile_job_contract_digest(
             "jobs_low_disk_max": int(profile.get("cargo_jobs_low_disk_max", jobs_max)),
             "jobs_cpu_pct": int(profile.get("cargo_jobs_cpu_pct", 100)),
             "jobs_cpu_reserve": int(profile.get("cargo_jobs_cpu_reserve", 0)),
-            "jobs_mem_per_job_mib": int(profile.get("cargo_jobs_mem_per_job_mib", 1)),
-            "jobs_mem_reserve_mib": int(profile.get("cargo_jobs_mem_reserve_mib", 0)),
         }
     )
 
@@ -2030,20 +2026,18 @@ def validate_config(
             "cargo_jobs_max",
             "cargo_jobs_hard_max",
             "cargo_jobs_cpu_pct",
-            "cargo_jobs_mem_per_job_mib",
             "cargo_jobs_low_disk_max",
         ):
             if key in profile:
                 validate_positive_int(
                     profile[key], f"resource profile {profile_name}.{key}"
                 )
-        for key in ("cargo_jobs_cpu_reserve", "cargo_jobs_mem_reserve_mib"):
-            if key in profile:
-                validate_positive_int(
-                    profile[key],
-                    f"resource profile {profile_name}.{key}",
-                    allow_zero=True,
-                )
+        if "cargo_jobs_cpu_reserve" in profile:
+            validate_positive_int(
+                profile["cargo_jobs_cpu_reserve"],
+                f"resource profile {profile_name}.cargo_jobs_cpu_reserve",
+                allow_zero=True,
+            )
         jobs_min = profile.get("cargo_jobs_min")
         jobs_max = profile.get("cargo_jobs_max")
         jobs_hard_max = profile.get("cargo_jobs_hard_max")

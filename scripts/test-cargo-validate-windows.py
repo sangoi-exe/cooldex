@@ -606,7 +606,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
             "v8_binding_sha256": "3" * 64,
             "resource_contract": {
                 "resource_profile": "windows_nextest",
-                "cold_minimum_free_disk_gib": 120,
+                "cold_minimum_free_disk_gib": 20,
                 "warm_minimum_free_disk_gib": 5,
                 "cargo_build_jobs": 16,
                 "nextest_test_threads": 8,
@@ -1352,7 +1352,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
             result["resource_contract"],
             {
                 "resource_profile": "windows_nextest",
-                "cold_minimum_free_disk_gib": 120,
+                "cold_minimum_free_disk_gib": 20,
                 "warm_minimum_free_disk_gib": 5,
                 "cargo_build_jobs": 16,
                 "nextest_test_threads": 8,
@@ -2996,7 +2996,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
             fixture_opt_in=True,
             preflight_fixture={
                 **DEFAULT_PREFLIGHT_FIXTURE,
-                "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(119 * 1024**3),
+                "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(20 * 1024**3 - 1),
             },
         )
         self.assertEqual(process.returncode, 1)
@@ -3008,6 +3008,10 @@ class CargoValidateWindowsTests(unittest.TestCase):
         retry_process, retry_summary, retry_result = self.invoke(
             self.manifest([self.command(env=self.fixture_env())], namespace=namespace),
             fixture_opt_in=True,
+            preflight_fixture={
+                **DEFAULT_PREFLIGHT_FIXTURE,
+                "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(20 * 1024**3),
+            },
         )
         self.assertEqual(retry_process.returncode, 0, msg=retry_process.stderr)
         self.assertEqual(retry_summary["status"], "success")
@@ -3022,7 +3026,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
             fixture_opt_in=True,
             preflight_fixture={
                 **DEFAULT_PREFLIGHT_FIXTURE,
-                "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(119 * 1024**3),
+                "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(20 * 1024**3 - 1),
             },
         )
         self.assertEqual(malformed_process.returncode, 1)
@@ -3101,7 +3105,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
                 "disk",
                 {
                     **DEFAULT_PREFLIGHT_FIXTURE,
-                    "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(119 * 1024**3),
+                    "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(20 * 1024**3 - 1),
                 },
                 "free bytes",
             ),
@@ -3191,7 +3195,7 @@ class CargoValidateWindowsTests(unittest.TestCase):
         yolo_manifest["flags"].append("yolo")
         low_resources = {
             **DEFAULT_PREFLIGHT_FIXTURE,
-            "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(119 * 1024**3),
+            "CARGO_VALIDATE_WINDOWS_TEST_DISK_FREE_BYTES": str(20 * 1024**3 - 1),
             "CARGO_VALIDATE_WINDOWS_TEST_AVAILABLE_MEMORY_BYTES": str(29 * 1024**3),
         }
         process, summary, result = self.invoke(
@@ -3210,8 +3214,8 @@ class CargoValidateWindowsTests(unittest.TestCase):
             all(
                 check["yolo"]
                 and check["bypassed_free_disk_floor"]
-                and check["free_disk_bytes"] == 119 * 1024**3
-                and check["required_free_disk_bytes"] == 120 * 1024**3
+                and check["free_disk_bytes"] == 20 * 1024**3 - 1
+                and check["required_free_disk_bytes"] == 20 * 1024**3
                 and check["available_memory_bytes"] == 29 * 1024**3
                 for check in preflight["execution_preflight"]
             )

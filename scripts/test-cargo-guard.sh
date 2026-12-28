@@ -301,7 +301,7 @@ begin_case() {
     unset CARGO_GUARD_RESERVE_FREE_PCT CARGO_GUARD_RESERVE_FREE_GIB CARGO_GUARD_EXPECTED_GROWTH_GIB CARGO_GUARD_NO_CLEAN CARGO_GUARD_NO_POST_CLEAN
     unset CARGO_GUARD_ABORT_FREE_PCT CARGO_GUARD_ABORT_FREE_GIB CARGO_GUARD_MONITOR CARGO_GUARD_MONITOR_INTERVAL_SECS CARGO_GUARD_TERM_GRACE_SECS CARGO_GUARD_TEST_THREADS_MAX
     unset CARGO_GUARD_LOW_DISK_TEST_THREADS_MAX CARGO_GUARD_JOBS_MODE CARGO_GUARD_JOBS_DEFAULT CARGO_GUARD_JOBS_MIN CARGO_GUARD_JOBS_MAX CARGO_GUARD_JOBS_HARD_MAX
-    unset CARGO_GUARD_JOBS_CPU_PCT CARGO_GUARD_JOBS_CPU_RESERVE CARGO_GUARD_JOBS_MEM_PER_JOB_MIB CARGO_GUARD_JOBS_MEM_RESERVE_MIB CARGO_GUARD_LOW_DISK_JOBS_MAX
+    unset CARGO_GUARD_JOBS_CPU_PCT CARGO_GUARD_JOBS_CPU_RESERVE CARGO_GUARD_LOW_DISK_JOBS_MAX
     unset CARGO_GUARD_METRICS_PATH CARGO_GUARD_COMMAND_FINGERPRINT
     unset CARGO_GUARD_TELEMETRY_LEVEL CARGO_GUARD_TELEMETRY_PATH
     unset CARGO_GUARD_NPROC_CMD
@@ -431,8 +431,6 @@ job_contract_digest = hashlib.sha256(
             "jobs_low_disk_max": int(profile_config.get("cargo_jobs_low_disk_max", jobs_max)),
             "jobs_cpu_pct": int(profile_config.get("cargo_jobs_cpu_pct", 100)),
             "jobs_cpu_reserve": int(profile_config.get("cargo_jobs_cpu_reserve", 0)),
-            "jobs_mem_per_job_mib": int(profile_config.get("cargo_jobs_mem_per_job_mib", 1)),
-            "jobs_mem_reserve_mib": int(profile_config.get("cargo_jobs_mem_reserve_mib", 0)),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -846,30 +844,48 @@ expect_ok cargo check -p codex-core
 assert_file_contains "${CURRENT_OUT}" 'job-inputs: nproc=12 cpu-cap=5'
 assert_file_contains "${CURRENT_LOG}" 'args=check -p codex-core \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
 
-begin_case
-export CARGO_GUARD_RESOURCE_PROFILE=check
-printf 'MemTotal: 1 kB\n' >"${CURRENT_MEMINFO}"
-expect_fail cargo check -p codex-core
-assert_file_contains "${CURRENT_OUT}" 'MemAvailable must be present as an integer'
-assert_file_not_contains "${CURRENT_LOG}" 'args=check -p codex-core '
+for memory in zero low missing malformed; do
+    begin_case
+    export CARGO_GUARD_RESOURCE_PROFILE=package_test
+    export CARGO_GUARD_METRICS_PATH="${CURRENT_OUT}.json"
+    export CARGO_GUARD_COMMAND_FINGERPRINT=abc123
+    expected_memory=null
+    case "${memory}" in
+        zero)
+            printf 'MemAvailable: 0 kB\n' >"${CURRENT_MEMINFO}"
+            expected_memory=0
+            ;;
+        low)
+            printf 'MemAvailable: 1024 kB\n' >"${CURRENT_MEMINFO}"
+            expected_memory=1
+            ;;
+        missing) export CARGO_GUARD_MEMINFO_PATH="${CURRENT_MEMINFO}.missing" ;;
+        malformed) printf 'MemAvailable: invalid kB\n' >"${CURRENT_MEMINFO}" ;;
+    esac
+    expect_ok cargo nextest run --build-jobs 1 --test-threads 1
+    assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs 1 --test-threads 1 \|jobs=1\|'
+    python3 - "${CARGO_GUARD_METRICS_PATH}" "${expected_memory}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+metrics = json.loads(Path(sys.argv[1]).read_text())
+assert metrics["mem_available_selection_mib"] == json.loads(sys.argv[2])
+assert metrics["selected_cargo_build_job_cap"] == 8
+assert metrics["effective_cargo_build_jobs"] == 1
+PY
+done
 
 begin_case
 export CARGO_GUARD_RESOURCE_PROFILE=check
-printf 'MemAvailable: 1024 kB\n' >"${CURRENT_MEMINFO}"
-expect_fail cargo check -p codex-core
-assert_file_contains "${CURRENT_OUT}" 'adaptive Cargo jobs cap 0 is below profile minimum 4'
-assert_file_not_contains "${CURRENT_LOG}" 'args=check -p codex-core '
-
-begin_case
-export CARGO_GUARD_RESOURCE_PROFILE=check
-printf 'MemAvailable: %s kB\n' $((10752 * 1024)) >"${CURRENT_MEMINFO}"
+export FAKE_NPROC_VALUE=8
 expect_fail cargo check -p codex-core
 assert_file_contains "${CURRENT_OUT}" 'adaptive Cargo jobs cap 2 is below profile minimum 4'
 assert_file_not_contains "${CURRENT_LOG}" 'args=check -p codex-core '
 
 begin_case
 export CARGO_GUARD_RESOURCE_PROFILE=check
-printf 'MemAvailable: %s kB\n' $((10752 * 1024)) >"${CURRENT_MEMINFO}"
+export FAKE_NPROC_VALUE=8
 expect_ok cargo check -j 2 -p codex-core
 assert_file_contains "${CURRENT_OUT}" 'cargo-build-jobs: selected=2 cap=2 .*source=explicit'
 assert_file_contains "${CURRENT_LOG}" 'args=check -j 2 -p codex-core \|jobs=2\|stack=unset\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
@@ -878,9 +894,8 @@ begin_case
 export CARGO_GUARD_RESOURCE_PROFILE=check
 export CARGO_GUARD_JOBS_DEFAULT=auto
 printf 'MemAvailable: 1024 kB\n' >"${CURRENT_MEMINFO}"
-expect_fail cargo check -p codex-core
-assert_file_contains "${CURRENT_OUT}" 'selected Cargo job cap 0 is below 1'
-assert_file_not_contains "${CURRENT_LOG}" 'args=check -p codex-core '
+expect_ok cargo check -p codex-core
+assert_file_contains "${CURRENT_LOG}" 'args=check -p codex-core \|jobs=16\|'
 
 begin_case
 expect_ok cargo test -p codex-core

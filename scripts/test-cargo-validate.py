@@ -4040,7 +4040,7 @@ class CargoValidateTests(unittest.TestCase):
                 },
                 "resource_contract": {
                     "resource_profile": "windows_nextest",
-                    "cold_minimum_free_disk_gib": 120,
+                    "cold_minimum_free_disk_gib": 20,
                     "warm_minimum_free_disk_gib": windows_profile["reserve_free_gib"],
                     "cargo_build_jobs": windows_profile["cargo_jobs_max"],
                     "nextest_test_threads": windows_profile["test_threads"],
@@ -4371,10 +4371,7 @@ class CargoValidateTests(unittest.TestCase):
         cases = {
             "cache root": ("cache_root", r"F:\cache"),
             "unsafe namespace": ("workflow_namespace", "../cw"),
-            "disk minimum": (
-                "minimum_free_disk_gib",
-                planner.WINDOWS_RUNTIME_MINIMUM_FREE_DISK_GIB - 1,
-            ),
+            "disk minimum": ("minimum_free_disk_gib", 19),
             "toolchain": (
                 "rust_toolchain",
                 f"0.0.0-{runtime['target']}",
@@ -7071,7 +7068,7 @@ class CargoValidateTests(unittest.TestCase):
         self.assertEqual("min", env["CARGO_GUARD_JOBS_DEFAULT"])
         self.assertEqual("4", env["CARGO_GUARD_JOBS_MIN"])
         self.assertEqual("16", env["CARGO_GUARD_JOBS_MAX"])
-        self.assertEqual("8192", env["CARGO_GUARD_JOBS_MEM_RESERVE_MIB"])
+        self.assertEqual("4", env["CARGO_GUARD_JOBS_CPU_RESERVE"])
         self.assertEqual("0", env["CARGO_GUARD_EXPECTED_GROWTH_GIB"])
         self.assertEqual(0, check_command["fallback_expected_growth_gib"])
         self.assertEqual(0, check_command["effective_expected_growth_gib"])
@@ -7242,8 +7239,6 @@ class CargoValidateTests(unittest.TestCase):
                 "            'jobs_low_disk_max': int(os.environ.get('CARGO_GUARD_LOW_DISK_JOBS_MAX', str(jobs_max))),\n"
                 "            'jobs_cpu_pct': int(os.environ.get('CARGO_GUARD_JOBS_CPU_PCT', '100')),\n"
                 "            'jobs_cpu_reserve': int(os.environ.get('CARGO_GUARD_JOBS_CPU_RESERVE', '0')),\n"
-                "            'jobs_mem_per_job_mib': int(os.environ.get('CARGO_GUARD_JOBS_MEM_PER_JOB_MIB', '1')),\n"
-                "            'jobs_mem_reserve_mib': int(os.environ.get('CARGO_GUARD_JOBS_MEM_RESERVE_MIB', '0')),\n"
                 "        }\n"
                 "        payload['job_contract_digest'] = hashlib.sha256(json.dumps(digest_payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()\n"
                 "    if payload['telemetry_level'] == '__TELEMETRY_LEVEL__':\n"

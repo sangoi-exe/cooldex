@@ -419,8 +419,8 @@ function Get-WindowsRuntime {
         Fail-Manifest "windows_runtime.resource_contract.resource_profile must be windows_nextest"
     }
     $coldMinimumFreeDisk = Get-RequiredPositiveInt $resource["cold_minimum_free_disk_gib"] "windows_runtime.resource_contract.cold_minimum_free_disk_gib"
-    if ($coldMinimumFreeDisk -lt 120) {
-        Fail-Manifest "windows_runtime.resource_contract.cold_minimum_free_disk_gib must be at least 120"
+    if ($coldMinimumFreeDisk -lt 20) {
+        Fail-Manifest "windows_runtime.resource_contract.cold_minimum_free_disk_gib must be at least 20"
     }
     $warmMinimumFreeDisk = Get-RequiredPositiveInt $resource["warm_minimum_free_disk_gib"] "windows_runtime.resource_contract.warm_minimum_free_disk_gib"
     if ($warmMinimumFreeDisk -lt 5) {
@@ -1151,24 +1151,34 @@ function Get-WindowsAvailablePhysicalMemoryBytes {
     param([pscustomobject]$TestFixture)
 
     if ($null -ne $TestFixture) {
-        return [uint64]$TestFixture.available_memory_bytes
+        return $TestFixture.available_memory_bytes
     }
     try {
         $records = @(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop)
         if ($records.Count -ne 1) {
-            Fail-Manifest "native Windows physical-memory query returned an unsupported record count"
+            return $null
         }
         $freeKib = $records[0].FreePhysicalMemory
-        if ($null -eq $freeKib -or [string]$freeKib -notmatch "^[0-9]+$") {
-            Fail-Manifest "native Windows physical-memory query returned an invalid available-memory value"
+        if ($freeKib -is [array] -or [string]$freeKib -notmatch '\A[0-9]+\z') {
+            return $null
         }
-        [uint64]$bytes = [uint64]$freeKib * [uint64]1024
-        return $bytes
+        return [uint64]([decimal]$freeKib * 1024)
     } catch {
-        if ($_.Exception.Message -like "native Windows physical-memory query*") {
-            throw
-        }
-        Fail-Manifest "native Windows physical-memory query failed: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Update-MemoryTelemetry {
+    param([System.Collections.IDictionary]$Telemetry, [pscustomobject]$TestFixture)
+
+    $availableMemory = Get-WindowsAvailablePhysicalMemoryBytes $TestFixture
+    if ($null -eq $availableMemory) {
+        return
+    }
+    $Telemetry.memory_sample_count = [int]$Telemetry.memory_sample_count + 1
+    $Telemetry.last_available_memory_bytes = $availableMemory
+    if ($null -eq $Telemetry.minimum_available_memory_bytes -or $availableMemory -lt $Telemetry.minimum_available_memory_bytes) {
+        $Telemetry.minimum_available_memory_bytes = $availableMemory
     }
 }
 
@@ -1395,10 +1405,9 @@ function Invoke-ExecutionPreflight {
         }
         [uint64]$requiredDisk = [uint64]$selectedDiskFloor * $gib
         [uint64]$freeDisk = Get-WindowsDriveFreeBytes $TestFixture
-        [uint64]$availableMemory = Get-WindowsAvailablePhysicalMemoryBytes $TestFixture
         $check.free_disk_bytes = $freeDisk
         $check.required_free_disk_bytes = $requiredDisk
-        $check.available_memory_bytes = $availableMemory
+        $check.available_memory_bytes = Get-WindowsAvailablePhysicalMemoryBytes $TestFixture
         if ($freeDisk -lt $requiredDisk) {
             if ($Yolo) {
                 $check.bypassed_free_disk_floor = $true
@@ -4530,14 +4539,6 @@ function Invoke-ApprovedCommand {
                 if ($null -eq $runtimeTelemetry.minimum_free_disk_bytes -or $sample.free_disk_bytes -lt $runtimeTelemetry.minimum_free_disk_bytes) {
                     $runtimeTelemetry.minimum_free_disk_bytes = $sample.free_disk_bytes
                 }
-                if (($runtimeTelemetry.monitor_sample_count - 1) % 10 -eq 0) {
-                    $availableMemory = Get-WindowsAvailablePhysicalMemoryBytes $TestFixture
-                    $runtimeTelemetry.memory_sample_count = [int]$runtimeTelemetry.memory_sample_count + 1
-                    $runtimeTelemetry.last_available_memory_bytes = $availableMemory
-                    if ($null -eq $runtimeTelemetry.minimum_available_memory_bytes -or $availableMemory -lt $runtimeTelemetry.minimum_available_memory_bytes) {
-                        $runtimeTelemetry.minimum_available_memory_bytes = $availableMemory
-                    }
-                }
             } catch {
                 $script:CurrentCommandExitCode = 1
                 $monitorError = $_.Exception.Message
@@ -4553,6 +4554,9 @@ function Invoke-ApprovedCommand {
                     termination = $termination
                 }
                 break
+            }
+            if (($runtimeTelemetry.monitor_sample_count - 1) % 10 -eq 0) {
+                Update-MemoryTelemetry $runtimeTelemetry $TestFixture
             }
             Start-Sleep -Milliseconds 100
         }
