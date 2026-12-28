@@ -967,7 +967,8 @@ impl ThreadInputState {
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.retire_turn_ownership();
-        self.input_interrupted = true;
+        self.input_interrupted |=
+            !self.queued_user_messages.is_empty() || !self.rejected_steers_queue.is_empty();
         self.reconnect_pending = !self.pending_steers.is_empty() || self.has_unconfirmed_messages();
     }
 

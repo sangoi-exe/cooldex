@@ -731,11 +731,8 @@ async fn run_safety_retry(
     committed_steer: Option<&str>,
     scenario: SafetyRetryScenario,
 ) -> Result<()> {
-    let (active_chunks, release_active_response) = gated_response_chunks(
-        "active-response",
-        ev_completed_with_tokens("active-response", /*total_tokens*/ 100),
-    );
-    let mut release_active_response = Some(release_active_response);
+    let (active_chunks, release_active_response) =
+        gated_response_chunks("active-response", ev_completed("active-response"));
     let (steered_chunks, release_steered_response) =
         gated_response_chunks("steered-response", ev_completed("steered-response"));
     let (previous_chunks, release_previous_response) =
@@ -750,10 +747,22 @@ async fn run_safety_retry(
             response_sequences.push(response_chunks("previous-response"));
         }
     }
+    if committed_steer.is_some() {
+        // Merge-safety anchor: a human steer stops new SSE reads even without InstantInterrupt.
+        // Account usage on a completed step of this turn before steering the gated step.
+        let mut completed = ev_completed_with_tokens("before-steer", /*total_tokens*/ 100);
+        completed["response"]["end_turn"] = Value::Bool(false);
+        response_sequences.push(vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![ev_response_created("before-steer"), completed]),
+        }]);
+    }
     response_sequences.push(active_chunks);
+    let active_request_count = response_sequences.len();
     if committed_steer.is_some() {
         response_sequences.push(steered_chunks);
     }
+    let retry_request_index = response_sequences.len();
     if scenario == SafetyRetryScenario::RetryTwice {
         response_sequences.push(retry_chunks);
         response_sequences.push(response_chunks("second-retry-response"));
@@ -792,7 +801,6 @@ async fn run_safety_retry(
     let model_catalog_path = codex_home.path().join("models.json");
     std::fs::write(&model_catalog_path, serde_json::to_vec(&model_catalog)?)?;
     let model_catalog_path = toml::Value::String(model_catalog_path.display().to_string());
-    // The committed-steer case counts usage from the response that finishes before steering.
     let instant_interrupt_config = if committed_steer.is_some() {
         "instant_interrupt = false"
     } else {
@@ -943,30 +951,15 @@ computer_use = false
     app.submit_thread_op(&mut app_server, source_thread_id, active_turn.clone())
         .await?;
     let active_turn_id = next_turn_started(&mut app, &mut app_server, source_thread_id).await;
-    drive_until_request_count(
-        &mut app,
-        &mut app_server,
-        &server,
-        usize::from(previous_prompt.is_some()) + 1,
-    )
-    .await;
+    drive_until_request_count(&mut app, &mut app_server, &server, active_request_count).await;
 
     if let Some(committed_steer) = committed_steer {
         submit_prompt(&mut app, committed_steer);
         let steer = next_user_turn_event(&mut app_event_rx);
         app.submit_thread_op(&mut app_server, source_thread_id, steer)
             .await?;
-        let _ = release_active_response
-            .take()
-            .expect("active response should still be gated")
-            .send(());
-        drive_until_request_count(
-            &mut app,
-            &mut app_server,
-            &server,
-            usize::from(previous_prompt.is_some()) + 2,
-        )
-        .await;
+        drive_until_request_count(&mut app, &mut app_server, &server, active_request_count + 1)
+            .await;
         let source = app_server
             .thread_read(source_thread_id, /*include_turns*/ true)
             .await?;
@@ -1219,9 +1212,7 @@ computer_use = false
             lines_to_single_string(&error_cell.display_lines(/*width*/ 200)),
             @"■ Failed to retry with a faster model: the selected permission profile cannot be safely represented by the legacy app-server sandbox policy; select a named or legacy-compatible permission profile"
         );
-        if let Some(release_active_response) = release_active_response.take() {
-            let _ = release_active_response.send(());
-        }
+        let _ = release_active_response.send(());
         let _ = release_steered_response.send(());
         let _ = release_previous_response.send(());
         let _ = release_retry_response.send(());
@@ -1308,9 +1299,7 @@ computer_use = false
             format!("{RETRY_PROMPT}\n{draft}")
         );
         assert_eq!(app.chat_widget.thread_id(), Some(source_thread_id));
-        if let Some(release_active_response) = release_active_response.take() {
-            let _ = release_active_response.send(());
-        }
+        let _ = release_active_response.send(());
         let _ = release_steered_response.send(());
         app_server.shutdown().await?;
         server.shutdown().await;
@@ -1440,8 +1429,6 @@ computer_use = false
         .iter()
         .map(|request| serde_json::from_slice::<Value>(request))
         .collect::<serde_json::Result<Vec<_>>>()?;
-    let retry_request_index =
-        usize::from(previous_prompt.is_some()) + usize::from(committed_steer.is_some()) + 1;
     let retry_request = request_bodies
         .get(retry_request_index)
         .expect("retry should issue a Responses API request");
@@ -1496,9 +1483,7 @@ computer_use = false
         "inherited goal continuation should resume after the explicit retry"
     );
 
-    if let Some(release_active_response) = release_active_response.take() {
-        let _ = release_active_response.send(());
-    }
+    let _ = release_active_response.send(());
     let _ = release_steered_response.send(());
     let _ = release_previous_response.send(());
     let _ = release_retry_response.send(());

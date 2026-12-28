@@ -2635,18 +2635,21 @@ async fn resumed_photo_keeps_resume_hook_context_across_local_compaction() -> Re
     initial.submit_text_turn("seed").await?;
     assert_eq!(responses.requests().len(), 1);
     let resumed = builder().restart_with_auto_env(&server, &initial).await?;
-    let photo = TurnInputRequest::user_input(vec![
-        UserInput::Image {
-            image: ImageReference::Inline {
-                image_url: PHOTO.into(),
+    let photo = TurnInputRequest::new(TurnInput::UserInput {
+        client_id: Some("resumed-photo".into()),
+        content: vec![
+            UserInput::Image {
+                image: ImageReference::Inline {
+                    image_url: PHOTO.into(),
+                },
+                detail: None,
             },
-            detail: None,
-        },
-        UserInput::Text {
-            text: "Inspect the reef.".into(),
-            text_elements: Vec::new(),
-        },
-    ]);
+            UserInput::Text {
+                text: "Inspect the reef.".into(),
+                text_elements: Vec::new(),
+            },
+        ],
+    });
     let UserMessageRouting::Pending(receipt) = resumed
         .codex
         .submit_user_input_for_recording(
