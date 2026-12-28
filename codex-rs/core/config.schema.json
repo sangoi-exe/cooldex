@@ -8446,10 +8446,6 @@
       "default": {},
       "description": "Default and per-plugin settings keyed by exact `<plugin>@<marketplace>` IDs."
     },
-    "post_compact_recovery_instructions": {
-      "description": "Model-visible developer instructions included in post-compact recovery context.",
-      "type": "string"
-    },
     "profile": {
       "description": "Profile to use from the `profiles` map.",
       "type": "string"
