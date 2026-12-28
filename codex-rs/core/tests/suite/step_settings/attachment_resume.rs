@@ -1,4 +1,5 @@
 use super::*;
+use pretty_assertions::assert_eq;
 
 pub(super) async fn assert_budget_recovery(test: &TestCodex) -> Result<()> {
     const FOLLOW_UP: &str = "continue in the resumed window";
