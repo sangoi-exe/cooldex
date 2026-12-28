@@ -138,6 +138,7 @@ impl ChatWidget {
             if self.input_queue.user_turn_pending_start
                 && self.input_queue.pending_user_message_client_id.as_deref() == Some(client_id)
             {
+                // Merge-safety anchor: a rejected start must not leave its receipt or accepted turn on the next submission.
                 self.input_queue.clear_pending_start();
                 if let Some(prompt) = self.safety_buffering_prompt.take() {
                     self.input_queue

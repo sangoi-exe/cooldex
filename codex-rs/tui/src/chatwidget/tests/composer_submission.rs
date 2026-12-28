@@ -13,6 +13,7 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
+// Merge-safety anchor: a side-conversation denial is visible once even while a question must stay deferred.
 #[tokio::test]
 async fn queued_fast_dispatch_preserves_the_next_rich_draft_on_success_and_side_denial() {
     for side in [true, false] {

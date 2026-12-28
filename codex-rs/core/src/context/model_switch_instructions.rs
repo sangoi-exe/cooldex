@@ -9,6 +9,7 @@ pub(crate) struct ModelSwitchInstructions {
 }
 
 impl ModelSwitchInstructions {
+    // Merge-safety anchor: compaction uses this kind, not message text, to remove superseded model instructions.
     pub(crate) const KIND: &'static str = "model_switch.instructions";
 
     pub(crate) fn new(model_instructions: impl Into<String>) -> Self {
