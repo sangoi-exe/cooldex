@@ -1113,6 +1113,9 @@ fn post_compact_recovery_marker_only_locked_old_reader_ignores_marker() -> Resul
 fn post_compact_recovery_marker_serializes_concrete_handoff_preparation() -> Result<()> {
     let marker = PostCompactRecoveryMarker {
         boundary_item_id: "msg_boundary".to_string(),
+        first_live_item_id: Some(codex_protocol::ResponseItemId::from_server(
+            "msg_live".into(),
+        )),
         handoff_preparation: HandoffPreparation::Available,
         handoff_text: Some(" first line\n<&> second line ".to_string()),
     };
@@ -1121,6 +1124,7 @@ fn post_compact_recovery_marker_serializes_concrete_handoff_preparation() -> Res
         serde_json::to_value(&marker)?,
         json!({
             "boundary_item_id": "msg_boundary",
+            "first_live_item_id": "msg_live",
             "handoff_preparation": "available",
             "handoff_text": " first line\n<&> second line ",
         })
@@ -1178,6 +1182,7 @@ fn historical_post_compact_recovery_telemetry_deserializes_as_legacy_unknown() -
         marker,
         PostCompactRecoveryMarker {
             boundary_item_id: "msg_boundary".to_string(),
+            first_live_item_id: None,
             handoff_preparation: HandoffPreparation::LegacyUnknown,
             handoff_text: None,
         }

@@ -1441,15 +1441,8 @@ async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
     Ok(())
 }
 
-#[test_case::test_case(false; "standard")]
-#[test_case::test_case(true; "responses_lite")]
-fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<()> {
-    let thread_id = ThreadId::new();
-    let client = test_model_client_with_thread_id(thread_id, SessionSource::Cli);
-    let mut model = test_model_info();
-    model.use_responses_lite = responses_lite;
-    let instructions_index = usize::from(responses_lite);
-    let mut tool = codex_tools::FreeformTool {
+fn exec_freeform_tool() -> codex_tools::FreeformTool {
+    codex_tools::FreeformTool {
         name: "exec".to_string(),
         description: "Execute JavaScript.".to_string(),
         defer_loading: None,
@@ -1458,7 +1451,93 @@ fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<(
             syntax: "lark".to_string(),
             definition: "start: /.+/".to_string(),
         },
+    }
+}
+
+#[test_case::test_case(false; "standard")]
+#[test_case::test_case(true; "responses_lite")]
+fn prompt_estimate_counts_final_catalog_once(responses_lite: bool) -> anyhow::Result<()> {
+    use crate::model_search::ModelSearch;
+    use crate::model_search::SearchOwner;
+    use crate::tools::hosted_spec::WebSearchToolOptions;
+    use crate::tools::hosted_spec::create_web_search_tool;
+    use codex_extension_api::ExtensionData;
+    use codex_protocol::config_types::WebSearchMode;
+    use codex_protocol::openai_models::WebSearchProvider;
+    use codex_protocol::openai_models::WebSearchToolType;
+    use codex_utils_output_truncation::approx_tokens_from_byte_count;
+
+    let step = ExtensionData::new("step");
+    step.insert(ModelSearch::Native {
+        mode: WebSearchMode::Live,
+        fallback: true,
+    });
+    let thread = ExtensionData::new("thread");
+    assert!(SearchOwner::admit(&thread, WebSearchProvider::SearchMcp));
+    let search = create_web_search_tool(WebSearchToolOptions {
+        web_search_mode: Some(WebSearchMode::Live),
+        web_search_config: None,
+        web_search_tool_type: WebSearchToolType::Text,
+    })
+    .expect("live search");
+    let mut prompt = Prompt {
+        tools: vec![ToolSpec::Freeform(exec_freeform_tool()), search].into(),
+        base_instructions: BaseInstructions {
+            text: "base!".to_string(),
+            provenance: None,
+        },
+        ..Default::default()
     };
+    let unfiltered = prompt.estimated_token_count(responses_lite)?;
+    assert!(SearchOwner::reserve_server_fallback(&step, &thread, &mut prompt.tools).is_none());
+    assert!(matches!(&*prompt.tools, [ToolSpec::Freeform(_)]));
+
+    let client = test_model_client(SessionSource::Cli);
+    let mut model = test_model_info();
+    model.use_responses_lite = responses_lite;
+    let request = client.build_responses_request(
+        &prompt,
+        &model,
+        /*effort*/ None,
+        codex_protocol::config_types::ReasoningSummary::None,
+        /*service_tier*/ None,
+        &test_responses_metadata_for_client(
+            &client,
+            /*turn_id*/ None,
+            format!("{}:0", client.state.thread_id),
+            /*parent_thread_id*/ None,
+            TestCodexResponsesRequestKind::Turn,
+        ),
+        /*include_internal*/ true,
+    )?;
+    let catalog = match (&request.tools, request.input.first()) {
+        (Some(tools), _) if !responses_lite => serde_json::to_vec(tools)?,
+        (None, Some(ResponseItem::AdditionalTools { tools, .. })) if responses_lite => {
+            serde_json::to_vec(tools)?
+        }
+        _ => anyhow::bail!("unexpected catalog placement"),
+    };
+    let expected = 2 + i64::try_from(approx_tokens_from_byte_count(catalog.len()))?;
+    assert!(unfiltered > expected);
+    assert_eq!(prompt.estimated_token_count(responses_lite)?, expected);
+    if responses_lite {
+        prompt.tools = Arc::default();
+        prompt.input.push(request.input[0].clone());
+        assert_eq!(prompt.estimated_token_count(true)?, expected);
+        assert_eq!(prompt.estimated_token_count(false)?, expected);
+    }
+    Ok(())
+}
+
+#[test_case::test_case(false; "standard")]
+#[test_case::test_case(true; "responses_lite")]
+fn prefix_ids_track_thread_and_payload(responses_lite: bool) -> anyhow::Result<()> {
+    let thread_id = ThreadId::new();
+    let client = test_model_client_with_thread_id(thread_id, SessionSource::Cli);
+    let mut model = test_model_info();
+    model.use_responses_lite = responses_lite;
+    let instructions_index = usize::from(responses_lite);
+    let mut tool = exec_freeform_tool();
     let mut prompt = Prompt {
         tools: vec![codex_tools::ToolSpec::Freeform(tool.clone())].into(),
         base_instructions: BaseInstructions {

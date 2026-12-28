@@ -136,6 +136,8 @@ mod agent_spawn;
 // Merge-safety anchor: recording receipts must cover the model that receives steered media.
 #[cfg(not(target_os = "windows"))]
 mod attachment_admission;
+#[cfg(not(target_os = "windows"))]
+mod attachment_window;
 mod code_mode_notifications;
 mod environment_selection;
 

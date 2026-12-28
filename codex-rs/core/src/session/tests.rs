@@ -13675,6 +13675,7 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: Uuid::now_v7().to_string(),
         boundary_item_id: Uuid::now_v7().to_string(),
+        first_live_item_id: None,
     };
     let packet = crate::context::PostCompactRecoveryContext::new(
         &identity.compaction_window_id,

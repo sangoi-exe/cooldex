@@ -22,6 +22,7 @@ use crate::agents_md_manager::StagedAgentsMd;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreparedPreCompactHandoff;
+use crate::context::ModelSwitchInstructions;
 use crate::context::PostCompactRecoveryContext;
 use crate::context::UserInstructions;
 use crate::context::world_state::WorldStateSnapshot;
@@ -62,10 +63,45 @@ impl From<CompactedHistoryMetadata> for CompactedHistoryInstallation<'_> {
     }
 }
 
-fn append_live_suffix(items: &mut Vec<ResponseItemEnvelope>, suffix: &[ResponseItemEnvelope]) {
-    items.extend(suffix.iter().cloned().filter_map(|mut envelope| {
-        UserInstructions::retain_other_parts(&mut envelope.item).then_some(envelope)
-    }));
+fn append_live_suffix(
+    items: &mut Vec<ResponseItemEnvelope>,
+    history: &[ResponseItemEnvelope],
+    start: usize,
+    rebuilt_model_context: bool,
+) {
+    let (prefix, suffix) = history.split_at(start);
+    let calls = crate::tool_batch::missing_suffix_calls(
+        prefix.iter().map(|entry| &entry.item),
+        suffix.iter().map(|entry| &entry.item),
+        items.iter().map(|entry| &entry.item),
+    );
+    for (index, source) in suffix.iter().enumerate() {
+        // Compaction resets the effort pin. Old-window overrides have no item ID
+        // and must not replace the new request's selected baseline.
+        if matches!(source.item, ResponseItem::ConfigurationUpdate { .. }) {
+            continue;
+        }
+        // Complete renders the current model again. Prefix starts from the earlier
+        // snapshot, so its later model changes are still live.
+        if rebuilt_model_context
+            && let ResponseItem::Message {
+                role,
+                internal_chat_message_metadata_passthrough: Some(metadata),
+                ..
+            } = &source.item
+            && role == "developer"
+            && matches!(metadata.content_item_kinds.as_deref(), Some([kind]) if kind.as_str() == ModelSwitchInstructions::KIND)
+        {
+            continue;
+        }
+        if let Some(&call) = calls.get(&index) {
+            items.push(prefix[call].clone());
+        }
+        let mut envelope = source.clone();
+        if UserInstructions::retain_other_parts(&mut envelope.item) {
+            items.push(envelope);
+        }
+    }
 }
 
 impl Session {
@@ -142,7 +178,12 @@ impl Session {
                     .and_then(PreparedPreCompactHandoff::undispatched_input_id)
                 {
                     let start = compact::undispatched_input_index(state.history.raw_items(), id)?;
-                    append_live_suffix(&mut items, &state.history.annotated_items()[start..]);
+                    append_live_suffix(
+                        &mut items,
+                        state.history.annotated_items(),
+                        start,
+                        /*rebuilt_model_context*/ true,
+                    );
                 }
                 // Merge-safety anchor: only goals in the frozen handoff source are consumed; host goal updates accepted during preparation must survive ordinary replacement history.
                 let input_goal_ids = prepared_handoff
@@ -214,7 +255,12 @@ impl Session {
                     0..0,
                     prefix_context.into_iter().map(ResponseItemEnvelope::new),
                 );
-                append_live_suffix(&mut items, suffix);
+                append_live_suffix(
+                    &mut items,
+                    state.history.annotated_items(),
+                    prefix.len,
+                    /*rebuilt_model_context*/ false,
+                );
                 // The suffix advances every other section through the live checkpoint.
                 if let Some(checkpoint) = state.history.world_state_checkpoint() {
                     world_state_baseline = WorldStateSnapshot::from(&checkpoint.state)
@@ -275,9 +321,16 @@ impl Session {
                         "compaction replacement history has no stable boundary item".to_string(),
                     )
                 })?;
+            let first_live_item_id = prepared_handoff
+                .as_ref()
+                .and_then(PreparedPreCompactHandoff::undispatched_input_id);
+            if let Some(id) = first_live_item_id {
+                compact::undispatched_input_index(items.iter().map(|item| &item.item), id)?;
+            }
             Some(PostCompactRecoveryIdentity {
                 compaction_window_id: metadata.window_ids.window_id.to_string(),
                 boundary_item_id,
+                first_live_item_id: first_live_item_id.cloned(),
             })
         } else {
             None
@@ -341,6 +394,7 @@ impl Session {
             post_compact_recovery: recovery_identity.as_ref().map(|identity| {
                 PostCompactRecoveryMarker {
                     boundary_item_id: identity.boundary_item_id.clone(),
+                    first_live_item_id: identity.first_live_item_id.clone(),
                     handoff_preparation,
                     handoff_text: prepared_handoff
                         .as_ref()

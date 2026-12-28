@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -35,6 +36,48 @@ pub(crate) struct IncompleteToolBatch {
 pub(crate) enum ToolBatchMatch {
     Complete(CompleteToolBatch),
     Incomplete(IncompleteToolBatch),
+}
+
+/// Each delayed output needs its original call only if that call would otherwise
+/// disappear. Return the position of the first such output and its source call.
+pub(crate) fn missing_suffix_calls<'a>(
+    prefix: impl Iterator<Item = &'a ResponseItem>,
+    suffix: impl Iterator<Item = &'a ResponseItem> + Clone,
+    retained: impl Iterator<Item = &'a ResponseItem>,
+) -> HashMap<usize, usize> {
+    let mut needed = HashMap::new();
+    for (index, item) in suffix.clone().enumerate() {
+        if let ClassifiedToolItem::Output(id) = classified_identity(item) {
+            needed.entry(id).or_insert(index);
+        }
+    }
+    if needed.is_empty() {
+        return HashMap::new();
+    }
+    for item in retained.chain(suffix) {
+        if let ClassifiedToolItem::Call(id) = classified_identity(item) {
+            needed.remove(&id);
+        }
+    }
+    let mut calls = HashMap::new();
+    for (index, item) in prefix.enumerate() {
+        if needed.is_empty() {
+            break;
+        }
+        if let ClassifiedToolItem::Call(id) = classified_identity(item)
+            && let Some(output) = needed.remove(&id)
+        {
+            calls.insert(output, index);
+        }
+    }
+    calls
+}
+
+pub(crate) fn is_paired_output(call: &ResponseItem, output: &ResponseItem) -> bool {
+    matches!(
+        (classified_identity(call), classified_identity(output)),
+        (ClassifiedToolItem::Call(a), ClassifiedToolItem::Output(b)) if a == b
+    )
 }
 
 pub(crate) fn complete_trailing_tool_batch(

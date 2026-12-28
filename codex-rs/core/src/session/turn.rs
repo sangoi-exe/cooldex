@@ -51,7 +51,6 @@ use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::human_steer::StartedItems;
 use crate::session::input_queue::SamplingInput;
 use crate::session::session::Session;
-use crate::session::step_context::RecordedAttachment;
 use crate::session::step_context::StepContext;
 use crate::session::step_context::StepSelection;
 use crate::session::step_settings::validate_live_approval_review;
@@ -534,9 +533,7 @@ pub(crate) async fn run_turn(
                 sess.capture_step_context_with_required_mcp_servers(
                     Arc::clone(&turn_context),
                     &cancellation_token,
-                    turn_context
-                        .pending_attachment()
-                        .map(|pending| pending.selection.clone()),
+                    turn_context.attachment_selection(),
                     required_servers,
                     required_plugins,
                 )
@@ -591,9 +588,10 @@ pub(crate) async fn run_turn(
                 // window before the first send. Another summary cannot shrink the
                 // same protected suffix if it still exceeds the rebuilt window.
                 if !auto_compaction_enabled || compacted_input.as_ref() == Some(&id) {
+                    sess.set_total_tokens_full(&step_context).await;
                     return Err(CodexErr::ContextWindowExceeded);
                 }
-                run_auto_compact(
+                if let Err(err) = run_auto_compact(
                     &sess,
                     Arc::clone(&step_context),
                     Arc::clone(&step_context),
@@ -604,12 +602,15 @@ pub(crate) async fn run_turn(
                     CompactionFallback::Foreground,
                     &cancellation_token,
                 )
-                .await?;
+                .await
+                {
+                    return finish_failed_mid_turn_compaction(&sess, &turn_context, err).await;
+                }
                 compacted_input = Some(id);
                 if run_pending_session_start_hooks(&sess, &turn_context).await {
                     return Ok(None);
                 }
-                can_drain_pending_input = true;
+                // Maintenance did not consume the opener. Its first ordinary request still precedes mail.
                 continue;
             }
             Ok(SamplingOutcome::Finished(sampling_request_output, notify_messages)) => {
@@ -756,17 +757,8 @@ pub(crate) async fn run_turn(
                         }
                         Ok(false) => {}
                         Err(err) => {
-                            if matches!(err.details(), CodexErrorDetails::TurnAborted) {
-                                return Err(err);
-                            }
-                            let error = err.to_codex_protocol_error();
-                            sess.emit_turn_error_lifecycle(
-                                turn_context.as_ref(),
-                                error.clone(),
-                                err.details(),
-                            )
-                            .await;
-                            return Ok(None);
+                            return finish_failed_mid_turn_compaction(&sess, &turn_context, err)
+                                .await;
                         }
                     }
                 }
@@ -967,6 +959,23 @@ async fn turn_diff_display_roots(step_context: &StepContext) -> Vec<(String, Pat
     display_roots
 }
 
+// Merge-safety anchor: local and V2 compactors can already have published the terminal
+// error with provider context. Task completion owns failures that have not been published.
+async fn finish_failed_mid_turn_compaction(
+    sess: &Session,
+    turn: &TurnContext,
+    err: CodexErr,
+) -> CodexResult<Option<String>> {
+    if matches!(err.details(), CodexErrorDetails::TurnAborted)
+        || turn.terminal_error.lock().await.is_none()
+    {
+        return Err(err);
+    }
+    sess.emit_turn_error_lifecycle(turn, err.to_codex_protocol_error(), err.details())
+        .await;
+    Ok(None)
+}
+
 /// Decide whether pending work supersedes a completed answer. Inspect only up to
 /// the first accepted prompt. The usual drain then records it and its siblings
 /// in order, after any compaction, together with eligible mail.
@@ -1116,7 +1125,6 @@ async fn run_hooks_and_record_inputs(
     let mut blocked_input = false;
     let mut accepted_user_input = false;
     let mut steered_content = Vec::new();
-    let mut first_input_id = turn_context.undispatched_input_id();
     for input_item in recordable_inputs(input) {
         let input_item = input_item?;
         let admissions = &sess.pending_user_message_admissions;
@@ -1134,14 +1142,6 @@ async fn run_hooks_and_record_inputs(
             reject_pending_input(sess, input_item.as_ref());
             record_additional_contexts(sess, turn_context, hook_outcome.additional_contexts).await;
         } else {
-            if let TurnInput::UserInput { content, .. } = input_item.as_ref()
-                && !content.is_empty()
-            {
-                accepted_user_input = true;
-                if persist_context == PersistContext::SteeredUserInput {
-                    steered_content.extend_from_slice(content);
-                }
-            }
             // Tool outputs retain their durability barrier, including in mixed input batches.
             let input_persist_context = if persist_context == PersistContext::SteeredUserInput
                 && matches!(input_item.as_ref(), TurnInput::FunctionCallOutput(_))
@@ -1157,11 +1157,38 @@ async fn run_hooks_and_record_inputs(
             } else {
                 None
             };
-            let pending = turn_context.pending_attachment();
+            let pending = turn_context.attachment_selection();
             let recording_model = selection
                 .as_ref()
-                .or_else(|| pending.as_ref().map(|attachment| &attachment.selection))
+                .or(pending.as_ref())
                 .map_or(model_info, |step| &step.settings.model_info);
+            if let TurnInput::UserInput { content, .. } = input_item.as_ref()
+                && !content.is_empty()
+            {
+                if persist_context == PersistContext::SteeredUserInput {
+                    if !accepted_user_input {
+                        // A steer can be the first accepted prompt after a refused opener.
+                        for mail in sess
+                            .input_queue
+                            .claim_start_mail_for_steer(&sess.active_turn, &turn_context.sub_id)
+                            .await
+                        {
+                            record_pending_input(
+                                sess,
+                                turn_context,
+                                recording_model,
+                                mail,
+                                Vec::new(),
+                                persist_context,
+                                |id| turn_context.note_recorded_input(id, None),
+                            )
+                            .await;
+                        }
+                    }
+                    steered_content.extend_from_slice(content);
+                }
+                accepted_user_input = true;
+            }
             record_pending_input(
                 sess,
                 turn_context,
@@ -1169,18 +1196,7 @@ async fn run_hooks_and_record_inputs(
                 input_item.into_owned(),
                 hook_outcome.additional_contexts,
                 input_persist_context,
-                |id| {
-                    // Keep earlier unsent siblings with the attachment. Each new
-                    // recording still needs its own transport acknowledgement.
-                    let first = first_input_id.get_or_insert(id);
-                    if let Some(selection) = &selection {
-                        turn_context.extension_data.insert(RecordedAttachment {
-                            selection: selection.clone(),
-                            first_input_id: first.clone(),
-                            dispatched: Arc::default(),
-                        });
-                    }
-                },
+                |id| turn_context.note_recorded_input(id, selection.clone()),
             )
             .await;
         }
@@ -2124,23 +2140,28 @@ async fn run_sampling_request(
         } else {
             sess.clone_history().await
         };
-        let pending = turn_context.pending_attachment();
-        let reported_usage = pending.as_ref().map(|_| history.get_total_token_usage());
+        let pending = turn_context.undispatched_input();
+        let reported_usage = pending
+            .as_ref()
+            .filter(|input| input.selection.is_some())
+            .map(|_| history.get_total_token_usage());
         let mut attempt = prepare_attempt(history, first_attempt).await?;
+        let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
+            &step_context.extension_data,
+            &sess.services.thread_extension_data,
+            &mut attempt.prompt.tools,
+        );
         // Merge-safety anchor: a WebSocket stream can exist before response.create
         // is written. A skipped or failed pre-send attempt must keep this selection.
         if let Some(pending) = pending {
-            if let Some(limit) = step_context.settings.model_info.usable_context_window() {
-                // Recovery adds transient items that are not in the history usage.
-                let base =
-                    approx_tokens_from_byte_count(attempt.prompt.base_instructions.text.len());
-                let projected = attempt
-                    .prompt
-                    .input
-                    .iter()
-                    .map(crate::context_manager::estimate_item_token_count)
-                    .fold(i64::try_from(base).unwrap_or(i64::MAX), i64::saturating_add);
-                if projected >= limit || reported_usage.is_some_and(|used| used >= limit) {
+            let model = &step_context.settings.model_info;
+            if let (Some(used), Some(limit)) = (reported_usage, model.usable_context_window()) {
+                if used >= limit
+                    || attempt
+                        .prompt
+                        .estimated_token_count(model.use_responses_lite)?
+                        >= limit
+                {
                     return Ok(SamplingOutcome::CompactBeforeDispatch(
                         pending.first_input_id.clone(),
                     ));
@@ -2151,11 +2172,6 @@ async fn run_sampling_request(
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
-            &step_context.extension_data,
-            &sess.services.thread_extension_data,
-            &mut attempt.prompt.tools,
-        );
         let mut draining_for_mailbox = false;
         let sampling_result = try_run_sampling_request(
             tool_runtime.clone(),
@@ -2178,7 +2194,7 @@ async fn run_sampling_request(
                 // Merge-safety anchor: a fatal recovery-proof failure must reach completion unchanged, not be replaced by cancellation of stream-retry handling.
                 CodexErrorDetails::Fatal(_) => return Err(err),
                 CodexErrorDetails::ContextWindowExceeded => {
-                    sess.set_total_tokens_full(&turn_context).await;
+                    sess.set_total_tokens_full(&step_context).await;
                     return Err(err);
                 }
                 CodexErrorDetails::UsageLimitReached(e) => {
@@ -2870,7 +2886,6 @@ async fn try_run_sampling_request(
             if !step_context.settings.model_info.use_responses_lite
                 || !drain.request_lite(&mut stream)
             {
-                needs_follow_up = true;
                 drain.stop_mapper(&stream);
             }
         }
@@ -2935,7 +2950,7 @@ async fn try_run_sampling_request(
 
         if event.is_none() && drain == ResponseDrain::MapperStopped {
             break Ok(SamplingRequestResult {
-                needs_follow_up,
+                needs_follow_up: true,
                 last_agent_message,
             });
         }
@@ -2977,6 +2992,11 @@ async fn try_run_sampling_request(
                     | ResponseEvent::RateLimits(_)
             )
         {
+            // This payload was already mapped but will not reach StartedItems.
+            needs_follow_up |= matches!(
+                event,
+                ResponseEvent::OutputItemAdded(_) | ResponseEvent::OutputItemDone(_)
+            );
             continue;
         }
 
@@ -3270,13 +3290,13 @@ async fn try_run_sampling_request(
                 {
                     break Err(failure);
                 }
-                // Merge-safety anchor: requesting a Lite drain does not supersede an
+                // Merge-safety anchor: requesting a drain does not supersede an
                 // admitted final. Conditional input still has to survive its hook.
                 needs_follow_up |= end_turn == Some(false)
                     || (human_input.is_cancelled()
                         && (interrupted
                             || started_items.discarded_suffix()
-                            || (drain == ResponseDrain::Lite && !retained_final)));
+                            || (drain != ResponseDrain::Open && !retained_final)));
                 break Ok(SamplingRequestResult {
                     needs_follow_up,
                     last_agent_message,

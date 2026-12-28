@@ -9,6 +9,8 @@ pub(crate) struct ModelSwitchInstructions {
 }
 
 impl ModelSwitchInstructions {
+    pub(crate) const KIND: &'static str = "model_switch.instructions";
+
     pub(crate) fn new(model_instructions: impl Into<String>) -> Self {
         Self {
             model_instructions: model_instructions.into(),
@@ -18,7 +20,7 @@ impl ModelSwitchInstructions {
 
 impl ContextualUserFragment for ModelSwitchInstructions {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("model_switch.instructions".to_string())
+        ContentItemKind(Self::KIND.to_string())
     }
 
     fn role(&self) -> &'static str {

@@ -902,17 +902,18 @@ impl Session {
             if !Arc::ptr_eq(&task.turn_context, &turn_context) {
                 return None;
             }
-            let mut preserve_interruption = false;
-            if can_continue && !task.cancellation_token.is_cancelled() {
+            let preserve_interruption = {
                 let state = active_turn.turn_state.lock().await;
-                preserve_interruption = state.pending_input.preserves_interruption();
-                if state.accepts_mailbox_delivery_for_current_turn()
+                if can_continue
+                    && !task.cancellation_token.is_cancelled()
+                    && state.accepts_turn_input()
                     && !state.pending_input.is_empty()
                 {
                     // Merge-safety anchor: the steer may be refused after this flush. Keep the completed answer until a new request replaces it.
                     return regular_output;
                 }
-            }
+                state.preserves_interruption()
+            };
             let task = active_turn.installed_task_mut()?;
             let pending_admission_input = task.pending_admission_input.take();
             let unadmitted_task = pending_admission_input

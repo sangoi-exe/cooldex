@@ -1784,6 +1784,118 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
     assert!(!session.has_terminal_error_mailbox_items().await);
 }
 
+struct FailingOpener(Arc<tokio::sync::Notify>);
+
+impl SessionTask for FailingOpener {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.failing_opener"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        turn: Arc<TurnContext>,
+        _input: Vec<TurnInput>,
+        _cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
+        session.emit_turn_started(&turn, TaskKind::Regular).await;
+        self.0.notified().await;
+        Err(CodexErr::InvalidRequest("failed before acceptance".into()))
+    }
+}
+
+// Merge-safety anchor: failed opening must retire without turning an interrupted root into an eligible mail recipient.
+#[test_case(false; "ordinary_wake_enabled")]
+#[test_case(true; "terminal_error_wake")]
+#[tokio::test]
+async fn failed_user_opener_retains_interrupted_mail_restriction(terminal_error: bool) {
+    let (mut session, turn, events) = make_session_and_context_with_rx().await;
+    let mutable = Arc::get_mut(&mut session).expect("unique test session");
+    mutable
+        .features
+        .set_enabled(Feature::WakeOnAgentMessages, !terminal_error)
+        .unwrap();
+    // Catch a spurious automatic start before it can contact a provider.
+    let model = turn.model_info().slug.as_str();
+    let (models, wake) = GatedModelsManager::new(admission_models(&[model]), model);
+    mutable.services.models_manager = models;
+    session.mark_interrupted();
+    let mail = InterAgentCommunication::new(
+        AgentPath::try_from("/root/worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        "pending update".into(),
+        /*trigger_turn*/ false,
+    );
+    session
+        .input_queue
+        .enqueue_mailbox_communication(
+            crate::PendingAgentMessage::new(mail.clone(), None, terminal_error),
+            Default::default(),
+        )
+        .await;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    assert!(
+        session
+            .spawn_task(
+                turn.clone(),
+                vec![TurnInput::UserInput {
+                    metadata: Default::default(),
+                    content: vec![UserInput::Text {
+                        text: "user opener".into(),
+                        text_elements: Vec::new(),
+                    }],
+                    client_id: None,
+                }],
+                FailingOpener(release.clone()),
+            )
+            .await
+    );
+    // The terminal event precedes the wake check. Subscribe before letting the task fail.
+    let retired = session
+        .active_turn
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .installed_task()
+        .unwrap()
+        .subscribe_done();
+    release.notify_one();
+    tokio::select! {
+        () = wake.wait_until_blocked() => panic!("interrupted mail started a new turn"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), retired) => {
+            result.expect("failed task must retire");
+        }
+    }
+    let mut failed = false;
+    while let Ok(event) = events.try_recv() {
+        if let EventMsg::TurnComplete(done) = event.msg {
+            assert_eq!(done.turn_id, turn.sub_id);
+            failed = done.error.is_some();
+        }
+    }
+    assert!(failed);
+    assert!(session.active_turn.lock().await.is_none());
+    assert!(
+        session
+            .reserve_pending_work_turn("retry-wake")
+            .await
+            .is_none()
+    );
+    let (pending, _) = session.input_queue.drain_mailbox_input_items().await;
+    let [TurnInput::InterAgentCommunication(update)] = pending.as_slice() else {
+        panic!("expected one preserved worker update");
+    };
+    assert_eq!(update.terminal_error_wake, terminal_error);
+    assert_eq!(**update, mail);
+}
+
 #[tokio::test]
 async fn interrupted_terminal_error_wake_revalidates_before_consumption() {
     let (mut session, _turn_context) = make_session_and_context().await;

@@ -1342,15 +1342,9 @@ pub(crate) fn pre_compact_handoff_input_snapshot_from_parts(
     mut input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
     recovery_packet: Option<(PostCompactRecoveryIdentity, RecoveryProjection)>,
-    undispatched_input_id: Option<&ResponseItemId>,
 ) -> Result<PreCompactHandoffInputSnapshot, PostCompactRecoveryFailureClass> {
     if let Some((identity, packet)) = recovery_packet {
-        post_compact_recovery::insert_post_compact_recovery_packet(
-            &mut input,
-            &identity,
-            packet,
-            undispatched_input_id,
-        )?;
+        post_compact_recovery::insert_post_compact_recovery_packet(&mut input, &identity, packet)?;
     }
     // Merge-safety anchor: hidden handoff synthesis preserves the history-owned base declaration without sending a second top-level copy.
     let base_instructions = if input
@@ -1744,17 +1738,12 @@ impl Session {
                 self.services.image_store.as_ref(),
             )
             .await;
-        pre_compact_handoff_input_snapshot_from_parts(
-            input,
-            base_instructions,
-            recovery_packet,
-            settings.undispatched_input_id.as_ref(),
-        )
-        .map_err(|failure| {
-            CodexErr::Fatal(format!(
-                "post-compact recovery overlay could not be placed: {failure}"
-            ))
-        })
+        pre_compact_handoff_input_snapshot_from_parts(input, base_instructions, recovery_packet)
+            .map_err(|failure| {
+                CodexErr::Fatal(format!(
+                    "post-compact recovery overlay could not be placed: {failure}"
+                ))
+            })
     }
 
     // Merges connector IDs into the session-level explicit connector selection.
@@ -4692,7 +4681,7 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         communication: impl Into<crate::PendingAgentMessage>,
-    ) {
+    ) -> ResponseItemId {
         let communication = communication.into();
         // Agent-message dependencies are not captured by direct-tool timing.
         if turn_context
@@ -4781,6 +4770,10 @@ impl Session {
             .await;
         drop(boundary);
         self.send_raw_response_items(turn_context, items).await;
+        items[0]
+            .id()
+            .expect("prepared agent message has a stable ID")
+            .clone()
     }
 
     async fn maybe_warn_on_server_model_mismatch(
@@ -5825,12 +5818,12 @@ impl Session {
         self.send_event(turn_context, event).await;
     }
 
-    pub(crate) async fn set_total_tokens_full(&self, turn_context: &TurnContext) {
-        if let Some(context_window) = turn_context.model_context_window() {
+    pub(crate) async fn set_total_tokens_full(&self, step: &StepContext) {
+        if let Some(context_window) = step.settings.model_info.usable_context_window() {
             let mut state = self.state.lock().await;
             state.set_token_usage_full(context_window);
         }
-        self.send_token_count_event(turn_context).await;
+        self.send_token_count_event(&step.turn).await;
     }
 
     pub(crate) async fn record_response_item_and_emit_turn_item(

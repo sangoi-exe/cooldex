@@ -29,24 +29,41 @@ pub(crate) struct StepSelection {
     pub(super) inherited_environments: TurnEnvironmentSnapshot,
 }
 
-// Merge-safety anchor: recording releases the media receipt, not the consuming selection.
-// Only a successful HTTP open or WebSocket create write retires this recording's marker.
-pub(super) struct RecordedAttachment {
-    pub(super) selection: StepSelection,
+// Merge-safety anchor: all outstanding input stays on the live side of a rollover.
+// Only a checked attachment pins the selection, and only actual dispatch retires the batch.
+pub(super) struct UndispatchedInput {
+    pub(super) selection: Option<StepSelection>,
     pub(super) first_input_id: ResponseItemId,
     pub(super) dispatched: Arc<OnceLock<()>>,
 }
 
 impl TurnContext {
-    pub(super) fn pending_attachment(&self) -> Option<Arc<RecordedAttachment>> {
+    pub(super) fn undispatched_input(&self) -> Option<Arc<UndispatchedInput>> {
         self.extension_data
-            .get::<RecordedAttachment>()
-            .filter(|attachment| attachment.dispatched.get().is_none())
+            .get::<UndispatchedInput>()
+            .filter(|input| input.dispatched.get().is_none())
+    }
+
+    pub(super) fn attachment_selection(&self) -> Option<StepSelection> {
+        self.undispatched_input()
+            .and_then(|input| input.selection.clone())
+    }
+
+    pub(super) fn note_recorded_input(&self, id: ResponseItemId, selection: Option<StepSelection>) {
+        let pending = self.undispatched_input();
+        if pending.is_some() && selection.is_none() {
+            return;
+        }
+        self.extension_data.insert(UndispatchedInput {
+            selection,
+            first_input_id: pending.map_or(id, |input| input.first_input_id.clone()),
+            dispatched: Arc::default(),
+        });
     }
 
     pub(crate) fn undispatched_input_id(&self) -> Option<ResponseItemId> {
-        self.pending_attachment()
-            .map(|attachment| attachment.first_input_id.clone())
+        self.undispatched_input()
+            .map(|input| input.first_input_id.clone())
     }
 }
 

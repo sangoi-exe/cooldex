@@ -1,3 +1,5 @@
+use crate::context_manager::estimate_item_token_count;
+use crate::utils::json::serialized_json_bytes;
 pub use codex_api::ResponseEvent;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
@@ -9,6 +11,9 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_tools::ToolSpec;
+use codex_tools::create_tools_json_for_responses_lite;
+use codex_tools::create_tools_raw_json_for_responses_api;
+use codex_utils_output_truncation::approx_tokens_from_byte_count;
 use futures::Stream;
 use serde_json::Value;
 use std::pin::Pin;
@@ -67,6 +72,26 @@ impl Default for Prompt {
 }
 
 impl Prompt {
+    // Merge-safety anchor: price only the final request catalog. Incremental declarations
+    // are already counted in input, and Lite groups functions into a namespace.
+    pub(crate) fn estimated_token_count(&self, use_responses_lite: bool) -> Result<i64> {
+        let catalog_bytes = if self.tools.is_empty() {
+            0
+        } else if use_responses_lite {
+            serialized_json_bytes(&create_tools_json_for_responses_lite(&self.tools)?)?
+        } else {
+            create_tools_raw_json_for_responses_api(&self.tools)?
+                .get()
+                .len()
+        };
+        let prefix = approx_tokens_from_byte_count(self.base_instructions.text.len())
+            .saturating_add(approx_tokens_from_byte_count(catalog_bytes));
+        Ok(self.input.iter().map(estimate_item_token_count).fold(
+            i64::try_from(prefix).unwrap_or(i64::MAX),
+            i64::saturating_add,
+        ))
+    }
+
     pub(crate) fn get_formatted_input_for_request(
         &self,
         model_info: &ModelInfo,

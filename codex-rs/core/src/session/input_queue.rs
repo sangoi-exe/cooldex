@@ -134,16 +134,9 @@ pub(crate) struct TurnInputQueue {
     /// Only the first surviving prompt needs inspection before deciding to continue.
     approved_prompt: Option<HookRuntimeOutcome>,
     notified_injection: bool,
-    unclaimed_start_mail: Option<StartMail>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
     sampling: Weak<SamplingInput>,
-}
-
-/// A user opener must survive its hooks before it can consume mail or clear an interruption.
-struct StartMail {
-    count: usize,
-    interrupted: bool,
 }
 
 #[derive(Default)]
@@ -366,11 +359,7 @@ impl InputQueue {
         let mut pending = self.mailbox_pending_mails.lock().await;
         self.read_mailbox(&mut pending);
         if user_opener {
-            state.pending_input.unclaimed_start_mail = Some(StartMail {
-                count: pending.len(),
-                interrupted,
-            });
-            state.set_mailbox_delivery_phase(MailboxDeliveryPhase::NextTurn);
+            state.reserve_start_mail(pending.len(), interrupted);
         } else {
             state.pending_input.items.extend(
                 pending
@@ -389,20 +378,46 @@ impl InputQueue {
             return;
         };
         let mut state = state.lock().await;
-        let Some(StartMail { count, .. }) = state.pending_input.unclaimed_start_mail.take() else {
-            return;
+        let mail = self.take_start_mail(&mut state).await;
+        state.pending_input.items.splice(0..0, mail);
+    }
+
+    // A surviving steer is already outside the queue. Record the original prefix
+    // immediately before that prompt rather than queuing it for the next drain.
+    pub(super) async fn claim_start_mail_for_steer(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) -> Vec<TurnInput> {
+        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
+            return Vec::new();
         };
-        state.accept_mailbox_delivery_for_current_turn();
-        if count > 0 {
-            // Mail already waiting at installation precedes steers. Later mail retains
-            // its ordinary opportunity to preempt at a reasoning or commentary boundary.
-            let mut pending = self.mailbox_pending_mails.lock().await;
-            state.pending_input.items.splice(
-                0..0,
-                pending
-                    .drain(..count)
-                    .map(|mail| TurnInput::InterAgentCommunication(mail.communication)),
-            );
+        let mut state = state.lock().await;
+        self.take_start_mail(&mut state).await
+    }
+
+    async fn take_start_mail(&self, state: &mut TurnState) -> Vec<TurnInput> {
+        let Some(count) = state.claim_start_mail() else {
+            return Vec::new();
+        };
+        if count == 0 {
+            return Vec::new();
+        }
+        // Later mail retains its ordinary opportunity to preempt at a reasoning or commentary boundary.
+        let mut pending = self.mailbox_pending_mails.lock().await;
+        pending
+            .drain(..count)
+            .map(|mail| TurnInput::InterAgentCommunication(mail.communication))
+            .collect()
+    }
+
+    pub(crate) async fn stop_current_turn(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) {
+        if let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await {
+            state.lock().await.stopped_by_start_hook = true;
         }
     }
 
@@ -545,8 +560,10 @@ impl InputQueue {
                     let mut turn_state = turn.turn_state.lock().await;
                     let accepts_mailbox_delivery =
                         turn_state.accepts_mailbox_delivery_for_current_turn();
-                    let pending_input = if accepts_mailbox_delivery {
+                    if accepts_mailbox_delivery {
                         turn_state.accept_mailbox_delivery_for_current_turn();
+                    }
+                    let pending_input = if turn_state.accepts_turn_input() {
                         std::mem::take(&mut turn_state.pending_input)
                     } else {
                         TurnInputQueue::default()
@@ -586,20 +603,15 @@ impl InputQueue {
                 Some(turn) => {
                     let turn_state = turn.turn_state.lock().await;
                     (
-                        !turn_state.pending_input.is_empty(),
+                        turn_state.accepts_turn_input() && !turn_state.pending_input.is_empty(),
                         turn_state.accepts_mailbox_delivery_for_current_turn(),
                     )
                 }
                 None => (false, true),
             }
         };
-        if !accepts_mailbox_delivery {
-            return false;
-        }
-        if has_turn_pending_input {
-            return true;
-        }
-        self.has_pending_mailbox_items().await
+        has_turn_pending_input
+            || (accepts_mailbox_delivery && self.has_pending_mailbox_items().await)
     }
 
     pub(crate) async fn has_pending_human_input(
@@ -646,12 +658,6 @@ impl TurnInputQueue {
 
     fn into_batch(self) -> (Vec<TurnInput>, Option<HookRuntimeOutcome>) {
         (self.items, self.approved_prompt)
-    }
-
-    pub(crate) fn preserves_interruption(&self) -> bool {
-        self.unclaimed_start_mail
-            .as_ref()
-            .is_some_and(|mail| mail.interrupted)
     }
 
     pub(crate) fn has_same_turn_work(&self) -> bool {

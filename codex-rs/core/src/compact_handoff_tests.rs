@@ -169,6 +169,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-handoff".to_string(),
         boundary_item_id: "msg-boundary-handoff".to_string(),
+        first_live_item_id: None,
     };
     let input = vec![message(
         Some(ResponseItemId::from_server(
@@ -198,7 +199,6 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
             provenance: None,
         },
         recovery_packet,
-        /*undispatched_input_id*/ None,
     )
     .expect("snapshot with cached recovery overlay");
     let boundary_index = snapshot
@@ -240,7 +240,6 @@ fn history_owned_base_instructions_are_not_duplicated_in_handoff_prompt() {
             provenance: None,
         },
         None,
-        /*undispatched_input_id*/ None,
     )
     .expect("history-owned declaration should remain model-visible");
 
@@ -254,6 +253,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-missing-packet".to_string(),
         boundary_item_id: "msg-boundary-missing-packet".to_string(),
+        first_live_item_id: None,
     };
     let state = PostCompactRecoveryRuntimeState::pending(identity.clone(), None);
     let state_before = state.clone();
@@ -272,7 +272,6 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
         state
             .projection_snapshot()
             .expect("missing packet must remain a pure read"),
-        /*undispatched_input_id*/ None,
     )
     .expect("missing cached packet must not fail snapshot");
     assert!(!snapshot.input.iter().any(|item| {
@@ -296,6 +295,7 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-id".to_string(),
         boundary_item_id: "live-steering".to_string(),
+        first_live_item_id: None,
     };
     let summary =
         ContextualUserFragment::into(crate::context::CompactionSummary::new("checkpoint"));
@@ -321,7 +321,6 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
                 provenance: None,
             },
             state.projection_snapshot().unwrap(),
-            /*undispatched_input_id*/ None,
         )
         .unwrap()
         .input
@@ -400,6 +399,7 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "budget-window".to_string(),
         boundary_item_id: "later-steer".to_string(),
+        first_live_item_id: Some(unsent.clone()),
     };
     let caption = message(Some(unsent.clone()), "user", "unsent caption");
     let steer = message(
@@ -422,7 +422,6 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
             vec![caption.clone(), steer.clone()],
             BaseInstructions::default(),
             state.projection_snapshot().unwrap(),
-            Some(&unsent),
         )
         .unwrap();
         assert!(
@@ -447,6 +446,46 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
         assert!(!prompt.input.contains(&caption));
         assert!(!prompt.input.contains(&steer));
     }
+}
+
+#[tokio::test]
+async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output() {
+    let (_, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let call: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "custom_tool_call", "id": "call", "call_id": "cell", "name": "exec", "input": "work"
+    }))
+    .unwrap();
+    let output: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "custom_tool_call_output", "id": "notification", "call_id": "cell", "output": "delayed"
+    })).unwrap();
+    settings.undispatched_input_id = output.id().cloned();
+    let identity = PostCompactRecoveryIdentity {
+        compaction_window_id: "budget-window".into(),
+        boundary_item_id: "notification".into(),
+        first_live_item_id: settings.undispatched_input_id.clone(),
+    };
+    let packet = PostCompactRecoveryContext::new(
+        &identity.compaction_window_id,
+        &identity.boundary_item_id,
+        "resume",
+        None,
+    )
+    .unwrap();
+    let state = PostCompactRecoveryRuntimeState::pending_with_packet(identity, packet);
+    let snapshot = pre_compact_handoff_input_snapshot_from_parts(
+        vec![call.clone(), output.clone()],
+        BaseInstructions::default(),
+        state.projection_snapshot().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&snapshot.input[1..], &[call, output]);
+    let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
+    let prompt = source.synthesis_prompt().unwrap();
+    assert_eq!(prompt.input.len(), 2);
+    assert_eq!(prompt.input[0], source.input[0]);
+    assert!(matches!(&prompt.input[1], ResponseItem::Message {role, ..} if role == "developer"));
 }
 
 #[tokio::test]

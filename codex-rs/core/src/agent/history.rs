@@ -181,6 +181,43 @@ fn retain_forked_developer_message(
     !content.is_empty() && set_annotated_content(item, content).is_some()
 }
 
+// Merge-safety anchor: filtering a copied checkpoint can remove its first live message.
+// Rebase only that cut, never the final item used for the application proof.
+fn retain_forked_replacement(
+    history: &mut Vec<ResponseItemEnvelope>,
+    marker: Option<&mut codex_history::PostCompactRecoveryMarker>,
+    retain: impl Fn(&mut ResponseItemEnvelope) -> bool,
+) {
+    let Some(first_live) = marker
+        .and_then(|marker| marker.first_live_item_id.as_mut())
+        .filter(|id| !id.is_empty())
+    else {
+        history.retain_mut(retain);
+        return;
+    };
+    let mut matches = 0;
+    let mut retained = 0;
+    let mut removed_at = None;
+    history.retain_mut(|entry| {
+        let at_cut = entry.id() == Some(&*first_live);
+        let keep = retain(entry);
+        if at_cut {
+            matches += 1;
+            if !keep {
+                removed_at = Some(retained);
+            }
+        }
+        retained += usize::from(keep);
+        keep
+    });
+    if matches == 1
+        && let Some(index) = removed_at
+        && let Some(id) = history.get(index).and_then(|entry| entry.id())
+    {
+        *first_live = id.clone();
+    }
+}
+
 pub(super) async fn load_agent_model_context(
     state: &ThreadManagerState,
     thread_id: ThreadId,
@@ -451,7 +488,11 @@ pub(super) async fn prepare_forked_history(
                 compacted.retained_context = (multi_agent_version == MultiAgentVersion::V2)
                     .then(codex_history::RetainedContext::default);
                 if let Some(replacement_history) = compacted.replacement_history.as_mut() {
-                    replacement_history.retain_mut(&retain_forked_item);
+                    retain_forked_replacement(
+                        replacement_history,
+                        compacted.post_compact_recovery.as_mut(),
+                        &retain_forked_item,
+                    );
                 }
                 true
             }

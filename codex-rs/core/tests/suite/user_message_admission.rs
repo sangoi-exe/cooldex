@@ -50,6 +50,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use test_case::test_case;
 use tokio::sync::Notify;
@@ -126,6 +128,7 @@ const RECOVERY_TURN: &str = "recovering-turn";
 struct RecoveryStartup {
     entered: Notify,
     release: Notify,
+    pause_next_opener: AtomicBool,
 }
 
 impl TurnLifecycleContributor for RecoveryStartup {
@@ -138,7 +141,9 @@ impl TurnLifecycleContributor for RecoveryStartup {
         input: codex_extension_api::TurnStartInput<'a>,
     ) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
-            if input.turn_id == RECOVERY_TURN {
+            if input.turn_id == RECOVERY_TURN
+                || self.pause_next_opener.swap(false, Ordering::SeqCst)
+            {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
@@ -505,6 +510,24 @@ async fn refused_idle_opener_preserves_deferred_mail(opener: IdleOpener) -> Resu
     assert_deferred_delivery(&test, &requests, /*prior*/ 1).await
 }
 
+fn stop_session_start(home: &Path) {
+    let script = home.join("stop_startup.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys
+from pathlib import Path
+source = json.load(sys.stdin)["source"]
+Path(__file__).with_name("stopped").write_text(source)
+print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
+"#,
+    )
+    .unwrap();
+    let hooks = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
+        "type": "command", "command": format!("python3 {}", script.display())
+    }]}]}});
+    std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
+}
+
 #[tokio::test]
 async fn stopping_session_start_preserves_prequeued_mail_and_refuses_document() -> Result<()> {
     let server = start_mock_server().await;
@@ -513,23 +536,7 @@ async fn stopping_session_start_preserves_prequeued_mail_and_refuses_document() 
     registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
     let test = test_codex()
         .with_extensions(Arc::new(registry.build()))
-        .with_pre_build_hook(|home| {
-            let script = home.join("stop_startup.py");
-            std::fs::write(
-                &script,
-                r#"import json, sys
-from pathlib import Path
-source = json.load(sys.stdin)["source"]
-Path(__file__).with_name("stopped").write_text(source)
-print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
-"#,
-            )
-            .unwrap();
-            let hooks = serde_json::json!({"hooks": {"SessionStart": [{"hooks": [{
-                "type": "command", "command": format!("python3 {}", script.display())
-            }]}]}});
-            std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
-        })
+        .with_pre_build_hook(stop_session_start)
         .with_config(|config| {
             config
                 .features
@@ -551,6 +558,193 @@ print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
         "startup"
     );
     assert_deferred_delivery(&test, &requests, /*prior*/ 0).await
+}
+
+async fn hold_document_opener<'a>(
+    test: &'a TestCodex,
+    startup: &RecoveryStartup,
+) -> Result<(
+    String,
+    impl Future<Output = Result<UserMessageAdmission, UserMessageAdmissionError>> + 'a,
+)> {
+    queue_deferred_update(&test.codex).await?;
+    let (request, attachment) = refused_document(test.cwd_path())?;
+    startup.pause_next_opener.store(true, Ordering::SeqCst);
+    let UserMessageRouting::Pending(receipt) = test
+        .codex
+        .submit_user_input_for_recording(request, TurnInputMode::StartIfIdle, Some(attachment))
+        .await
+        .expect("route document opener")
+    else {
+        panic!("expected pending document");
+    };
+    timeout(Duration::from_secs(10), startup.entered.notified()).await?;
+    Ok((test.codex.installed_turn_id().await.unwrap(), receipt))
+}
+
+#[test_case(false; "blocked_prompt_reopens_for_steer")]
+#[test_case(true; "session_stop_records_without_sampling")]
+#[tokio::test]
+async fn steer_during_refused_opener_respects_start_mail_and_stop(stop: bool) -> Result<()> {
+    let server = start_mock_server().await;
+    let answers = if stop {
+        deferred_delivery_responses()
+    } else {
+        vec![responses::sse(vec![
+            ev_response_created("steer"),
+            responses::ev_assistant_message("answer", "Steer received"),
+            ev_completed("steer"),
+        ])]
+    };
+    let requests = responses::mount_sse_sequence(&server, answers).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_pre_build_hook(move |home| {
+            if stop {
+                stop_session_start(home);
+            } else {
+                block_refused_prompt(home);
+            }
+        })
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .unwrap();
+            core_test_support::hooks::trust_discovered_hooks(config);
+        })
+        .build(&server)
+        .await?;
+    let (turn_id, opener) = hold_document_opener(&test, &startup).await?;
+    let routing = timeout(
+        Duration::from_secs(10),
+        test.codex.submit_user_input_for_recording(
+            persisted_user_input_request("concurrent steer", "steer-id"),
+            TurnInputMode::Steer {
+                expected_turn_id: turn_id.clone(),
+            },
+            None,
+        ),
+    )
+    .await;
+    startup.release.notify_one();
+    let UserMessageRouting::Pending(steer) = routing?.expect("route concurrent steer") else {
+        panic!("expected pending steer");
+    };
+    let refusal = timeout(Duration::from_secs(10), opener)
+        .await?
+        .expect_err("unrecorded opener");
+    assert_eq!(
+        timeout(Duration::from_secs(10), steer)
+            .await?
+            .expect("recorded steer"),
+        UserMessageAdmission::Steered { turn_id }
+    );
+    wait_for_successful_turn(&test.codex).await;
+    ThreadIdle::wait(&test.codex).await;
+    if stop {
+        assert!(matches!(
+            refusal,
+            UserMessageAdmissionError::TaskEndedBeforePersistence
+        ));
+        assert_eq!(
+            std::fs::read_to_string(test.codex_home_path().join("stopped"))?,
+            "startup"
+        );
+        assert_deferred_delivery(&test, &requests, /*prior*/ 0).await?;
+    } else {
+        assert!(matches!(refusal, UserMessageAdmissionError::RejectedByHook));
+        let request = requests.single_request();
+        assert!(!request.body_contains_text("refused document caption"));
+        let input = request.input();
+        let mail = request.inputs_of_type("agent_message");
+        let [message] = mail.as_slice() else {
+            panic!("expected one prequeued message, got {mail:?}");
+        };
+        assert_eq!(message["content"][0]["text"], "deferred update");
+        let mail_index = input.iter().position(|item| item == message).unwrap();
+        let steer_index = input
+            .iter()
+            .position(|item| item["content"][0]["text"] == "concurrent steer")
+            .unwrap();
+        assert!(mail_index < steer_index);
+    }
+    let observed = requests.requests();
+    assert_eq!(
+        observed[0]
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| text.as_str() == "concurrent steer")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn notified_input_during_refused_opener_preserves_interrupted_mail() -> Result<()> {
+    let server = start_mock_server().await;
+    let mut answers = vec![responses::sse(vec![
+        ev_response_created("injection"),
+        responses::ev_assistant_message("answer", "Notified"),
+        ev_completed("injection"),
+    ])];
+    answers.extend(deferred_delivery_responses());
+    let requests = responses::mount_sse_sequence(&server, answers).await;
+    let startup = Arc::new(RecoveryStartup::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    let test = test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .with_pre_build_hook(block_refused_prompt)
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::WakeOnAgentMessages)
+                .unwrap();
+            core_test_support::hooks::trust_discovered_hooks(config);
+        })
+        .build(&server)
+        .await?;
+    let thread = &test.codex;
+    hold_recovery(thread, &startup).await?;
+    thread.submit(Op::Interrupt).await?;
+    wait_for_event_match(thread, |event| {
+        matches!(event, EventMsg::TurnAborted(_)).then_some(())
+    })
+    .await;
+    let (_, opener) = hold_document_opener(&test, &startup).await?;
+    let injected = thread
+        .inject_if_running(vec![responses::user_message_item(
+            "independent notification",
+        )])
+        .await;
+    startup.release.notify_one();
+    assert!(injected.is_ok());
+    assert!(matches!(
+        timeout(Duration::from_secs(10), opener).await?,
+        Err(UserMessageAdmissionError::RejectedByHook)
+    ));
+    wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
+    let request = requests.single_request();
+    assert_eq!(
+        request
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| text.as_str() == "independent notification")
+            .count(),
+        1
+    );
+    assert!(!request.body_contains_text("refused document caption"));
+    assert!(request.inputs_of_type("agent_message").is_empty());
+    assert_eq!(thread.agent_status().await, AgentStatus::Interrupted);
+    assert_deferred_delivery(&test, &requests, /*prior*/ 1).await
 }
 
 #[tokio::test]

@@ -183,6 +183,10 @@ pub(crate) async fn run_pending_session_start_hooks(
         .record_additional_contexts(sess, turn_context)
         .await
         {
+            // Merge-safety anchor: the one-shot hook is consumed; queued input must not reopen this stopped task.
+            sess.input_queue
+                .stop_current_turn(&sess.active_turn, &turn_context.sub_id)
+                .await;
             return true;
         }
     }
@@ -765,7 +769,7 @@ pub(crate) async fn record_pending_input(
     pending_input: TurnInput,
     additional_contexts: Vec<codex_hooks::HookContext>,
     persist_context: PersistContext,
-    on_user_recorded: impl FnOnce(codex_protocol::ResponseItemId),
+    on_recorded: impl FnOnce(codex_protocol::ResponseItemId),
 ) {
     match pending_input {
         TurnInput::UserInput {
@@ -790,7 +794,7 @@ pub(crate) async fn record_pending_input(
                     )
                     .await;
                 // Merge-safety anchor: publish the actual history boundary before releasing a recording receipt.
-                on_user_recorded(id);
+                on_recorded(id);
                 if matches!(target, AdmissionTarget::Recorded(_)) {
                     // The live thread already references the attachment, including on
                     // ephemeral turns. A later rollout failure must not delete its file.
@@ -827,15 +831,33 @@ pub(crate) async fn record_pending_input(
                     persist_context,
                 )
                 .await;
-            on_user_recorded(id);
+            on_recorded(id);
         }
-        TurnInput::ResponseItem(item) => {
+        TurnInput::ResponseItem(mut item) => {
+            // Merge-safety anchor: an injected item can be the first unsent sibling of a later photo.
+            Session::assign_missing_response_item_id(&mut item.item);
+            let id = item
+                .id()
+                .filter(|_| {
+                    crate::context_manager::is_api_message(&item.item, item.metadata.as_ref())
+                })
+                .cloned();
             sess.record_annotated_conversation_items(turn_context, model_info, vec![item])
                 .await;
+            if let Some(id) = id {
+                on_recorded(id);
+            }
         }
         TurnInput::FunctionCallOutput(item) => {
-            sess.record_annotated_conversation_items(turn_context, model_info, vec![item.clone()])
+            let mut recorded = item.clone();
+            Session::assign_missing_response_item_id(&mut recorded.item);
+            let id = recorded
+                .id()
+                .expect("function output has a stable history ID")
+                .clone();
+            sess.record_annotated_conversation_items(turn_context, model_info, vec![recorded])
                 .await;
+            on_recorded(id);
             if let ResponseItem::FunctionCallOutput {
                 id: Some(id),
                 name: Some(name),
@@ -856,8 +878,10 @@ pub(crate) async fn record_pending_input(
             sess.ensure_rollout_materialized(persist_context).await;
         }
         TurnInput::InterAgentCommunication(communication) => {
-            sess.record_inter_agent_communication(turn_context, model_info, communication)
+            let id = sess
+                .record_inter_agent_communication(turn_context, model_info, communication)
                 .await;
+            on_recorded(id);
             sess.ensure_rollout_materialized(persist_context).await;
         }
     }

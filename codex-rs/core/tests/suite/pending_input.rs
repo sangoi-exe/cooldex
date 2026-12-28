@@ -68,11 +68,13 @@ use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_successful_turn;
+use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::from_slice;
 use serde_json::json;
 use test_case::test_case;
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use wiremock::Mock;
 use wiremock::Request;
@@ -1983,6 +1985,105 @@ async fn assert_boundary_stop(test: &TestCodex, answer: Option<&str>) -> anyhow:
         format!("{}\n", json!(answer))
     );
     Ok(completed.turn_id)
+}
+
+#[derive(Debug, Default)]
+struct BufferedFinal {
+    handling_answer: Notify,
+    completed: Arc<Notify>,
+    release: Notify,
+}
+
+impl codex_extension_api::TurnItemContributor for BufferedFinal {
+    fn contribute<'a>(
+        &'a self,
+        _thread_store: &'a codex_extension_api::ExtensionData,
+        _turn_store: &'a codex_extension_api::ExtensionData,
+        item: &'a mut TurnItem,
+    ) -> codex_extension_api::ExtensionFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if item.id() == "buffered-answer" {
+                self.handling_answer.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct ObserveCompletion(Arc<Notify>);
+
+impl codex_extension_api::ModelRequestContributor for BufferedFinal {
+    fn request(
+        &self,
+        _input: codex_extension_api::ModelRequestInput<'_>,
+    ) -> Option<Box<dyn codex_extension_api::ModelResponseInterceptor>> {
+        Some(Box::new(ObserveCompletion(self.completed.clone())))
+    }
+}
+
+impl codex_extension_api::ModelResponseInterceptor for ObserveCompletion {
+    fn intercept(
+        self: Box<Self>,
+        stream: codex_extension_api::ModelResponseStream,
+    ) -> codex_extension_api::ModelResponseStream {
+        Box::pin(stream.inspect(move |event| {
+            if let Ok(codex_extension_api::ResponseEvent::Completed { response_id, .. }) = event
+                && response_id == "original"
+            {
+                self.0.notify_one();
+            }
+        }))
+    }
+}
+
+// Merge-safety anchor: a non-Lite stop request cannot undo a completion already observed by the mapper.
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let mut answer = ev_message_item_done("buffered-answer", "original answer");
+    answer["item"]["phase"] = json!("final_answer");
+    let responses = responses::mount_sse_sequence(
+        &server,
+        vec![
+            responses::sse(vec![
+                ev_response_created("original"),
+                answer,
+                ev_completed("original"),
+            ]),
+            responses::sse(vec![
+                ev_response_created("unexpected"),
+                ev_completed("unexpected"),
+            ]),
+        ],
+    )
+    .await;
+    let gate = Arc::new(BufferedFinal::default());
+    let mut extensions =
+        codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
+    extensions.turn_item_contributor(gate.clone());
+    extensions.model_request_contributor(gate.clone());
+    let test = refusal_at_response_boundary(/*hold_post_request*/ false)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = false)
+        .build(&server)
+        .await?;
+    submit_user_input(&test.codex, "first prompt").await;
+    // The mapper polls the interceptor itself. Hold the sampler inside the done item until that poll returns Completed.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        gate.handling_answer.notified().await;
+        gate.completed.notified().await;
+    })
+    .await?;
+    let routed = route_blocked_document(&test).await?;
+    gate.release.notify_one();
+    assert_hook_refusal(routed).await?;
+    assert_boundary_stop(&test, Some("original answer")).await?;
+    test.codex.shutdown_and_wait().await?;
+    assert_eq!(responses.requests().len(), 1);
+    Ok(())
 }
 
 // Merge-safety anchor: a blocked prompt cannot turn a successful Lite final into unfinished work or release its deferred mail.

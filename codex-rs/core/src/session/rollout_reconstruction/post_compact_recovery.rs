@@ -165,10 +165,21 @@ fn identity_from_compaction(
     if marker.boundary_item_id != boundary_item_id {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     }
+    if let Some(first_live) = &marker.first_live_item_id {
+        if first_live.is_empty() {
+            return Err(PostCompactRecoveryFailureClass::MalformedMarker);
+        }
+        crate::compact::undispatched_input_index(
+            replacement_history.iter().map(|entry| &entry.item),
+            first_live,
+        )
+        .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
+    }
 
     Ok(PostCompactRecoveryIdentity {
         compaction_window_id: compaction_window_id.to_string(),
         boundary_item_id,
+        first_live_item_id: marker.first_live_item_id.clone(),
     })
 }
 

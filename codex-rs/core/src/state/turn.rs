@@ -213,6 +213,12 @@ impl RunningTask {
     }
 }
 
+/// Mail waiting at installation remains session-owned until a user prompt survives.
+struct StartMail {
+    count: usize,
+    interrupted: bool,
+}
+
 /// Mutable state for a single turn.
 #[derive(Default)]
 pub(crate) struct TurnState {
@@ -222,6 +228,9 @@ pub(crate) struct TurnState {
     pending_elicitations: HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>,
     pending_dynamic_tools: HashMap<String, oneshot::Sender<DynamicToolResponse>>,
     pub(crate) pending_input: TurnInputQueue,
+    // Merge-safety anchor: draining an independent injection cannot accept a refused opener.
+    unclaimed_start_mail: Option<StartMail>,
+    pub(crate) stopped_by_start_hook: bool,
     mailbox_delivery_phase: MailboxDeliveryPhase,
     pub(crate) tool_calls: u64,
     pub(crate) has_memory_citation: bool,
@@ -429,15 +438,38 @@ impl TurnState {
         self.pending_dynamic_tools.remove(key)
     }
 
+    pub(crate) fn reserve_start_mail(&mut self, count: usize, interrupted: bool) {
+        self.unclaimed_start_mail = Some(StartMail { count, interrupted });
+        self.mailbox_delivery_phase = MailboxDeliveryPhase::NextTurn;
+    }
+
+    pub(crate) fn claim_start_mail(&mut self) -> Option<usize> {
+        let mail = self.unclaimed_start_mail.take()?;
+        self.accept_mailbox_delivery_for_current_turn();
+        Some(mail.count)
+    }
+
+    pub(crate) fn preserves_interruption(&self) -> bool {
+        self.unclaimed_start_mail
+            .as_ref()
+            .is_some_and(|mail| mail.interrupted)
+    }
+
     pub(crate) fn accept_mailbox_delivery_for_current_turn(&mut self) {
         self.set_mailbox_delivery_phase(MailboxDeliveryPhase::CurrentTurn);
     }
 
     pub(crate) fn accepts_mailbox_delivery_for_current_turn(&self) -> bool {
+        self.unclaimed_start_mail.is_none() && self.accepts_turn_input()
+    }
+
+    pub(crate) fn accepts_turn_input(&self) -> bool {
         // Merge-safety anchor: rejection must expose the original response boundary,
         // not turn a provisional steer into a lasting change of mail eligibility.
-        self.mailbox_delivery_phase == MailboxDeliveryPhase::CurrentTurn
-            || self.pending_input.has_same_turn_work()
+        !self.stopped_by_start_hook
+            && ((self.unclaimed_start_mail.is_none()
+                && self.mailbox_delivery_phase == MailboxDeliveryPhase::CurrentTurn)
+                || self.pending_input.has_same_turn_work())
     }
 
     pub(crate) fn set_mailbox_delivery_phase(&mut self, phase: MailboxDeliveryPhase) {

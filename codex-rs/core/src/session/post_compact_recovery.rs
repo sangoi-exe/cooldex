@@ -45,12 +45,8 @@ impl Session {
                 .map_err(blocked_error)?;
             drop(state);
             if let Some((identity, projection)) = projection
-                && let Err(failure) = insert_post_compact_recovery_packet(
-                    input,
-                    &identity,
-                    projection,
-                    turn_context.undispatched_input_id().as_ref(),
-                )
+                && let Err(failure) =
+                    insert_post_compact_recovery_packet(input, &identity, projection)
             {
                 return Err(self.block_post_compact_recovery(failure).await);
             }
@@ -97,7 +93,6 @@ impl Session {
             input,
             &identity,
             RecoveryProjection::Pending(packet),
-            turn_context.undispatched_input_id().as_ref(),
         ) {
             Ok(()) => Ok(Some(identity)),
             Err(failure) => Err(self.block_post_compact_recovery(failure).await),
@@ -202,7 +197,6 @@ pub(super) fn insert_post_compact_recovery_packet(
     input: &mut Vec<ResponseItem>,
     identity: &PostCompactRecoveryIdentity,
     projection: RecoveryProjection,
-    undispatched_input_id: Option<&ResponseItemId>,
 ) -> Result<(), PostCompactRecoveryFailureClass> {
     let mut boundary_index = None;
     for (index, item) in input.iter().enumerate() {
@@ -217,30 +211,6 @@ pub(super) fn insert_post_compact_recovery_packet(
     let Some(boundary_index) = boundary_index else {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     };
-    let mut insertion_index = match classify_tool_item(&input[boundary_index]) {
-        ToolItemKind::Output => match complete_trailing_tool_batch(&input[..=boundary_index]) {
-            Ok(batch) => batch.range.start,
-            Err(reason) => {
-                warn!(
-                    %reason,
-                    "post-compact recovery boundary ends an invalid native tool batch"
-                );
-                return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
-            }
-        },
-        ToolItemKind::UnsupportedOutput => {
-            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
-        }
-        ToolItemKind::Call | ToolItemKind::UnsupportedCall | ToolItemKind::NonTool => {
-            boundary_index + 1
-        }
-    };
-    // Merge-safety anchor: the durable proof still identifies the last installed item, even when a budget rollover or missing note leaves no summary landmark.
-    if let Some(id) = undispatched_input_id {
-        let index = crate::compact::undispatched_input_index(input.iter(), id)
-            .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
-        insertion_index = insertion_index.min(index);
-    }
     let (directive, reminder) = match projection {
         RecoveryProjection::Pending(packet) => {
             let reminder = packet.handoff().cloned();
@@ -248,22 +218,46 @@ pub(super) fn insert_post_compact_recovery_packet(
         }
         RecoveryProjection::Reminder(note) => (None, Some(note)),
     };
-    // Merge-safety anchor: the proof binds the final replacement item, not the end of the covered conversation. A prepared prefix can have live steering before that proof.
-    if reminder.is_some() {
-        if let Some(checkpoint) = input[..insertion_index].iter().rposition(is_checkpoint) {
-            let removed = input
+    // Merge-safety anchor: the proof binds the final installed item. A typed checkpoint fixes placement even without a note or when later notifications reference an earlier call.
+    let installed = &input[..=boundary_index];
+    // A live injection can itself contain a checkpoint-shaped response item.
+    // Only the historical prefix can identify what the operation summarized.
+    let live_start = identity
+        .first_live_item_id
+        .as_ref()
+        .map(|id| crate::compact::undispatched_input_index(installed.iter(), id))
+        .transpose()
+        .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
+    let historical = &installed[..live_start.unwrap_or(installed.len())];
+    let mut insertion_index = if let Some(checkpoint) = historical.iter().rposition(is_checkpoint) {
+        let removed = if reminder.is_some() {
+            input
                 .extract_if(..checkpoint, |item| !retain_uncovered_content(item))
-                .count();
-            insertion_index = checkpoint + 1 - removed;
+                .count()
         } else {
-            // Budget rollovers have no covered human range. Late native goals are live.
-            while insertion_index > 0
-                && UserGoalUpdate::message_text(&input[insertion_index - 1]).is_some()
-            {
-                insertion_index -= 1;
-            }
+            0
+        };
+        checkpoint + 1 - removed
+    } else if let Some(start) = live_start {
+        start
+    } else {
+        let mut index = match classify_tool_item(&installed[boundary_index]) {
+            ToolItemKind::Output => complete_trailing_tool_batch(installed)
+                .map_err(|reason| {
+                    warn!(%reason, "post-compact recovery boundary ends an invalid native tool batch");
+                    PostCompactRecoveryFailureClass::BoundaryMismatch
+                })?.range.start,
+            ToolItemKind::UnsupportedOutput => return Err(PostCompactRecoveryFailureClass::BoundaryMismatch),
+            ToolItemKind::Call | ToolItemKind::UnsupportedCall | ToolItemKind::NonTool => installed.len(),
+        };
+        while reminder.is_some()
+            && index > 0
+            && UserGoalUpdate::message_text(&installed[index - 1]).is_some()
+        {
+            index -= 1;
         }
-    }
+        index
+    };
     let compaction_window_id = &identity.compaction_window_id;
     if let Some(packet) = directive {
         let mut recovery_item = ContextualUserFragment::into(packet);

@@ -60,6 +60,7 @@ fn compaction(
         post_compact_recovery: marker_boundary_id.map(|boundary_item_id| {
             PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
+                first_live_item_id: None,
                 handoff_preparation: HandoffPreparation::Available,
                 handoff_text: None,
             }
@@ -138,6 +139,7 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
+        first_live_item_id: None,
     };
     let mut input = vec![
         ResponseItem::FunctionCall {
@@ -177,13 +179,8 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
     let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
         .expect("recovery packet");
 
-    insert_post_compact_recovery_packet(
-        &mut input,
-        &identity,
-        RecoveryProjection::Pending(packet),
-        None,
-    )
-    .expect("place recovery before the complete native batch");
+    insert_post_compact_recovery_packet(&mut input, &identity, RecoveryProjection::Pending(packet))
+        .expect("place recovery before the complete native batch");
 
     assert!(matches!(
         &input[0],
@@ -223,7 +220,7 @@ fn applied_reminder_preserves_media_annotations_and_nonhuman_context() {
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
     assert_eq!(input.len(), 3);
     assert_eq!(input[1], checkpoint);
     let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
@@ -243,6 +240,286 @@ fn applied_reminder_preserves_media_annotations_and_nonhuman_context() {
     );
 }
 
+#[tokio::test]
+async fn budget_recovery_distinguishes_retained_and_live_siblings_after_restart() {
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let output = ResponseItem::FunctionCallOutput {
+        id: Some(ResponseItemId::from_server("standalone".into())),
+        call_id: None,
+        name: Some("inspection".into()),
+        namespace: None,
+        output: FunctionCallOutputPayload::from_text("same result".into()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let installed = vec![output, boundary_item(BOUNDARY_ID).item];
+    // The same replacement can contain a retained result or a result that has
+    // never reached the model. The last item's proof cannot distinguish them.
+    for (first, cut) in [("standalone", 0), (BOUNDARY_ID, 1)] {
+        for note in [None, Some("saved work")] {
+            let mut saved = compaction(
+                Some(WINDOW_ID),
+                Some(BOUNDARY_ID),
+                Some(
+                    installed
+                        .iter()
+                        .cloned()
+                        .map(ResponseItemEnvelope::new)
+                        .collect(),
+                ),
+            );
+            let RolloutItem::Compacted(record) = &mut saved else {
+                unreachable!()
+            };
+            let marker = record.post_compact_recovery.as_mut().unwrap();
+            marker.first_live_item_id = Some(ResponseItemId::from_server(first.into()));
+            marker.handoff_text = note.map(str::to_owned);
+            if note.is_none() {
+                marker.handoff_preparation = HandoffPreparation::RequestFailed;
+            }
+            let saved = serde_json::from_value::<RolloutItem>(serde_json::to_value(saved).unwrap())
+                .unwrap();
+            session.state.lock().await.post_compact_recovery =
+                reconstruct(std::slice::from_ref(&saved));
+            let mut input = installed.clone();
+            let identity = session
+                .prepare_post_compact_recovery(&turn, &mut input)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(identity.boundary_item_id, BOUNDARY_ID);
+            assert_eq!(&input[..cut], &installed[..cut]);
+            assert!(
+                matches!(&input[cut], ResponseItem::Message { role, .. } if role == "developer")
+            );
+            assert_eq!(
+                &input[cut + 1 + usize::from(note.is_some())..],
+                &installed[cut..]
+            );
+            let proof = session
+                .state
+                .lock()
+                .await
+                .post_compact_recovery
+                .application_for_sampling_success(&identity, TURN_ID)
+                .unwrap();
+            let applied = reconstruct(&[saved, RolloutItem::PostCompactRecoveryApplied(proof)]);
+            if note.is_some() {
+                let (identity, reminder) = applied.projection_snapshot().unwrap().unwrap();
+                let mut input = installed.clone();
+                insert_post_compact_recovery_packet(&mut input, &identity, reminder).unwrap();
+                assert_eq!(&input[..cut], &installed[..cut]);
+                assert_eq!(&input[cut + 1..], &installed[cut..]);
+            } else {
+                assert_eq!(applied, PostCompactRecoveryRuntimeState::Absent);
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_first_live_id_cannot_reclassify_installed_history() {
+    for (first, expected) in [
+        ("", PostCompactRecoveryFailureClass::MalformedMarker),
+        ("missing", PostCompactRecoveryFailureClass::BoundaryMismatch),
+        (
+            "ambiguous",
+            PostCompactRecoveryFailureClass::BoundaryMismatch,
+        ),
+    ] {
+        let mut saved = compaction(
+            Some(WINDOW_ID),
+            Some(BOUNDARY_ID),
+            Some(vec![
+                boundary_item("ambiguous"),
+                boundary_item("ambiguous"),
+                boundary_item(BOUNDARY_ID),
+            ]),
+        );
+        let RolloutItem::Compacted(record) = &mut saved else {
+            unreachable!()
+        };
+        record
+            .post_compact_recovery
+            .as_mut()
+            .unwrap()
+            .first_live_item_id = Some(ResponseItemId::from_server(first.into()));
+        assert_eq!(
+            reconstruct(&[saved, application(WINDOW_ID, BOUNDARY_ID, TURN_ID)]).blocked_failure(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn restored_checkpoint_places_recovery_before_live_input_on_retry_and_after_application() {
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let mut live = session.response_item_from_user_input(vec![UserInput::Text {
+        text: "live direction".into(),
+        text_elements: Vec::new(),
+    }]);
+    live.set_id(Some(ResponseItemId::from_server(BOUNDARY_ID.into())));
+    let old = boundary_item("old").item;
+    for mut checkpoint in [
+        crate::context::ContextualUserFragment::into(crate::context::CompactionSummary::new(
+            "summary",
+        )),
+        ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "checkpoint".into(),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        ResponseItem::ContextCompaction {
+            id: None,
+            encrypted_content: Some("checkpoint".into()),
+            internal_chat_message_metadata_passthrough: None,
+        },
+    ] {
+        checkpoint.set_id(Some(ResponseItemId::from_server("checkpoint".into())));
+        let live_text = boundary_item("live-before-injected-checkpoint").item;
+        let injected = ResponseItem::Compaction {
+            id: Some(ResponseItemId::from_server("injected".into())),
+            encrypted_content: "not the installer checkpoint".into(),
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let installed = vec![
+            old.clone(),
+            checkpoint.clone(),
+            live_text.clone(),
+            injected,
+            live.clone(),
+        ];
+        for note in [None, Some("saved note")] {
+            let mut saved = compaction(
+                Some(WINDOW_ID),
+                Some(BOUNDARY_ID),
+                Some(
+                    installed
+                        .iter()
+                        .cloned()
+                        .map(ResponseItemEnvelope::new)
+                        .collect(),
+                ),
+            );
+            let RolloutItem::Compacted(record) = &mut saved else {
+                unreachable!()
+            };
+            let marker = record.post_compact_recovery.as_mut().unwrap();
+            marker.first_live_item_id = live_text.id().cloned();
+            marker.handoff_text = note.map(str::to_owned);
+            if note.is_none() {
+                marker.handoff_preparation = HandoffPreparation::RequestFailed;
+            }
+            session.state.lock().await.post_compact_recovery =
+                reconstruct(std::slice::from_ref(&saved));
+            for _ in 0..2 {
+                let mut input = installed.clone();
+                let identity = session
+                    .prepare_post_compact_recovery(&turn, &mut input)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(identity.boundary_item_id, BOUNDARY_ID);
+                assert_eq!(&input[3..], &installed[2..]);
+                let directive = if note.is_some() {
+                    assert_eq!(input[0], checkpoint);
+                    assert!(
+                        matches!(&input[2], ResponseItem::Message { role, content, .. } if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }] if text.contains("saved note")))
+                    );
+                    &input[1]
+                } else {
+                    assert_eq!(&input[..2], &installed[..2]);
+                    &input[2]
+                };
+                assert!(
+                    matches!(directive, ResponseItem::Message { role, .. } if role == "developer")
+                );
+            }
+            let proof = {
+                let state = session.state.lock().await;
+                let recovery = &state.post_compact_recovery;
+                recovery
+                    .application_for_sampling_success(recovery.pending_identity().unwrap(), TURN_ID)
+                    .unwrap()
+            };
+            session.state.lock().await.post_compact_recovery =
+                reconstruct(&[saved, RolloutItem::PostCompactRecoveryApplied(proof)]);
+            let mut input = installed.clone();
+            assert_eq!(
+                session
+                    .prepare_post_compact_recovery(&turn, &mut input)
+                    .await
+                    .unwrap(),
+                None
+            );
+            if note.is_some() {
+                assert_eq!(input[0], checkpoint);
+                assert!(
+                    matches!(&input[1], ResponseItem::Message { role, content, .. } if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }] if text.contains("saved note")))
+                );
+                assert_eq!(&input[2..], &installed[2..]);
+            } else {
+                assert_eq!(input, installed);
+            }
+        }
+    }
+}
+
+#[test]
+fn checkpoint_keeps_delayed_notification_with_its_completed_call() {
+    let identity = PostCompactRecoveryIdentity {
+        compaction_window_id: WINDOW_ID.into(),
+        boundary_item_id: BOUNDARY_ID.into(),
+        first_live_item_id: None,
+    };
+    let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None).unwrap();
+    let output = |id: &str, text: &str| ResponseItem::CustomToolCallOutput {
+        id: Some(ResponseItemId::from_server(id.into())),
+        call_id: "exec-call".into(),
+        name: Some("exec".into()),
+        output: FunctionCallOutputPayload::from_text(text.into()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let suffix = vec![
+        ResponseItem::CustomToolCall {
+            encrypted_content: None,
+            id: Some(ResponseItemId::from_server("call".into())),
+            status: None,
+            call_id: "exec-call".into(),
+            name: "exec".into(),
+            namespace: None,
+            input: "work".into(),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        output("original", "started"),
+        boundary_item("steer").item,
+        output(BOUNDARY_ID, "delayed notification"),
+    ];
+    let mut input = vec![ResponseItem::Compaction {
+        id: Some(ResponseItemId::from_server("checkpoint".into())),
+        encrypted_content: "checkpoint".into(),
+        internal_chat_message_metadata_passthrough: None,
+    }];
+    input.extend_from_slice(&suffix);
+    insert_post_compact_recovery_packet(
+        &mut input,
+        &identity,
+        RecoveryProjection::Pending(packet.clone()),
+    )
+    .unwrap();
+    assert!(matches!(&input[1], ResponseItem::Message { role, .. } if role == "developer"));
+    assert_eq!(&input[2..], suffix.as_slice());
+
+    let mut orphan = vec![output(BOUNDARY_ID, "unpaired")];
+    assert_eq!(
+        insert_post_compact_recovery_packet(
+            &mut orphan,
+            &identity,
+            RecoveryProjection::Pending(packet)
+        ),
+        Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
+    );
+}
+
 #[test]
 fn budget_reminder_precedes_late_goals_without_assuming_a_covered_range() {
     let mut goal =
@@ -255,7 +532,7 @@ fn budget_reminder_precedes_late_goals_without_assuming_a_covered_range() {
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
     assert_eq!(input.len(), 3);
     assert_eq!(input[0], original);
     assert_eq!(input[2], goal);
@@ -323,7 +600,7 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
         application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
     ]);
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
-    insert_post_compact_recovery_packet(&mut input, &identity, projection, None).unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
     let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
     assert_eq!(parts.len(), 11);
     let text = |index: usize| parts[index].content().clone().into_text().unwrap();
@@ -352,6 +629,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
+        first_live_item_id: None,
     };
     let standalone_output = ResponseItem::FunctionCallOutput {
         id: Some(ResponseItemId::from_server(BOUNDARY_ID.to_string())),
@@ -370,7 +648,6 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         &mut standalone_input,
         &identity,
         RecoveryProjection::Pending(standalone_packet),
-        /*undispatched_input_id*/ None,
     )
     .expect("place recovery after the standalone output");
 
@@ -396,7 +673,6 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         &mut server_input,
         &identity,
         RecoveryProjection::Pending(server_packet),
-        /*undispatched_input_id*/ None,
     )
     .expect("place recovery after the server output");
 
@@ -417,6 +693,7 @@ fn marked_compaction_without_application_is_pending() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
+                first_live_item_id: None,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
         ))
@@ -436,6 +713,7 @@ fn saved_handoff_is_pending_without_constructing_a_packet() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
+                first_live_item_id: None,
             },
             PendingPostCompactRecoveryContent::Unprepared {
                 handoff_text: Some(text.to_string()),
@@ -540,6 +818,7 @@ fn latest_compaction_owns_recovery_after_multiple_windows() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: OTHER_WINDOW_ID.to_string(),
                 boundary_item_id: latest_boundary_id.to_string(),
+                first_live_item_id: None,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
         ))

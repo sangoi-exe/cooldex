@@ -1,0 +1,466 @@
+//! Unsent input and delayed Code Mode output across the first consuming request.
+
+use super::*;
+use codex_core::InputWaitOutcome;
+use core_test_support::responses::user_message_item;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+const SUMMARY_PROMPT: &str = "Summarize only dispatched messages.";
+const NOTE: &str = "Resume the interrupted conversation.";
+
+fn smaller_photo_model() -> TestCodexBuilder {
+    gated_request()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(|config| {
+            config.model_context_window = None;
+            config.model_auto_compact_token_limit = Some(220_000);
+            config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+            config
+                .features
+                .disable(Feature::TokenBudget)
+                .expect("use local summary");
+            config.model_provider.name = "Local compaction test".into();
+            config.compact_prompt = Some(SUMMARY_PROMPT.into());
+            for model in &mut config.model_catalog.as_mut().expect("test models").models {
+                model.use_responses_lite = false;
+                model
+                    .model_messages
+                    .as_mut()
+                    .expect("model messages")
+                    .instructions_template = Some(format!("Instructions for {}.", model.slug));
+                if model.slug == MODEL_A {
+                    model.context_window = Some(208_000);
+                    model.effective_context_window_percent = 95;
+                }
+            }
+        })
+}
+
+async fn mount_suffix_handoff(
+    server: &wiremock::MockServer,
+) -> core_test_support::responses::ResponseMock {
+    mount_pre_compact_handoff_once(
+        server,
+        sse(vec![
+            ev_assistant_message("note", NOTE),
+            ev_completed("handoff"),
+        ]),
+    )
+    .await
+}
+
+fn assert_live_suffix(
+    handoff: &ResponsesRequest,
+    compact: &ResponsesRequest,
+    receiving: &ResponsesRequest,
+    live_text: &[&str],
+) -> Vec<Value> {
+    assert!(compact.body_contains_text(SUMMARY_PROMPT));
+    for request in [handoff, compact] {
+        assert!(request.message_input_image_urls("user").is_empty());
+        for text in live_text {
+            assert!(
+                !request.body_contains_text(text),
+                "maintenance received live input"
+            );
+        }
+    }
+    assert_eq!(receiving.body_json()["model"], MODEL_A);
+    assert!(receiving.body_contains_text("Dispatched history summary"));
+    assert_eq!(receiving.message_input_image_urls("user"), [PHOTO]);
+    let developer = receiving.message_input_texts("developer").join("\n");
+    assert_eq!(developer.matches("<model_switch>").count(), 1);
+    assert_eq!(
+        developer
+            .matches(&format!("Instructions for {MODEL_A}."))
+            .count(),
+        1
+    );
+    let input = receiving.input();
+    let note = continuation_note_index(&input, NOTE);
+    assert!(
+        input[..note].iter().any(|item| item["role"] == "developer"
+            && item.to_string().contains("<post_compact_recovery>"))
+    );
+    let all_input = serde_json::to_string(&input).expect("serialize request input");
+    let suffix = &input[note + 1..];
+    let live = serde_json::to_string(suffix).expect("serialize live input");
+    for (index, &text) in live_text.iter().enumerate() {
+        assert_eq!(all_input.matches(text).count(), 1, "live input {index}");
+        assert!(
+            live.contains(text),
+            "recovery must precede live input {index}"
+        );
+    }
+    assert!(live.contains(PHOTO));
+    suffix.to_vec()
+}
+
+#[derive(Clone, Copy)]
+enum EarlierInput {
+    Text,
+    Notification,
+    StandaloneOutput,
+}
+
+#[test_case(EarlierInput::Text; "text")]
+#[test_case(EarlierInput::Notification; "notified input")]
+#[test_case(EarlierInput::StandaloneOutput; "named standalone output")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipped_input_precedes_later_photo_after_compaction(earlier: EarlierInput) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let handoff = mount_suffix_handoff(&server).await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("initial"),
+                pause_call("before-input"),
+                ev_completed_with_tokens("initial", /*total_tokens*/ 198_500),
+            ]),
+            sse(vec![
+                ev_assistant_message("summary", "Dispatched history summary"),
+                ev_completed("compact"),
+            ]),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let test = smaller_photo_model().build_with_auto_env(&server).await?;
+    let thread = &test.codex;
+    let paused = start_paused_turn(thread).await?;
+    let home = test.codex_home_path();
+    let hold = home.join("hold-request");
+    std::fs::write(&hold, "")?;
+    match earlier {
+        EarlierInput::Text => steer_text(thread, &paused.turn_id).await?,
+        EarlierInput::Notification => {
+            let mut omitted = user_message_item("not in model history");
+            let ResponseItem::Message { role, .. } = &mut omitted else {
+                unreachable!()
+            };
+            *role = "system".into();
+            thread
+                .inject_if_running(vec![omitted, user_message_item(TEXT)])
+                .await
+                .expect("notify active turn");
+        }
+        EarlierInput::StandaloneOutput => {
+            let output = serde_json::from_value(json!({
+                "type": "function_call_output", "name": "inspection", "namespace": "example", "output": TEXT
+            }))?;
+            let request = TurnInputRequest::new(TurnInput::ResponseItem(output));
+            assert_eq!(
+                thread.steer_turn(request, paused.turn_id.clone()).await?,
+                SteerSubmission::Steered {
+                    turn_id: paused.turn_id.clone()
+                }
+            );
+        }
+    }
+    answer_paused_turn(thread, &paused.turn_id).await?;
+    let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
+    assert_eq!(pre[0]["model"], MODEL_B);
+    apply_turn_settings(
+        thread,
+        &paused.turn_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_A.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(
+            photo_request(),
+            TurnInputMode::Steer {
+                expected_turn_id: paused.turn_id.clone(),
+            },
+            Some(UserMessageAttachment::Image),
+        )
+        .await
+        .expect("route photo")
+    else {
+        panic!("photo must steer the held turn");
+    };
+    assert_eq!(responses.requests().len(), 1);
+    std::fs::remove_file(hold)?;
+    assert_eq!(
+        receipt.await.expect("record photo"),
+        UserMessageAdmission::Steered {
+            turn_id: paused.turn_id
+        }
+    );
+    wait_for_successful_turn(thread).await;
+
+    let requests = responses.requests();
+    let [initial, compact, receiving] = requests.as_slice() else {
+        panic!("expected exactly one summary before delivery");
+    };
+    assert_eq!(initial.body_json()["model"], MODEL_B);
+    assert!(initial.body_contains_text(&format!("Instructions for {MODEL_B}.")));
+    let suffix = assert_live_suffix(
+        &handoff.single_request(),
+        compact,
+        receiving,
+        &[TEXT, CAPTION],
+    );
+    let first = suffix
+        .iter()
+        .position(|item| match earlier {
+            EarlierInput::Text | EarlierInput::Notification => {
+                item["role"] == "user" && item["content"][0]["text"] == TEXT
+            }
+            EarlierInput::StandaloneOutput => {
+                item["type"] == "function_call_output"
+                    && item["name"] == "inspection"
+                    && item["namespace"] == "example"
+                    && item["output"] == TEXT
+            }
+        })
+        .expect("original input kind and content");
+    assert!(suffix[first + 1..].iter().any(|item| item["role"] == "user"
+        && item["content"][0]["image_url"] == PHOTO
+        && item["content"][1]["text"] == CAPTION));
+    Ok(())
+}
+
+#[derive(Clone)]
+struct NotificationGate(Arc<Notify>);
+
+impl ToolContributor for NotificationGate {
+    fn tools(
+        &self,
+        _session_store: &ExtensionData,
+        _thread_store: &ExtensionData,
+    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+        vec![Arc::new(self.clone())]
+    }
+}
+
+impl<'call> ToolExecutor<ToolCall<'call>> for NotificationGate {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("hold_notification")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        ToolSpec::Function(codex_tools::ResponsesApiTool {
+            name: "hold_notification".into(),
+            description: "Hold the background cell until the photo has been recorded.".into(),
+            strict: false,
+            parameters: codex_tools::JsonSchema::default(),
+            output_schema: None,
+            defer_loading: None,
+        })
+    }
+
+    fn handle<'a>(&'a self, _call: ToolCall<'call>) -> ToolExecutorFuture<'a>
+    where
+        'call: 'a,
+    {
+        Box::pin(async move {
+            self.0.notified().await;
+            Ok(Box::new(JsonToolOutput::new(json!({"released": true}))) as Box<dyn ToolOutput>)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_exec_notification_keeps_its_call_across_photo_compaction() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const CALL: &str = "background-exec";
+    const RESULT: &str = "delayed inspection result";
+    let server = start_mock_server().await;
+    let handoff = mount_suffix_handoff(&server).await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("yield"),
+                ev_custom_tool_call(
+                    CALL,
+                    "exec",
+                    r#"// @exec: {"yield_time_ms": 1}
+await tools.hold_notification({});
+notify("delayed " + "inspection result");"#,
+                ),
+                ev_completed("yield"),
+            ]),
+            sse(vec![
+                ev_response_created("pause"),
+                pause_call("before-photo"),
+                ev_completed_with_tokens("pause", /*total_tokens*/ 190_000),
+            ]),
+            sse(vec![
+                ev_assistant_message("summary", "Dispatched history summary"),
+                ev_completed("compact"),
+            ]),
+            sse_completed("done"),
+        ],
+    )
+    .await;
+    let release = Arc::new(Notify::new());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_contributor(Arc::new(NotificationGate(Arc::clone(&release))));
+    let test = smaller_photo_model()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::CodeMode)
+                .expect("enable exec");
+            for model in &mut config.model_catalog.as_mut().expect("test models").models {
+                model.tool_mode = Some(ToolMode::CodeMode);
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let paused = start_paused_turn(thread).await?;
+    let requests = responses.requests();
+    let [_, before_photo] = requests.as_slice() else {
+        panic!("expected the pause after exec yielded");
+    };
+    let (output, _) = before_photo
+        .custom_tool_call_output_content_and_success(CALL)
+        .expect("exec result");
+    assert!(
+        output
+            .expect("cell output")
+            .starts_with("Script running with cell ID ")
+    );
+    apply_turn_settings(
+        thread,
+        &paused.turn_id,
+        TurnSettingsUpdate {
+            model: Some(MODEL_A.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let home = test.codex_home_path();
+    let hold = home.join("hold-request");
+    std::fs::write(&hold, "")?;
+    let UserMessageRouting::Pending(receipt) = thread
+        .submit_user_input_for_recording(
+            photo_request(),
+            TurnInputMode::Steer {
+                expected_turn_id: paused.turn_id.clone(),
+            },
+            Some(UserMessageAttachment::Image),
+        )
+        .await
+        .expect("route photo")
+    else {
+        panic!("photo must steer the paused turn");
+    };
+    answer_paused_turn(thread, &paused.turn_id).await?;
+    assert_eq!(
+        receipt.await.expect("record photo"),
+        UserMessageAdmission::Steered {
+            turn_id: paused.turn_id.clone()
+        }
+    );
+    let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
+    assert_eq!(pre[0]["model"], MODEL_A);
+    release.notify_one();
+    assert_eq!(
+        thread
+            .wait_for_input_activity(&paused.turn_id, Duration::from_secs(10))
+            .await,
+        InputWaitOutcome::Steered
+    );
+    // Skip the held request and exceed A's remaining headroom on the next drain,
+    // after the notification has joined the unsent photo.
+    let text = format!("Inspect the remaining material: {}", "x".repeat(40_000));
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: text.clone(),
+        text_elements: Vec::new(),
+    }]);
+    assert_eq!(
+        thread.steer_turn(request, paused.turn_id.clone()).await?,
+        SteerSubmission::Steered {
+            turn_id: paused.turn_id
+        }
+    );
+    std::fs::remove_file(hold)?;
+    wait_for_successful_turn(thread).await;
+
+    let requests = responses.requests();
+    let [_, _, compact, receiving] = requests.as_slice() else {
+        panic!("expected only summary and generation after the pause");
+    };
+    let suffix = assert_live_suffix(
+        &handoff.single_request(),
+        compact,
+        receiving,
+        &[CAPTION, RESULT, &text],
+    );
+    let calls = receiving.inputs_of_type("custom_tool_call");
+    assert_eq!(calls, before_photo.inputs_of_type("custom_tool_call"));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], CALL);
+    let input = receiving.input();
+    let call = input
+        .iter()
+        .position(|item| item["type"] == "custom_tool_call")
+        .expect("originating call");
+    let result = suffix
+        .iter()
+        .position(|item| {
+            item["type"] == "custom_tool_call_output"
+                && item["call_id"] == CALL
+                && item["name"] == "exec"
+                && item["output"] == RESULT
+        })
+        .expect("paired notification");
+    assert!(call < input.len() - suffix.len() + result);
+    assert!(
+        suffix[..result]
+            .iter()
+            .any(|item| item.to_string().contains(PHOTO))
+    );
+    assert!(
+        suffix[result + 1..]
+            .iter()
+            .any(|item| item["content"][0]["text"] == text)
+    );
+    thread.shutdown_and_wait().await?;
+    let path = thread.rollout_path().expect("rollout path");
+    let history = codex_rollout::RolloutRecorder::get_rollout_history(&path).await?;
+    let items = history.get_rollout_items();
+    let original = items
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::ResponseItem(envelope)
+                if matches!(&envelope.item,
+                    ResponseItem::CustomToolCallOutput { call_id, output, .. }
+                        if call_id == CALL && output.text_content() == Some(RESULT)
+                ) =>
+            {
+                Some(envelope)
+            }
+            _ => None,
+        })
+        .expect("recorded exec notification");
+    assert!(
+        original
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.history_truncation_token_limit.is_some())
+    );
+    let replacement = items
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(checkpoint) => checkpoint.replacement_history.as_ref(),
+            _ => None,
+        })
+        .expect("installed replacement");
+    assert!(
+        replacement.contains(original),
+        "preserve the annotated notification"
+    );
+    Ok(())
+}

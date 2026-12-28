@@ -5560,6 +5560,102 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         .expect("parent shutdown should submit");
 }
 
+#[tokio::test]
+async fn fork_rebases_first_live_mail_only_when_filtered() {
+    let harness = AgentControlHarness::new().await;
+    let (parent_id, parent) = harness.start_thread().await;
+    let mut historical = user_message("retained");
+    historical.set_id(Some(ResponseItemId::new("msg")));
+    let mut mail = InterAgentCommunication::new(
+        AgentPath::root(),
+        AgentPath::root().join("worker").unwrap(),
+        Vec::new(),
+        "parent mail".to_string(),
+        /*trigger_turn*/ true,
+    )
+    .to_model_input_item();
+    let mail_id = ResponseItemId::new("am");
+    mail.set_id(Some(mail_id.clone()));
+    let mut live = user_message("live");
+    let live_id = ResponseItemId::new("msg");
+    live.set_id(Some(live_id.clone()));
+    let window_id = uuid::Uuid::now_v7().to_string();
+    let checkpoint = CompactedItem {
+        message: String::new(),
+        replacement_history: Some(vec![historical.into(), mail.into(), live.into()]),
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: Some(1),
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: Some(window_id.clone()),
+        post_compact_recovery: Some(codex_history::PostCompactRecoveryMarker {
+            boundary_item_id: live_id.to_string(),
+            first_live_item_id: Some(mail_id.clone()),
+            handoff_preparation: codex_history::HandoffPreparation::NotAttempted,
+            handoff_text: None,
+        }),
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    };
+    let _ = parent
+        .session
+        .persist_rollout_items(&[
+            RolloutItem::Compacted(Box::new(checkpoint)),
+            rollout_response_item(spawn_agent_call("fork")),
+        ])
+        .await
+        .expect("persist parent checkpoint");
+    let state = harness.control.runtime.upgrade().unwrap();
+    let source = thread_spawn_source(
+        parent_id,
+        &parent.session_source,
+        1,
+        None,
+        Some("worker".to_string()),
+    )
+    .unwrap();
+    let options = SpawnAgentOptions {
+        fork_parent_spawn_call_id: Some("fork".to_string()),
+        fork_mode: Some(SpawnAgentForkMode::FullHistory),
+        ..Default::default()
+    };
+    let mut config = harness.config.clone();
+    for (preserve, expected) in [(false, &live_id), (true, &mail_id)] {
+        config.multi_agent_v2.preserve_fork_prefix = preserve;
+        let prepared = crate::agent::history::prepare_forked_history(
+            &state,
+            &source,
+            &options,
+            &config,
+            MultiAgentVersion::V2,
+        )
+        .await
+        .expect("prepare child history");
+        let codex_history::InitialHistory::Forked(items) = prepared.initial_history else {
+            panic!("expected forked history");
+        };
+        let copied = items
+            .iter()
+            .find_map(|item| match item {
+                RolloutItem::Compacted(checkpoint) => Some(checkpoint),
+                _ => None,
+            })
+            .expect("copied checkpoint");
+        let marker = copied.post_compact_recovery.as_ref().unwrap();
+        assert_eq!(marker.first_live_item_id.as_ref(), Some(expected));
+        assert_eq!(marker.boundary_item_id, live_id.to_string());
+        assert_eq!(copied.window_id.as_ref(), Some(&window_id));
+        assert_eq!(
+            copied.replacement_history.as_ref().unwrap()[1].id(),
+            Some(expected)
+        );
+    }
+    parent.submit(Op::Shutdown {}).await.unwrap();
+}
+
 #[test_case::test_case(true, false; "marked catalog hints filtered fork")]
 #[test_case::test_case(false, false; "unmarked bundled hints filtered fork")]
 #[test_case::test_case(true, true; "marked catalog hints preserved prefix")]

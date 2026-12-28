@@ -17,11 +17,16 @@ use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 
-const CAPTION: &str = "inspect the steered photo";
-const TEXT: &str = "ordinary text steer";
-const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+#[path = "attachment_resume.rs"]
+mod resume;
+#[path = "attachment_suffix.rs"]
+mod suffix;
 
-fn attachment_test() -> TestCodexBuilder {
+pub(super) const CAPTION: &str = "inspect the steered photo";
+const TEXT: &str = "ordinary text steer";
+pub(super) const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+pub(super) fn attachment_test() -> TestCodexBuilder {
     step_settings_test()
         .with_config(trust_discovered_hooks)
         .with_config(|config| {
@@ -52,7 +57,7 @@ esac"#,
     })
 }
 
-fn photo_request() -> TurnInputRequest {
+pub(super) fn photo_request() -> TurnInputRequest {
     TurnInputRequest::new(TurnInput::UserInput {
         client_id: Some("steered-photo".into()),
         content: vec![
@@ -263,6 +268,13 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
                 .expect("use foreground compaction");
             config.compact_prompt = Some(COMPACT_PROMPT.into());
             config.model_provider.name = if rollover == Rollover::ForegroundV2 {
+                config
+                    .features
+                    .enable(Feature::ReasoningEffortOverride)
+                    .unwrap();
+                for model in &mut config.model_catalog.as_mut().expect("test models").models {
+                    model.supports_reasoning_effort_updates = true;
+                }
                 "OpenAI"
             } else {
                 "Local compaction test"
@@ -278,6 +290,7 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         &paused.turn_id,
         TurnSettingsUpdate {
             model: Some(MODEL_A.into()),
+            effort: (rollover == Rollover::ForegroundV2).then_some(Some(ReasoningEffort::High)),
             ..Default::default()
         },
     )
@@ -340,6 +353,8 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         (Rollover::ForegroundV2, [compact]) => {
             assert_eq!(compact.inputs_of_type("compaction_trigger").len(), 1);
             assert_eq!(receiving.inputs_of_type("compaction").len(), 1);
+            assert_eq!(receiving.body_json()["reasoning"]["effort"], "high");
+            assert!(receiving.inputs_of_type("configuration_update").is_empty());
         }
         (Rollover::Local | Rollover::ConsumingModelLimit, [compact]) => {
             assert!(compact.body_contains_text(COMPACT_PROMPT));
@@ -359,7 +374,28 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         assert!(!request.body_contains_text(TEXT));
     }
     assert_eq!(receiving.body_json()["model"], MODEL_A);
-    assert!(receiving.body_contains_text("<post_compact_recovery>"));
+    let note = assert_photo_after_note(
+        receiving,
+        [CAPTION].into_iter().chain((!hard_limit).then_some(TEXT)),
+    )?;
+    let input = receiving.input();
+    let directive = input[..note].last().expect("directive before note");
+    assert_eq!(directive["role"], "developer");
+    assert!(
+        directive["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
+    );
+    if rollover == Rollover::TokenBudget {
+        resume::assert_budget_recovery(&test).await?;
+    }
+    Ok(())
+}
+
+fn assert_photo_after_note(
+    receiving: &ResponsesRequest,
+    texts: impl IntoIterator<Item = &'static str>,
+) -> Result<usize> {
     assert_eq!(receiving.message_input_image_urls("user"), [PHOTO]);
     let input = receiving.input();
     let note = continuation_note_index(&input, "Continue after the pause.");
@@ -370,11 +406,11 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         .flatten();
     assert!(unsent.any(|part| part["image_url"] == PHOTO));
     let all_input = serde_json::to_string(&input)?;
-    for expected in [CAPTION].into_iter().chain((!hard_limit).then_some(TEXT)) {
+    for expected in texts {
         assert!(unsent.any(|part| part["text"] == expected));
         assert_eq!(all_input.matches(expected).count(), 1);
     }
-    Ok(())
+    Ok(note)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

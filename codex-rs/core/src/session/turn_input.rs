@@ -1132,8 +1132,8 @@ impl Session {
             if let Some(selection) = selection {
                 // A previous attachment may have been recorded before its request was sent.
                 // Both must fit the same step even if the operator has since changed models.
-                let selection = match active_turn_context.pending_attachment() {
-                    Some(pending) => pending.selection.clone(),
+                let selection = match active_turn_context.attachment_selection() {
+                    Some(pending) => pending,
                     None => match selection {
                         Ok(selection) => selection,
                         Err(_) => return Err(SteerInputError::NoActiveTurn(retained_input)),

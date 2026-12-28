@@ -72,12 +72,27 @@ const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 
 // Merge-safety anchor: only the prefix before the first undispatched message may be summarized.
 pub(crate) fn undispatched_input_index<'a>(
-    items: impl Iterator<Item = &'a ResponseItem>,
+    items: impl Iterator<Item = &'a ResponseItem> + Clone,
     id: &ResponseItemId,
 ) -> CodexResult<usize> {
-    let mut matches = items.enumerate().filter(|(_, item)| item.id() == Some(id));
+    let mut matches = items
+        .clone()
+        .enumerate()
+        .filter(|(_, item)| item.id() == Some(id));
     match (matches.next(), matches.next()) {
-        (Some((index, _)), None) => Ok(index),
+        (Some((index, item)), None) => {
+            // A previous replacement may have restored the call immediately before
+            // the first live output. A second rollover must not separate them.
+            if index > 0
+                && items
+                    .take(index)
+                    .last()
+                    .is_some_and(|call| crate::tool_batch::is_paired_output(call, item))
+            {
+                return Ok(index - 1);
+            }
+            Ok(index)
+        }
         _ => Err(CodexErr::Fatal(
             "undispatched input has no unique compaction boundary".into(),
         )),
@@ -518,7 +533,7 @@ async fn run_compact_task_inner_impl(
                     retries = 0;
                     continue;
                 }
-                sess.set_total_tokens_full(turn_context.as_ref()).await;
+                sess.set_total_tokens_full(&step_context).await;
                 return Err(e);
             }
             Err(e) if retries < max_retries => {
