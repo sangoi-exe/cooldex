@@ -48,6 +48,7 @@ fn create_request_user_input_sse_response(call_id: &str) -> anyhow::Result<Strin
     ]))
 }
 
+// Merge-safety anchor: client failure returns no submitted question keys, even though the tool completes normally.
 #[test_case::test_case(false; "submitted")]
 #[test_case::test_case(true; "client error")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

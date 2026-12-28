@@ -33,6 +33,7 @@ async fn archive_and_receive(
     Ok(())
 }
 
+// Merge-safety anchor: replaying old discovery data cannot dispose of an editor created after reattachment.
 #[tokio::test]
 async fn discovery_cannot_retire_a_fresh_picker_answer_after_back() -> Result<()> {
     use crate::app::backend_sessions::BackendSessions;

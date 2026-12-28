@@ -717,6 +717,7 @@ fn post_tool_use_feedback_output_preserves_fallback_token_limit_override(
     );
 }
 
+// Merge-safety anchor: replacement feedback must not inherit the original answer's first-dispatch protection.
 #[test]
 fn post_tool_use_feedback_replaces_the_human_submission() {
     let answer = AnyToolResult {
