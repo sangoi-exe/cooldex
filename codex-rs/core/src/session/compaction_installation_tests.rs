@@ -1,6 +1,8 @@
 use super::*;
 use crate::session::post_compact_recovery::insert_post_compact_recovery_packet;
 use crate::state::PostCompactRecoveryFailureClass;
+use pretty_assertions::assert_eq;
+use test_case::test_case;
 
 #[test_case(true; "checkpoint")]
 #[test_case(false; "live contribution")]
