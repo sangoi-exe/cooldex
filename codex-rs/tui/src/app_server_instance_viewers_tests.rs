@@ -83,7 +83,11 @@ temp_root = {sessions:?}
         ))
         .write(home.path())?;
 
-    let started = AppServerInstance::start(isolated_instance_launch(home.path())?).await?;
+    let started = AppServerInstance::start(isolated_instance_launch(
+        home.path(),
+        /*ignore_project_config*/ true,
+    )?)
+    .await?;
     let mut client = started.client;
     let mut roots = Vec::new();
     for id in 1..=2 {

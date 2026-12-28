@@ -51,7 +51,7 @@ const PARENT_HELPER_READY_ENV: &str = "CODEX_TEST_INSTANCE_PARENT_HELPER_READY";
 const SIGNAL_HELPER_READY_ENV: &str = "CODEX_TEST_INSTANCE_SIGNAL_HELPER_READY";
 const SIGNAL_HELPER_IGNORE_TERM_ENV: &str = "CODEX_TEST_INSTANCE_SIGNAL_HELPER_IGNORE_TERM";
 const TEST_INSTANCE_ENDPOINT_ENV: &str = "CODEX_TEST_INSTANCE_ENDPOINT";
-const TEST_INSTANCE_ISOLATED_ENV: &str = "CODEX_TEST_INSTANCE_ISOLATED";
+const TEST_INSTANCE_IGNORE_PROJECT_CONFIG: &str = "CODEX_TEST_INSTANCE_IGNORE_PROJECT_CONFIG";
 
 #[cfg(target_arch = "x86_64")]
 #[path = "app_server_instance_viewers_tests.rs"]
@@ -186,15 +186,16 @@ async fn app_server_child_helper() -> Result<()> {
     let Some(socket_path) = std::env::var_os(TEST_INSTANCE_ENDPOINT_ENV).map(PathBuf::from) else {
         return Ok(());
     };
-    let loader_overrides = if std::env::var_os(TEST_INSTANCE_ISOLATED_ENV).is_some() {
-        codex_config::LoaderOverrides {
-            ignore_project_config: true,
-            ignore_user_and_project_exec_policy_rules: true,
-            ..codex_config::LoaderOverrides::without_managed_config_for_tests()
-        }
-    } else {
-        codex_config::LoaderOverrides::default()
-    };
+    let loader_overrides =
+        if let Ok(ignore_project_config) = std::env::var(TEST_INSTANCE_IGNORE_PROJECT_CONFIG) {
+            codex_config::LoaderOverrides {
+                ignore_project_config: ignore_project_config.parse()?,
+                ignore_user_and_project_exec_policy_rules: true,
+                ..codex_config::LoaderOverrides::without_managed_config_for_tests()
+            }
+        } else {
+            codex_config::LoaderOverrides::default()
+        };
     codex_app_server::run_main_with_transport_options(
         codex_arg0::Arg0DispatchPaths {
             codex_self_exe: Some(std::env::current_exe()?),
@@ -635,7 +636,10 @@ async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Resu
     Ok(())
 }
 
-pub(crate) fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunch> {
+pub(crate) fn isolated_instance_launch(
+    home: &Path,
+    ignore_project_config: bool,
+) -> Result<InstanceChildLaunch> {
     let test_exe = std::env::current_exe()?;
     let test_exe = test_exe.to_string_lossy();
     let test_exe = shlex::try_quote(test_exe.as_ref())?;
@@ -650,7 +654,7 @@ pub(crate) fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunc
     // The child enters the app-server through libtest. Keep the runner's stack budget while removing account and provider environment.
     writeln!(
         file,
-        "#!/bin/sh\nexec /usr/bin/env -i HOME={home_arg} CODEX_HOME={home_arg} XDG_CONFIG_HOME={home_arg} XDG_CACHE_HOME={home_arg} XDG_DATA_HOME={home_arg} TMPDIR={home_arg} PATH=/usr/bin:/bin RUST_MIN_STACK=\"${{RUST_MIN_STACK:-8388608}}\" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null CODEX_TEST_INSTANCE_ENDPOINT=\"$CODEX_TEST_INSTANCE_ENDPOINT\" CODEX_TEST_INSTANCE_ISOLATED=1 {test_exe} --exact app_server_instance::tests::app_server_child_helper --ignored --nocapture"
+        "#!/bin/sh\nexec /usr/bin/env -i HOME={home_arg} CODEX_HOME={home_arg} XDG_CONFIG_HOME={home_arg} XDG_CACHE_HOME={home_arg} XDG_DATA_HOME={home_arg} TMPDIR={home_arg} PATH=/usr/bin:/bin RUST_MIN_STACK=\"${{RUST_MIN_STACK:-8388608}}\" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null CODEX_TEST_INSTANCE_ENDPOINT=\"$CODEX_TEST_INSTANCE_ENDPOINT\" {TEST_INSTANCE_IGNORE_PROJECT_CONFIG}={ignore_project_config} {test_exe} --exact app_server_instance::tests::app_server_child_helper --ignored --nocapture"
     )?;
     file.sync_all()?;
     instance_launch_for_exe(home, wrapper)
@@ -760,7 +764,11 @@ async fn private_instance_defers_warm_stdio_until_first_tool_call() -> Result<()
         ))
         .write(home.path())?;
 
-    let started = AppServerInstance::start(isolated_instance_launch(home.path())?).await?;
+    let started = AppServerInstance::start(isolated_instance_launch(
+        home.path(),
+        /*ignore_project_config*/ true,
+    )?)
+    .await?;
     let backend = started
         .supervisor
         .child_identity()

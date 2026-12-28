@@ -428,7 +428,18 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
     let (mut original, mut original_events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let (mut restoring, mut restoring_events, _other_ops) =
         Box::pin(make_test_app_with_channels()).await;
-    trust_test_project(&mut restoring)?;
+    // The picker reads trust from the shared server, not from either client's home.
+    let project = home.path().join("project");
+    std::fs::create_dir(&project)?;
+    original.config.cwd = project.abs();
+    restoring.config.cwd = project.abs();
+    restoring.harness_overrides.cwd = Some(project.clone());
+    crate::legacy_core::config::set_project_trust_level(
+        home.path(),
+        &project,
+        codex_protocol::config_types::TrustLevel::Trusted,
+    )
+    .map_err(std::io::Error::other)?;
     let id = ThreadId::from_string(
         &app_test_support::create_fake_rollout(
             home.path(),
@@ -440,7 +451,11 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
         )
         .expect("shared rollout"),
     )?;
-    let started = AppServerInstance::start(isolated_instance_launch(home.path())?).await?;
+    let started = AppServerInstance::start(isolated_instance_launch(
+        home.path(),
+        /*ignore_project_config*/ false,
+    )?)
+    .await?;
     let backend = BackendId::new();
     let mut second = AppServerSession::new(
         backend,
@@ -488,7 +503,16 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
     Box::pin(restoring.apply_resume_picker_outcome(&mut tui, &mut second, outcome)).await?;
     drain_app_events(&mut restoring, &mut tui, &mut second, &mut restoring_events).await?;
     restoring.record_conversation(backend);
-    assert_eq!(restoring.current_displayed_thread_id(), Some(id));
+    assert_eq!(
+        restoring.current_displayed_thread_id(),
+        Some(id),
+        "picker transcript: {:?}",
+        restoring
+            .transcript_cells
+            .iter()
+            .map(|cell| lines_to_single_string(&cell.display_lines(120)))
+            .collect::<Vec<_>>()
+    );
     super::session_lifecycle_requests::type_question_answer(&mut restoring, id);
     // The old connection can see a loaded thread without owning its new subscription.
     assert_ne!(
