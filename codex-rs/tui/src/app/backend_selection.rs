@@ -376,18 +376,23 @@ impl App {
             let owner = target.backend_id;
             let outgoing = backends.displayed_owner();
             // Merge-safety anchor: take the deferred receipt before any refusal. Only a successful local attachment can supersede an archive.
-            let restored = self
-                .navigation
-                .deferred_restore
-                .take_if(|restore| restore.target == (owner, target.thread_id));
+            let restored = backends.slot(owner).and_then(|slot| {
+                backends
+                    .session_at_mut(slot)
+                    .take_picker_restore(target.thread_id)
+            });
             if owner == outgoing {
-                return self
+                let destination = backends.session_at_mut(displayed_session);
+                destination.set_picker_restore(restored);
+                let result = self
                     .apply_resume_picker_selection(
                         tui,
-                        backends.session_at_mut(displayed_session),
+                        destination,
                         SessionSelection::Resume(target),
                     )
                     .await;
+                destination.set_picker_restore(None);
+                return result;
             }
             if self.windows_sandbox_blocks_thread_switch() {
                 return Ok(AppRunControl::Continue);
@@ -454,13 +459,13 @@ impl App {
                     }
                 }
             }
+            destination.set_picker_restore(restored);
             let control = self
                 .activate_prepared_session(tui, destination, prepared)
-                .await?;
+                .await;
+            destination.set_picker_restore(None);
+            let control = control?;
             backends.displayed = destination_slot;
-            if restored.is_some_and(|restore| restore.awaiting_unarchive) {
-                self.confirm_picker_restore(owner, thread_id);
-            }
             if let Some(mut input) = self.agents_overview.input_states.remove(&thread_id) {
                 let blank = self.agents_overview.blank_sessions.contains_key(&thread_id);
                 let settings = blank

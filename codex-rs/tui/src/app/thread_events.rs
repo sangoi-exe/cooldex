@@ -109,16 +109,64 @@ impl ThreadEventStore {
         events: impl Iterator<Item = &'a ThreadBufferedEvent>,
         input: &mut ThreadInputState,
     ) -> HashSet<&'a str> {
+        Self::fold_input_evidence(
+            turns,
+            events.filter_map(|event| match event {
+                ThreadBufferedEvent::Notification(notification) => Some(notification.as_ref()),
+                _ => None,
+            }),
+            input,
+        )
+    }
+
+    // Merge-safety anchor: only a newly received start can bind standalone shell or compact work; a replayed start may predate the submission.
+    pub(super) fn settle_live_input(
+        notification: &ServerNotification,
+        input: &mut ThreadInputState,
+    ) {
+        match notification {
+            ServerNotification::TurnStarted(start) => input.bind_receiptless_start(&start.turn.id),
+            ServerNotification::Error(error) if Self::terminal_error(error) => {
+                input.bind_receiptless_start(&error.turn_id);
+            }
+            ServerNotification::ItemStarted(_)
+            | ServerNotification::ItemCompleted(_)
+            | ServerNotification::TurnCompleted(_) => {}
+            _ => return,
+        }
+        Self::fold_input_evidence(std::iter::empty(), std::iter::once(notification), input);
+    }
+
+    fn terminal_error(error: &codex_app_server_protocol::ErrorNotification) -> bool {
+        !error.will_retry
+            && !matches!(
+                error.error.codex_error_info,
+                Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+            )
+    }
+
+    fn fold_input_evidence<'a>(
+        turns: impl Iterator<Item = &'a Turn>,
+        notifications: impl Iterator<Item = &'a ServerNotification>,
+        input: &mut ThreadInputState,
+    ) -> HashSet<&'a str> {
         let mut terminals = HashMap::new();
         let mut confirmed = HashSet::new();
-        let mut receipt = |turn_id: &str, item: &'a ThreadItemPayload| {
+        let mut receipt = |turn_id: &str, item: &'a ThreadItemPayload, committed: bool| {
             if let ThreadItemPayload::UserMessage {
-                client_id: Some(client_id),
-                ..
+                client_id, content, ..
             } = item
             {
-                input.note_input_receipt(client_id, turn_id);
-                confirmed.insert(client_id.as_str());
+                if let Some(client_id) = client_id {
+                    input.note_input_receipt(client_id, turn_id);
+                    confirmed.insert(client_id.as_str());
+                }
+                if committed && let Some(questions) = &mut input.questions {
+                    let ids = crate::bottom_pane::QuestionState::committed_answer_ids(content);
+                    if !ids.is_empty() {
+                        questions.resolve_answers(&ids);
+                    }
+                }
             }
         };
         for turn in turns {
@@ -126,24 +174,31 @@ impl ThreadEventStore {
                 terminals.insert(turn.id.as_str(), turn.status.clone());
             }
             for item in turn.item_payloads() {
-                receipt(&turn.id, item);
+                receipt(&turn.id, item, /*committed*/ true);
             }
         }
-        for event in events {
-            let ThreadBufferedEvent::Notification(notification) = event else {
-                continue;
-            };
-            match notification.as_ref() {
-                ServerNotification::ItemStarted(item) => receipt(&item.turn_id, &item.item.payload),
+        for notification in notifications {
+            match notification {
+                ServerNotification::Error(error) if Self::terminal_error(error) => {
+                    terminals.insert(error.turn_id.as_str(), TurnStatus::Failed);
+                }
+                ServerNotification::TurnStarted(start) => {
+                    for item in start.turn.item_payloads() {
+                        receipt(&start.turn.id, item, /*committed*/ false);
+                    }
+                }
+                ServerNotification::ItemStarted(item) => {
+                    receipt(&item.turn_id, &item.item.payload, /*committed*/ false)
+                }
                 ServerNotification::ItemCompleted(item) => {
-                    receipt(&item.turn_id, &item.item.payload)
+                    receipt(&item.turn_id, &item.item.payload, /*committed*/ true)
                 }
                 ServerNotification::TurnCompleted(done) => {
                     if done.turn.status != TurnStatus::InProgress {
                         terminals.insert(done.turn.id.as_str(), done.turn.status.clone());
                     }
                     for item in done.turn.item_payloads() {
-                        receipt(&done.turn.id, item);
+                        receipt(&done.turn.id, item, /*committed*/ true);
                     }
                 }
                 _ => {}
@@ -157,9 +212,9 @@ impl ThreadEventStore {
     pub(super) fn settle_refreshed_input<'a>(
         turns: impl Iterator<Item = &'a Turn> + Clone,
         events: impl Iterator<Item = &'a ThreadBufferedEvent> + Clone,
-        mut input: Option<&mut ThreadInputState>,
+        input: Option<&mut ThreadInputState>,
     ) -> HashSet<String> {
-        if let Some(input) = input.as_deref_mut() {
+        if let Some(input) = input {
             Self::settle_replay_input(turns.clone(), events.clone(), input);
         }
         let buffered = events.filter_map(|event| {
@@ -172,29 +227,17 @@ impl ThreadEventStore {
                 {
                     Some(done.turn.id.clone())
                 }
-                ServerNotification::Error(error)
-                    if !error.will_retry
-                        && !matches!(
-                            error.error.codex_error_info,
-                            Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
-                        ) =>
-                {
+                ServerNotification::Error(error) if Self::terminal_error(error) => {
                     Some(error.turn_id.clone())
                 }
                 _ => None,
             }
         });
-        let settled = turns
+        turns
             .filter(|turn| turn.status != TurnStatus::InProgress)
             .map(|turn| turn.id.clone())
             .chain(buffered)
-            .collect::<HashSet<_>>();
-        if let Some(questions) = input.and_then(|input| input.questions.as_mut()) {
-            for owner in &settled {
-                questions.retire(Some(owner));
-            }
-        }
-        settled
+            .collect()
     }
 
     pub(super) fn event_survives_session_refresh(
@@ -304,15 +347,32 @@ impl ThreadEventStore {
         self.active_turn_id = Some(turn_id);
     }
 
+    #[cfg(test)]
     pub(super) fn push_notification(&mut self, notification: ServerNotification) {
-        self.push_notification_inner(Cow::Owned(notification));
+        self.push_notification_inner(Cow::Owned(notification), true);
     }
 
     pub(super) fn push_notification_ref(&mut self, notification: &ServerNotification) {
-        self.push_notification_inner(Cow::Borrowed(notification));
+        self.push_notification_inner(Cow::Borrowed(notification), true);
     }
 
-    fn push_notification_inner(&mut self, notification: Cow<'_, ServerNotification>) {
+    pub(super) fn push_notification_inner(
+        &mut self,
+        notification: Cow<'_, ServerNotification>,
+        live: bool,
+    ) {
+        // Merge-safety anchor: settle a parked input before bounded eviction, even without a loaded header.
+        if let Some(input) = &mut self.input_state {
+            if live {
+                Self::settle_live_input(&notification, input);
+            } else {
+                Self::fold_input_evidence(
+                    std::iter::empty(),
+                    std::iter::once(notification.as_ref()),
+                    input,
+                );
+            }
+        }
         let user_item = match notification.as_ref() {
             ServerNotification::ItemStarted(n) => Some((&n.turn_id, &n.item.payload)),
             ServerNotification::ItemCompleted(n) => Some((&n.turn_id, &n.item.payload)),

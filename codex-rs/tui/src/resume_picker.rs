@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::app_server_session::AppServerSession;
+use crate::app_server_session::PickerRestore;
 use crate::app_server_session::unread_revision;
 use crate::backend_id::BackendId;
 use crate::clipboard_paste::normalize_pasted_search_query;
@@ -152,7 +153,19 @@ pub enum SessionSelection {
 pub(crate) struct PickerOutcome {
     pub(crate) selection: SessionSelection,
     pub(crate) archived: HashSet<(BackendId, ThreadId)>,
-    pub(crate) restored: Option<(BackendId, ThreadId)>,
+    pub(crate) restored: Option<PickerRestore>,
+}
+
+impl PickerOutcome {
+    pub(crate) fn into_startup_selection(
+        self,
+        owner: Option<&mut AppServerSession>,
+    ) -> SessionSelection {
+        if let Some(owner) = owner {
+            owner.set_picker_restore(self.restored);
+        }
+        self.selection
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -385,7 +398,7 @@ enum BackgroundEvent {
     },
     Unarchive {
         thread_id: ThreadId,
-        result: std::io::Result<SessionTarget>,
+        result: std::io::Result<(SessionTarget, PickerRestore)>,
     },
 }
 
@@ -520,7 +533,7 @@ struct SessionPickerRunOptions {
 /// Filtering happens in two layers:
 /// 1. Provider, source, and eligible working-directory filtering at the backend.
 /// 2. Typed search filtering over loaded rows in the picker.
-pub async fn run_resume_picker_with_app_server(
+pub(crate) async fn run_resume_picker_with_app_server(
     uses_remote_filesystem: bool,
     tui: &mut Tui,
     config: &Config,
@@ -528,7 +541,7 @@ pub async fn run_resume_picker_with_app_server(
     show_all: bool,
     include_non_interactive: bool,
     app_server: AppServerSession,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     run_resume_picker_with_app_servers(
         uses_remote_filesystem,
         tui,
@@ -549,7 +562,7 @@ pub(crate) async fn run_resume_picker_with_app_servers(
     show_all: bool,
     include_non_interactive: bool,
     app_servers: ResumePickerAppServers,
-) -> Result<SessionSelection> {
+) -> Result<PickerOutcome> {
     let (backends, displayed_owner) = resume_picker_backends(
         uses_remote_filesystem,
         config,
@@ -567,7 +580,6 @@ pub(crate) async fn run_resume_picker_with_app_servers(
         SessionPickerLaunchContext::Startup,
     )
     .await
-    .map(|outcome| outcome.selection)
 }
 
 #[expect(
@@ -871,12 +883,24 @@ pub(crate) async fn archive_then_restore_in_picker(
     current: ThreadId,
     target: ThreadId,
 ) -> Result<PickerOutcome> {
+    restore_in_picker(server.request_view(), config, Some(current), target, true).await
+}
+
+#[cfg(test)]
+pub(crate) async fn restore_in_picker(
+    server: AppServerSession,
+    config: &Config,
+    current: Option<ThreadId>,
+    target: ThreadId,
+    archive_first: bool,
+) -> Result<PickerOutcome> {
     let backend = server.backend_id();
     let (tx, mut events) = mpsc::unbounded_channel();
+    let handle = server.request_handle();
     let background = spawn_app_server_page_loader(
         false,
-        server.request_view(),
-        server.request_handle(),
+        server,
+        handle,
         false,
         raw_reasoning_visibility(config),
         Some(config.clone()),
@@ -891,16 +915,20 @@ pub(crate) async fn archive_then_restore_in_picker(
         None,
         SessionPickerAction::Resume,
     );
-    state.launch_context = SessionPickerLaunchContext::ExistingSession {
-        current_thread_id: Some(current),
-    };
+    if current.is_some() {
+        state.launch_context = SessionPickerLaunchContext::ExistingSession {
+            current_thread_id: current,
+        };
+    }
     let mut row = tests::make_row("saved.jsonl", "2026-01-01T00:00:00Z", "Saved conversation");
     row.thread_id = Some(target);
     state.filtered_rows.push(row);
-    state.request_archive_for_selected_session();
-    let archive = events.recv().await.expect("archive result");
-    assert!(state.handle_background_event(archive).await?.is_none());
-    assert!(state.archived.contains(&(backend, target)));
+    if archive_first {
+        state.request_archive_for_selected_session();
+        let archive = events.recv().await.expect("archive result");
+        assert!(state.handle_background_event(archive).await?.is_none());
+        assert!(state.archived.contains(&(backend, target)));
+    }
     state.request_unarchive(target, backend);
     let restore = events.recv().await.expect("unarchive result");
     let selection = state
@@ -1113,24 +1141,45 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                     let _ = bg_tx.send(BackgroundEvent::Archive { thread_id, result });
                 }
                 PickerLoadRequest::Unarchive { thread_id, .. } => {
+                    let request_id =
+                        RequestId::String(format!("resume-picker-unarchive-{}", Uuid::new_v4()));
+                    let receipt = app_server.archive_order().map(|order| {
+                        let rx = order.watch_restore(request_id.clone());
+                        (order, rx)
+                    });
                     let result = archive_request_handle
                         .request_typed::<ThreadUnarchiveResponse>(ClientRequest::ThreadUnarchive {
-                            request_id: RequestId::String(format!(
-                                "resume-picker-unarchive-{}",
-                                Uuid::new_v4()
-                            )),
+                            request_id,
                             params: ThreadUnarchiveParams {
                                 thread_id: thread_id.to_string(),
                             },
                         })
                         .await
-                        .map(|response| SessionTarget {
-                            backend_id: app_server.backend_id(),
-                            path: response.thread.path,
-                            thread_id,
-                            cwd: Some(response.thread.cwd.to_path_buf()),
-                        })
-                        .map_err(std::io::Error::other);
+                        .map_err(std::io::Error::other)
+                        .and_then(|response| {
+                            let cut = receipt
+                                .map(|(order, mut rx)| {
+                                    rx.try_recv().map(|cut| (order, cut)).map_err(|error| {
+                                        std::io::Error::other(format!(
+                                            "server restored the thread but its archive position is unavailable: {error}"
+                                        ))
+                                    })
+                                })
+                                .transpose()?;
+                            Ok((
+                                SessionTarget {
+                                    backend_id: app_server.backend_id(),
+                                    path: response.thread.path,
+                                    thread_id,
+                                    cwd: Some(response.thread.cwd.to_path_buf()),
+                                },
+                                PickerRestore {
+                                    backend: backend_id,
+                                    thread: thread_id,
+                                    cut,
+                                },
+                            ))
+                        });
                     let _ = bg_tx.send(BackgroundEvent::Unarchive { thread_id, result });
                 }
             }
@@ -1220,7 +1269,7 @@ struct PickerState {
     inline_error: Option<String>,
     archive_state: archive::ArchiveState,
     archived: HashSet<(BackendId, ThreadId)>,
-    restored: Option<(BackendId, ThreadId)>,
+    restored: Option<PickerRestore>,
     expanded_thread_id: Option<ThreadId>,
     transcript_previews: HashMap<ThreadId, TranscriptPreviewState>,
     transcript_cells: HashMap<(BackendId, ThreadId), SessionTranscriptState>,
@@ -2032,11 +2081,7 @@ impl PickerState {
                 self.handle_archive_result(thread_id, result);
             }
             BackgroundEvent::Unarchive { thread_id, result } => {
-                let selection = self.handle_unarchive_result(thread_id, result);
-                if let Some(SessionSelection::Resume(target)) = &selection {
-                    self.restored = Some((target.backend_id, target.thread_id));
-                }
-                return Ok(selection);
+                return Ok(self.handle_unarchive_result(thread_id, result));
             }
         }
         Ok(None)

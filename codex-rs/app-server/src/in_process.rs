@@ -111,6 +111,35 @@ pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
+// Merge-safety anchor: the response and event streams split here. A later worker cannot reconstruct their order.
+#[derive(Default)]
+pub struct ArchiveOrder {
+    picker: std::sync::Mutex<Option<(RequestId, oneshot::Sender<u64>)>>,
+}
+
+impl ArchiveOrder {
+    /// A picker performs one restore at a time. A dismissed picker's late reply cannot satisfy a new request.
+    pub fn watch_restore(&self, request_id: RequestId) -> oneshot::Receiver<u64> {
+        let (tx, rx) = oneshot::channel();
+        *self
+            .picker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((request_id, tx));
+        rx
+    }
+
+    pub fn received_response(&self, id: &RequestId, archived: u64) {
+        if let Some((_, tx)) = self
+            .picker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|(pending, _)| pending == id)
+        {
+            let _ = tx.send(archived);
+        }
+    }
+}
+
 // Merge-safety anchor: the retired external-agent importer has no completion notification in this delivery policy.
 fn server_notification_requires_delivery(notification: &ServerNotification) -> bool {
     matches!(
@@ -293,6 +322,7 @@ impl InProcessClientSender {
 /// through `codex-app-server-client`, which adds worker-task buffering,
 /// request/response helpers, and surface-specific startup policy.
 pub struct InProcessClientHandle {
+    pub archive_order: Arc<ArchiveOrder>,
     client: InProcessClientSender,
     event_rx: mpsc::Receiver<InProcessServerEvent>,
     runtime_handle: tokio::task::JoinHandle<()>,
@@ -480,7 +510,10 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     let (client_tx, mut client_rx) = mpsc::channel::<InProcessClientMessage>(channel_capacity);
     let (event_tx, event_rx) = mpsc::channel::<InProcessServerEvent>(channel_capacity);
 
+    let archive_order = Arc::new(ArchiveOrder::default());
+    let order = Arc::clone(&archive_order);
     let runtime_handle = tokio::spawn(async move {
+        let mut archived = 0;
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);
         let analytics_events_client =
             analytics_events_client_from_config(Arc::clone(&auth_manager), args.config.as_ref());
@@ -755,6 +788,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                                 let result = serde_json::to_value(response.result).map_err(|err| {
                                     internal_error(format!("failed to serialize response: {err}"))
                                 });
+                                order.received_response(&response.id, archived);
                                 let _ = response_tx.send(result);
                             } else {
                                 warn!(
@@ -814,6 +848,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                                 ));
                                 continue;
                             }
+                            let archive = matches!(notification, ServerNotification::ThreadArchived(_));
                             if let Err(send_error) =
                                 event_tx.try_send(InProcessServerEvent::ServerNotification(
                                     Box::new(notification),
@@ -828,6 +863,9 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
                                         break;
                                     }
                                 }
+                            }
+                            if archive {
+                                archived += 1;
                             }
                         }
                     }
@@ -874,6 +912,7 @@ async fn start_uninitialized(mut args: InProcessStartArgs) -> IoResult<InProcess
     });
 
     Ok(InProcessClientHandle {
+        archive_order,
         client: InProcessClientSender { client_tx },
         event_rx,
         runtime_handle,
@@ -1128,6 +1167,7 @@ mod tests {
             let _ = done_tx.send(());
         });
         let client = InProcessClientHandle {
+            archive_order: Arc::default(),
             client: InProcessClientSender { client_tx },
             event_rx,
             runtime_handle,

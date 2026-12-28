@@ -161,7 +161,7 @@ impl PickerState {
     pub(super) fn handle_unarchive_result(
         &mut self,
         thread_id: ThreadId,
-        result: std::io::Result<SessionTarget>,
+        result: std::io::Result<(SessionTarget, super::PickerRestore)>,
     ) -> Option<SessionSelection> {
         if self.archive_state != (ArchiveState::Restoring { thread_id }) {
             return None;
@@ -170,7 +170,12 @@ impl PickerState {
         self.archive_state = ArchiveState::Idle;
 
         match result {
-            Ok(target) => Some(SessionSelection::Resume(target)),
+            Ok((target, receipt)) => {
+                // Restoring also proves the prior lifetime ended, even when another client archived it.
+                self.archived.insert((receipt.backend, receipt.thread));
+                self.restored = Some(receipt);
+                Some(SessionSelection::Resume(target))
+            }
             Err(error) => {
                 self.inline_error = Some(format!("Failed to restore archived session: {error}"));
                 self.request_frame();

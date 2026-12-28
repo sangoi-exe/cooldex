@@ -279,12 +279,19 @@ async fn archived_session_restore_resumes_after_completion() {
 
     let selection = state.handle_unarchive_result(
         thread_id,
-        Ok(SessionTarget {
-            backend_id: state.backend_id,
-            path: None,
-            thread_id,
-            cwd: None,
-        }),
+        Ok((
+            SessionTarget {
+                backend_id: state.backend_id,
+                path: None,
+                thread_id,
+                cwd: None,
+            },
+            crate::app_server_session::PickerRestore {
+                backend: state.backend_id,
+                thread: thread_id,
+                cut: None,
+            },
+        )),
     );
 
     assert!(matches!(

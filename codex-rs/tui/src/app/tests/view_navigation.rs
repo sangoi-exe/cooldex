@@ -415,6 +415,33 @@ async fn picker_restore_preserves_forward_and_fresh_answer_after_immediate_back(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(app_server_instance)]
 async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Result<()> {
+    Box::pin(supervised_picker_restore(RestoreCase::OtherClient)).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(app_server_instance)]
+async fn supervised_startup_restore_covers_earlier_foreign_cycle_but_not_later_archive()
+-> Result<()> {
+    Box::pin(supervised_picker_restore(RestoreCase::Startup)).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(app_server_instance)]
+async fn supervised_same_id_restore_keeps_draft_and_replaces_retired_visit() -> Result<()> {
+    Box::pin(supervised_picker_restore(RestoreCase::SameId)).await
+}
+
+#[cfg(target_os = "linux")]
+enum RestoreCase {
+    OtherClient,
+    Startup,
+    SameId,
+}
+
+#[cfg(target_os = "linux")]
+async fn supervised_picker_restore(case: RestoreCase) -> Result<()> {
     use crate::app_server_instance::AppServerInstance;
     use crate::app_server_instance::isolated_instance_launch;
     use crate::app_server_session::ThreadParamsMode;
@@ -465,6 +492,37 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
     let mut first =
         AppServerSession::new_instance_child(backend, started.client, started.supervisor);
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    original.app_server_target = AppServerTarget::InstanceChild;
+    original.harness_overrides.cwd = Some(project.clone());
+    let mut older_id = None;
+    if matches!(case, RestoreCase::Startup) {
+        second.thread_archive(id).await?;
+        second.thread_unarchive(id).await?;
+        let mut owner = Some(first);
+        let picker = crate::startup_resume_picker_session(&mut owner);
+        let outcome = Box::pin(crate::resume_picker::restore_in_picker(
+            picker,
+            &original.config,
+            None,
+            id,
+            true,
+        ))
+        .await?;
+        assert_matches!(outcome.into_startup_selection(owner.as_mut()), crate::resume_picker::SessionSelection::Resume(target) if target.thread_id == id);
+        first = owner.expect("supervised connection survives the picker");
+        assert!(first.is_instance_child());
+    } else if matches!(case, RestoreCase::SameId) {
+        let older = first.start_thread(&original.config).await?;
+        older_id = Some(older.session.thread_id);
+        original
+            .agents_overview
+            .blank_sessions
+            .insert(older.session.thread_id, older.clone());
+        original.primary_thread_id = older_id;
+        original.active_thread_id = older_id;
+        original.record_conversation(backend);
+        original.active_thread_id = None;
+    }
     let opened = Box::pin(first.resume_thread(
         &original.local_settings,
         original.config.clone(),
@@ -477,6 +535,32 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
         .await?;
     drain_app_events(&mut original, &mut tui, &mut first, &mut original_events).await?;
     original.record_conversation(backend);
+    if matches!(case, RestoreCase::Startup) {
+        original.confirm_picker_attachment(&mut first, id);
+        for _ in 0..2 {
+            let unarchive = next_removal_broadcast(&mut first, id, true).await?;
+            Box::pin(original.handle_backend_event(&first, unarchive)).await;
+        }
+        assert!(!original.thread_unavailable(id));
+        Box::pin(original.submit_thread_op(&mut first, id, Op::set_thread_name("restored".into())))
+            .await?;
+        assert_eq!(
+            first.thread_read(id, false).await?.name.as_deref(),
+            Some("restored")
+        );
+        second.thread_archive(id).await?;
+        let archive = next_removal_broadcast(&mut first, id, false).await?;
+        Box::pin(original.handle_backend_event(&first, archive)).await;
+        assert!(original.thread_unavailable(id));
+        drain_app_events(&mut original, &mut tui, &mut first, &mut original_events).await?;
+        Box::pin(original.submit_thread_op(&mut first, id, Op::set_thread_name("blocked".into())))
+            .await?;
+        assert!(next_history_message(&mut original_events).contains("no operation was sent"));
+        second.shutdown().await?;
+        first.shutdown().await?;
+        return Ok(());
+    }
+    original.chat_widget.insert_str("main draft");
     super::session_lifecycle_requests::type_question_answer(&mut original, id);
     assert!(
         original
@@ -487,6 +571,61 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
             .is_some()
     );
 
+    if let Some(older) = older_id {
+        second.thread_archive(id).await?;
+        let outcome = Box::pin(crate::resume_picker::restore_in_picker(
+            first.request_view(),
+            &original.config,
+            Some(id),
+            id,
+            false,
+        ))
+        .await?;
+        Box::pin(original.apply_resume_picker_outcome(&mut tui, &mut first, outcome)).await?;
+        drain_app_events(&mut original, &mut tui, &mut first, &mut original_events).await?;
+        let event = next_removal_broadcast(&mut first, id, true).await?;
+        Box::pin(original.handle_backend_event(&first, event)).await;
+        assert!(!original.thread_unavailable(id));
+        assert_eq!(
+            original.chat_widget.composer_text_with_pending(),
+            "main draft"
+        );
+        assert!(
+            original
+                .chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .questions
+                .is_none()
+        );
+        let mut backends = BackendSessions::new(first);
+        for (key, expected) in [('h', older), ('l', id)] {
+            Box::pin(navigate_with_key(
+                &mut original,
+                &mut tui,
+                &mut backends,
+                &mut original_events,
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+            ))
+            .await?;
+            assert_eq!(original.current_displayed_thread_id(), Some(expected));
+            let slot = backends.displayed;
+            drain_app_events(
+                &mut original,
+                &mut tui,
+                backends.session_at_mut(slot),
+                &mut original_events,
+            )
+            .await?;
+        }
+        assert_eq!(
+            original.chat_widget.composer_text_with_pending(),
+            "main draft"
+        );
+        second.shutdown().await?;
+        backends.shutdown().await?;
+        return Ok(());
+    }
     let current = second.start_thread(&restoring.config).await?;
     let other_id = current.session.thread_id;
     restoring
@@ -521,9 +660,11 @@ async fn another_clients_restore_does_not_preserve_the_old_subscription() -> Res
     );
     for unarchive in [false, true] {
         let old = next_removal_broadcast(&mut first, id, unarchive).await?;
-        let new = next_removal_broadcast(&mut second, id, unarchive).await?;
         Box::pin(original.handle_backend_event(&first, old)).await;
-        Box::pin(restoring.handle_backend_event(&second, new)).await;
+        if unarchive {
+            let new = next_removal_broadcast(&mut second, id, true).await?;
+            Box::pin(restoring.handle_backend_event(&second, new)).await;
+        }
         assert_eq!(
             original.thread_event_channels[&id].attachment(),
             ThreadEventAttachment::ReplayOnly
@@ -597,6 +738,80 @@ async fn next_removal_broadcast(
     Ok(event)
 }
 
+#[tokio::test]
+async fn picker_archive_recovers_interrupted_follow_up_without_sending() -> Result<()> {
+    use codex_protocol::items::TurnItem;
+    use codex_protocol::items::UserMessageItem;
+    use codex_protocol::user_input::UserInput as CoreUserInput;
+
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    trust_test_project(&mut app)?;
+    let (id, path) =
+        super::prompt_edit_tests::create_prompt_edit_rollout(&app.config, &[], None).await?;
+    super::prompt_edit_tests::append_turn_start(&path, "root").await?;
+    super::prompt_edit_tests::append_item(
+        &path,
+        id,
+        "root",
+        TurnItem::UserMessage(UserMessageItem::new(&[CoreUserInput::Text {
+            text: "initial request".into(),
+            text_elements: vec![],
+        }])),
+    )
+    .await?;
+    let (mut parked, _tx, _events, _submitted) = make_chatwidget_manual_with_sender().await;
+    parked.handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    parked.handle_server_notification(turn_started_notification(id, "root"), None);
+    parked.apply_external_edit("follow-up".into());
+    parked.handle_key_event(KeyCode::Tab.into());
+    parked.apply_external_edit("ordinary draft".into());
+    assert_eq!(parked.queued_user_message_texts(), ["follow-up"]);
+    app.agents_overview
+        .input_states
+        .insert(id, parked.capture_thread_input_state().unwrap());
+    codex_rollout::append_rollout_item_to_path(
+        &path,
+        &RolloutItem::EventMsg(super::pagination_completion_tests::interrupted_turn("root")),
+    )
+    .await?;
+    let (mut server, requests, proxy) =
+        Box::pin(start_recording_app_server(&app.config, None, None)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let current = server.start_thread(&app.config).await?;
+    let current_id = current.session.thread_id;
+    app.enqueue_primary_thread_session(current.session, current.turns)
+        .await?;
+    let outcome = Box::pin(crate::resume_picker::archive_then_restore_in_picker(
+        &server,
+        &app.config,
+        current_id,
+        id,
+    ))
+    .await?;
+    Box::pin(app.apply_resume_picker_outcome(&mut tui, &mut server, outcome)).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(id));
+    assert!(
+        app.thread_event_channels[&id]
+            .store
+            .lock()
+            .await
+            .turns
+            .iter()
+            .any(|turn| turn.id == "root" && turn.status == TurnStatus::Interrupted)
+    );
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "follow-up\nordinary draft"
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    assert!(recorded_params(&requests, "turn/steer").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
 async fn picker_restore_across_focus_change(back_before_broadcasts: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -659,28 +874,26 @@ async fn picker_restore_across_focus_change(back_before_broadcasts: bool) -> Res
     {
         if step == usize::from(back_before_broadcasts) {
             let server = backends.session_at_mut(slot);
-            for unarchive in [false, true] {
-                let event = next_removal_broadcast(server, saved, unarchive).await?;
-                Box::pin(app.handle_backend_event(server, event)).await;
-                assert!(!app.agents_overview.removed_threads.contains(&saved));
-                if back_before_broadcasts {
-                    assert!(app.agents_overview.input_states[&saved].questions.is_some());
-                } else {
-                    assert_eq!(
-                        app.thread_event_channels[&saved].attachment(),
-                        ThreadEventAttachment::Live
-                    );
-                    assert!(
-                        app.agent_navigation
-                            .visible_threads()
-                            .iter()
-                            .any(|(id, _)| *id == saved)
-                    );
-                    assert_eq!(
-                        app.chat_widget.capture_thread_input_state().as_ref(),
-                        Some(&before)
-                    );
-                }
+            let event = next_removal_broadcast(server, saved, true).await?;
+            Box::pin(app.handle_backend_event(server, event)).await;
+            assert!(!app.agents_overview.removed_threads.contains(&saved));
+            if back_before_broadcasts {
+                assert!(app.agents_overview.input_states[&saved].questions.is_some());
+            } else {
+                assert_eq!(
+                    app.thread_event_channels[&saved].attachment(),
+                    ThreadEventAttachment::Live
+                );
+                assert!(
+                    app.agent_navigation
+                        .visible_threads()
+                        .iter()
+                        .any(|(id, _)| *id == saved)
+                );
+                assert_eq!(
+                    app.chat_widget.capture_thread_input_state().as_ref(),
+                    Some(&before)
+                );
             }
         }
         Box::pin(navigate_with_key(

@@ -12,7 +12,6 @@ use super::*;
 use crate::app_server_session::is_server_shutting_down_error;
 use crate::app_server_session::source_agent_path;
 use crate::app_server_session::thread_blocks_direct_input;
-use crate::chatwidget::ThreadInputStateRestoreMode;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy)]
@@ -1522,11 +1521,21 @@ impl App {
         }
         let resumed_thread_id = resumed.session.thread_id;
         let trust_cwd = resumed.session.cwd.to_path_buf();
-        let retained_input = ((self.chat_widget.is_external_writer_view()
-            || self.chat_widget.has_provider_error())
-            && self.chat_widget.thread_id() == Some(resumed_thread_id))
-        .then(|| self.chat_widget.capture_thread_input_state())
-        .flatten();
+        let retain_input = self.chat_widget.thread_id() == Some(resumed_thread_id)
+            && (self.chat_widget.is_external_writer_view()
+                || self.chat_widget.has_provider_error()
+                || self
+                    .thread_event_channels
+                    .get(&resumed_thread_id)
+                    .is_some_and(|channel| {
+                        channel.attachment() == ThreadEventAttachment::ReplayOnly
+                    }));
+        // Merge-safety anchor: a same-ID replacement still parks ordinary input before replay so the new page can settle pending receipts.
+        if retain_input && let Some(input) = self.chat_widget.capture_thread_input_state() {
+            self.agents_overview
+                .input_states
+                .insert(resumed_thread_id, input);
+        }
         self.detach_current_thread_for_navigation(app_server, Some(resumed_thread_id))
             .await;
         self.local_settings = local_settings;
@@ -1550,18 +1559,6 @@ impl App {
             Ok(()) => {
                 self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
                     .await;
-                if let Some(mut input) = retained_input {
-                    // Merge-safety anchor: replacement already restored typed answers before replay. The old live pages must not replace them.
-                    input.questions = None;
-                    // A successful resume is the authority for clearing the old rejection.
-                    input.provider_error = None;
-                    self.chat_widget.restore_thread_input_state(
-                        Some(input),
-                        ThreadInputStateRestoreMode {
-                            preserve_in_flight_turn: false,
-                        },
-                    );
-                }
                 if let Some(error) = provider_error {
                     self.chat_widget
                         .show_provider_error(error, /*rejected_message_id*/ None);
@@ -1569,6 +1566,20 @@ impl App {
                     self.ensure_thread_channel(resumed_thread_id)
                         .mark_external_writer();
                     self.chat_widget.show_external_writer_thread();
+                } else {
+                    // Merge-safety anchor: only a real live replacement, not a canceled or refused picker, renews the current visit.
+                    self.confirm_picker_attachment(app_server, resumed_thread_id);
+                }
+                if retain_input
+                    && let Some(mut input) =
+                        self.agents_overview.input_states.remove(&resumed_thread_id)
+                {
+                    // Merge-safety anchor: replacement already restored typed answers before replay. The old live pages must not replace them.
+                    input.questions = None;
+                    // A successful resume is the authority for clearing the old rejection.
+                    input.provider_error = None;
+                    self.restore_session_draft(resumed_thread_id, input, None)
+                        .await;
                 }
                 if let Some(notice) = history_notice {
                     self.chat_widget

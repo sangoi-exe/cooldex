@@ -254,7 +254,7 @@ impl App {
             },
         );
         self.chat_widget
-            .prepare_safety_buffered_retry_submission(prompt.clone());
+            .prepare_safety_buffered_retry_submission(prompt.clone(), &retry_client_id);
         if let Err(err) = self
             .submit_thread_op(app_server, retry_thread_id, turn)
             .await

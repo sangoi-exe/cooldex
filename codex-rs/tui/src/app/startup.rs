@@ -1309,6 +1309,8 @@ See the Codex keymap documentation for supported actions and examples."
             } else if read_only_thread {
                 app.ensure_thread_channel(thread_id).mark_external_writer();
                 app.chat_widget.show_external_writer_thread();
+            } else {
+                app.confirm_picker_attachment(&mut app_server, thread_id);
             }
             if let Some(notice) = history_notice {
                 app.chat_widget
@@ -1344,6 +1346,7 @@ See the Codex keymap documentation for supported actions and examples."
                 return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
             }
         }
+        app_server.set_picker_restore(None);
         if !start_in_agents_overview
             && !pending_startup_thread_start
             && let Some((notice, _)) = &initial_server_version_notice

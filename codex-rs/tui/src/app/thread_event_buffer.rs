@@ -48,18 +48,6 @@ impl ThreadEventStore {
                 .buffered_agent_message_delta_bytes
                 .saturating_add(delta.delta.len());
         }
-        // Merge-safety anchor: an offscreen turn may have no loaded header. Settle its parked input before a receipt or terminal can fall out of the buffer.
-        if let Some(input) = self.input_state.as_mut()
-            && let ThreadBufferedEvent::Notification(notification) = &event
-            && matches!(
-                notification.as_ref(),
-                ServerNotification::TurnCompleted(_)
-                    | ServerNotification::ItemStarted(_)
-                    | ServerNotification::ItemCompleted(_)
-            )
-        {
-            Self::settle_replay_input(std::iter::empty(), std::iter::once(&event), input);
-        }
         self.buffer.push_back(event);
         self.evict_overflowing_events();
     }

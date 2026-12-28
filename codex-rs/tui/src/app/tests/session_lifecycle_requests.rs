@@ -596,7 +596,7 @@ async fn complete_managed_worktree_creation(
     }
 }
 
-fn question_notification(thread_id: ThreadId, id: &str) -> ServerNotification {
+pub(super) fn question_notification(thread_id: ThreadId, id: &str) -> ServerNotification {
     ServerNotification::ItemCompleted(codex_app_server_protocol::ItemCompletedNotification::new(
         thread_id.to_string(),
         "source-turn".into(),
@@ -736,6 +736,87 @@ async fn omitted_terminal_retires_captured_answers_in_store_and_snapshot() {
     assert!(
         !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
     );
+}
+
+#[tokio::test]
+async fn manual_start_dispatch_clears_only_definite_standalone_failures() -> Result<()> {
+    let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let id = ThreadId::new();
+    app.chat_widget
+        .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    // The server has no such thread: each submitted RPC receives a real typed rejection.
+    app.active_thread_id = Some(id);
+    for op in [Op::Compact, Op::run_user_shell_command("pwd".into())] {
+        Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::CodexOp(op))).await?;
+        assert!(!app.chat_widget.is_user_turn_pending_or_running());
+    }
+    app.chat_widget
+        .handle_server_notification(turn_started_notification(id, "parent"), None);
+    let auxiliary = Op::run_user_shell_command("pwd".into());
+    let result =
+        Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::CodexOp(auxiliary))).await;
+    assert!(
+        result.is_err(),
+        "an auxiliary shell does not own a pending start"
+    );
+    assert!(app.chat_widget.is_user_turn_pending_or_running());
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(id, "parent", TurnStatus::Completed),
+        None,
+    );
+
+    app.app_server_target = AppServerTarget::InstanceChild;
+    app.ensure_thread_channel(id).mark_replay_only();
+    app.chat_widget.prepare_local_op_submission(&Op::Compact);
+    app.chat_widget.apply_external_edit("keep queued".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Tab));
+    Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::CodexOp(Op::Compact))).await?;
+    assert!(!app.chat_widget.is_user_turn_pending_or_running());
+    app.active_thread_id = None;
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::CodexOp(Op::run_user_shell_command("pwd".into())),
+    ))
+    .await?;
+    assert!(!app.chat_widget.is_user_turn_pending_or_running());
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["keep queued"]
+    );
+    assert!(!app.chat_widget.maybe_send_next_queued_input());
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    let (widget, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = widget;
+    app.chat_widget
+        .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    app.chat_widget
+        .apply_external_edit("ordinary submission".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn {
+        client_user_message_id,
+        ..
+    } = next_user_turn_op(&mut submitted)
+    else {
+        unreachable!()
+    };
+    app.chat_widget
+        .bind_accepted_turn(&client_user_message_id, "accepted");
+    let pending = app.chat_widget.capture_thread_input_state().unwrap();
+    assert!(pending.has_pending_start());
+    Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::CodexOp(Op::Compact))).await?;
+    assert_eq!(
+        app.chat_widget.capture_thread_input_state().unwrap(),
+        pending
+    );
+    server.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]

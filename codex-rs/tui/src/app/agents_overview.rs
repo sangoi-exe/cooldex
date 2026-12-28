@@ -940,18 +940,39 @@ impl App {
     pub(super) async fn restore_session_draft(
         &mut self,
         thread_id: ThreadId,
-        input: ThreadInputState,
+        mut input: ThreadInputState,
         pending_settings: Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     ) {
+        // Merge-safety anchor: a same-thread picker draft may bypass the overview map. Reconcile it against the attached page before releasing anything.
+        let (running, confirmed) = if let Some(channel) = self.thread_event_channels.get(&thread_id)
+        {
+            let store = channel.store.lock().await;
+            let confirmed = ThreadEventStore::settle_replay_input(
+                store.turns.iter(),
+                store.buffer.iter(),
+                &mut input,
+            )
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            (store.active_turn_id().is_some(), confirmed)
+        } else {
+            (false, Vec::new())
+        };
+        let reconnect = input.reconnect_pending || input.has_unconfirmed_messages();
         let preserve_in_flight_turn = !self.chat_widget.is_external_writer_view()
-            && (input.has_pending_start()
-                || self.active_turn_id_for_thread(thread_id).await.is_some());
-        self.chat_widget.restore_thread_input_state(
-            Some(input),
-            ThreadInputStateRestoreMode {
-                preserve_in_flight_turn,
-            },
-        );
+            && ((!reconnect && input.has_pending_start()) || running);
+        if reconnect {
+            self.chat_widget
+                .restore_reconnected_input(Some(input), &confirmed);
+        } else {
+            self.chat_widget.restore_thread_input_state(
+                Some(input),
+                ThreadInputStateRestoreMode {
+                    preserve_in_flight_turn,
+                },
+            );
+        }
         if let Some(settings) = pending_settings {
             self.chat_widget.on_thread_settings_updated(settings);
         }

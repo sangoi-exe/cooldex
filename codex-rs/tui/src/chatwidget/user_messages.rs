@@ -929,12 +929,58 @@ impl ChatWidget {
     }
 }
 
+pub(super) fn remove_confirmed_messages(
+    queue: &mut VecDeque<QueuedUserMessage>,
+    history: &mut VecDeque<UserMessageHistoryRecord>,
+    confirmed: impl Fn(&str) -> bool,
+) {
+    let mut index = 0;
+    queue.retain(|message| {
+        if matches!(&message.delivery, MessageDelivery::Unconfirmed(Some(id)) if confirmed(id)) {
+            history.remove(index);
+            false
+        } else {
+            index += 1;
+            true
+        }
+    });
+}
+
 impl ThreadInputState {
     pub(crate) fn has_pending_start(&self) -> bool {
         self.user_turn_pending_start
     }
 
-    pub(crate) fn retire_turn_ownership(&mut self) {
+    pub(crate) fn retire_archived_input(&mut self) {
+        self.questions = None;
+        // Merge-safety anchor: disposal is not delivery evidence. Keep uncertain sends identified and return ordinary follow-ups to the editor.
+        if self.user_turn_pending_start
+            && let Some(client_id) = self.pending_user_message_client_id.take()
+            && let Some(prompt) = self.safety_buffering_prompt.take()
+        {
+            self.queued_user_messages.push_front(QueuedUserMessage {
+                source: self.safety_buffering_source,
+                delivery: MessageDelivery::Unconfirmed(Some(client_id)),
+                ..QueuedUserMessage::from(prompt)
+            });
+            self.queued_user_message_history_records
+                .push_front(UserMessageHistoryRecord::UserMessageText);
+        }
+        self.retire_turn_ownership();
+        self.input_interrupted = true;
+        self.reconnect_pending = !self.pending_steers.is_empty() || self.has_unconfirmed_messages();
+    }
+
+    pub(crate) fn bind_receiptless_start(&mut self, turn_id: &str) {
+        if self.user_turn_pending_start
+            && self.pending_user_message_client_id.is_none()
+            && self.input_turn_id.is_none()
+        {
+            self.input_turn_id = Some(turn_id.to_owned());
+        }
+    }
+
+    fn retire_turn_ownership(&mut self) {
         self.user_turn_pending_start = false;
         self.pending_user_message_client_id = None;
         self.input_turn_id = None;
@@ -946,10 +992,11 @@ impl ThreadInputState {
 
     pub(crate) fn note_input_receipt(&mut self, client_id: &str, turn_id: &str) {
         if self.user_turn_pending_start
-            && self.input_turn_id.is_none()
+            && self.input_turn_id.as_deref().is_none_or(|id| id == turn_id)
             && self.pending_user_message_client_id.as_deref() == Some(client_id)
         {
             self.input_turn_id = Some(turn_id.to_owned());
+            self.safety_buffering_prompt = None;
         }
     }
 
@@ -962,19 +1009,34 @@ impl ThreadInputState {
             .input_turn_id
             .as_deref()
             .and_then(|id| terminals.get(id));
-        if self.reconnect_pending || self.has_unconfirmed_messages() {
-            self.recovered_queue |= matches!(
-                terminal,
-                Some(codex_app_server_protocol::TurnStatus::Interrupted)
+        if let Some(questions) = &mut self.questions {
+            for owner in terminals.keys() {
+                questions.retire(Some(owner));
+            }
+        }
+        if !confirmed.is_empty() {
+            self.pending_steers
+                .retain(|pending| !confirmed.contains(pending.client_id.as_str()));
+            remove_confirmed_messages(
+                &mut self.queued_user_messages,
+                &mut self.queued_user_message_history_records,
+                |id| confirmed.contains(id),
             );
-            return;
         }
         if let Some(status) = terminal {
-            self.input_interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;
+            let interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;
+            if self.reconnect_pending || self.has_unconfirmed_messages() {
+                self.recovered_queue |= interrupted;
+                if self.user_turn_pending_start
+                    && self.pending_user_message_client_id.is_some()
+                    && self.safety_buffering_prompt.is_some()
+                {
+                    return;
+                }
+            }
+            self.input_interrupted = interrupted;
             self.retire_turn_ownership();
         }
-        self.pending_steers
-            .retain(|pending| !confirmed.contains(pending.client_id.as_str()));
     }
 
     // Merge-safety anchor: fork handoffs can carry local prompt input, never the original thread's question identities.

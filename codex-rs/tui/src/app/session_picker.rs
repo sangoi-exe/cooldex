@@ -1,10 +1,27 @@
 //! In-app session picker transitions, preserving per-thread input and the view on cancellation.
 
 use super::*;
-use crate::backend_id::BackendId;
-use crate::chatwidget::ThreadInputStateRestoreMode;
 
 impl App {
+    pub(super) fn confirm_picker_attachment(
+        &mut self,
+        server: &mut AppServerSession,
+        id: ThreadId,
+    ) {
+        if self.primary_thread_id == Some(id)
+            && self.active_thread_id == Some(id)
+            && self.thread_event_channels.get(&id).is_some_and(|channel| {
+                channel.attachment() == ThreadEventAttachment::Live
+                    && channel
+                        .backend_id
+                        .is_none_or(|backend| backend == server.backend_id())
+            })
+            && server.attach_picker_restore(id)
+        {
+            self.navigation.replaced_attachment(server.backend_id(), id);
+        }
+    }
+
     pub(super) async fn capture_session_inputs(&mut self) {
         for (id, channel) in &self.thread_event_channels {
             if let Some(input_state) = channel.store.lock().await.input_state.clone() {
@@ -47,7 +64,17 @@ impl App {
             )
             .await;
         match selection {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
+                // A deferred selection can poll its parked stream before activation. Loss or deletion must invalidate the receipt there too.
+                if let Some(restore) = outcome
+                    .restored
+                    .take_if(|restore| restore.backend != displayed_owner)
+                    && let Some(slot) = backends.listening_slot(restore.backend)
+                {
+                    backends
+                        .session_at_mut(slot)
+                        .set_picker_restore(Some(restore));
+                }
                 self.apply_resume_picker_outcome(
                     tui,
                     backends.session_at_mut(displayed_session),
@@ -70,9 +97,7 @@ impl App {
         outcome: crate::resume_picker::PickerOutcome,
     ) -> Result<AppRunControl> {
         // Merge-safety anchor: dispose the archived lifetime before capturing inputs or restoring a selection, even when the same picker already unarchived it.
-        let mut archived = outcome.archived;
-        archived.extend(outcome.restored);
-        for (backend, id) in archived {
+        for (backend, id) in outcome.archived {
             self.navigation.retire(backend, id);
             let channel = self.thread_event_channels.get(&id);
             if channel
@@ -90,22 +115,12 @@ impl App {
             }
             self.retire_parked_input(id).await;
         }
-        let local = app_server.backend_id();
-        let control = self
+        app_server.set_picker_restore(outcome.restored);
+        let result = self
             .apply_resume_picker_selection(tui, app_server, outcome.selection)
-            .await?;
-        if let Some((backend, id)) = outcome.restored {
-            if backend == local {
-                self.confirm_picker_restore(backend, id);
-            } else {
-                // ResumeBackendSession is deferred; its backend may poll the unarchive first.
-                self.navigation.deferred_restore = Some(super::view_navigation::DeferredRestore {
-                    target: (backend, id),
-                    awaiting_unarchive: true,
-                });
-            }
-        }
-        Ok(control)
+            .await;
+        app_server.set_picker_restore(None);
+        result
     }
 
     pub(super) async fn retire_parked_input(&mut self, id: ThreadId) {
@@ -113,26 +128,13 @@ impl App {
             let mut store = channel.store.lock().await;
             store.discard_questions();
             if let Some(input) = store.input_state.as_mut() {
-                input.retire_turn_ownership();
+                input.retire_archived_input();
             }
         }
         if let Some(input) = self.agents_overview.input_states.get_mut(&id) {
-            input.questions = None;
-            input.retire_turn_ownership();
+            input.retire_archived_input();
         }
         self.agents_overview.detached_answers.remove(&id);
-    }
-
-    pub(super) fn confirm_picker_restore(&mut self, backend: BackendId, id: ThreadId) {
-        if self.primary_thread_id == Some(id)
-            && self.active_thread_id == Some(id)
-            && self
-                .thread_event_channels
-                .get(&id)
-                .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live)
-        {
-            self.navigation.note_restored_attachment(backend, id);
-        }
     }
 
     pub(super) async fn apply_resume_picker_selection(
@@ -164,17 +166,9 @@ impl App {
                     && let Some(mut input_state) =
                         self.agents_overview.input_states.remove(&thread_id)
                 {
-                    // The resumed widget already reflects the latest server result.
                     input_state.provider_error = None;
-                    let preserve_in_flight_turn = !self.chat_widget.is_external_writer_view()
-                        && (input_state.has_pending_start()
-                            || self.active_turn_id_for_thread(thread_id).await.is_some());
-                    self.chat_widget.restore_thread_input_state(
-                        Some(input_state),
-                        ThreadInputStateRestoreMode {
-                            preserve_in_flight_turn,
-                        },
-                    );
+                    self.restore_session_draft(thread_id, input_state, None)
+                        .await;
                 }
                 if self.active_thread_id == Some(thread_id)
                     && self

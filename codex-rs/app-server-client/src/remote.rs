@@ -15,9 +15,11 @@ use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::AppServerEvent;
+use crate::ArchiveOrder;
 use crate::RequestResult;
 use crate::SHUTDOWN_TIMEOUT;
 use crate::TypedRequestError;
@@ -164,6 +166,7 @@ struct RemoteServerMetadata {
 }
 
 pub struct RemoteAppServerClient {
+    pub(crate) archive_order: Arc<ArchiveOrder>,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
     pending_events: VecDeque<AppServerEvent>,
@@ -262,6 +265,12 @@ impl RemoteAppServerClient {
 
         let (command_tx, mut command_rx) = mpsc::channel::<RemoteClientCommand>(channel_capacity);
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
+        let archive_order = Arc::new(ArchiveOrder::default());
+        let order = Arc::clone(&archive_order);
+        let mut archived = pending_events
+            .iter()
+            .filter(|event| is_archive(event))
+            .count() as u64;
         let worker_handle = tokio::spawn(async move {
             let mut pending_requests =
                 HashMap::<RequestId, oneshot::Sender<IoResult<RequestResult>>>::new();
@@ -372,6 +381,8 @@ impl RemoteAppServerClient {
                                 match serde_json::from_str::<JSONRPCMessage>(&text) {
                                     Ok(JSONRPCMessage::Response(response)) => {
                                         if let Some(response_tx) = pending_requests.remove(&response.id) {
+                                            // Merge-safety anchor: freeze the receive boundary before waking the restore caller, not after it resumes.
+                                            order.received_response(&response.id, archived);
                                             let _ = response_tx.send(Ok(Ok(response.result)));
                                         }
                                     }
@@ -383,14 +394,16 @@ impl RemoteAppServerClient {
                                     Ok(JSONRPCMessage::Notification(notification)) => {
                                         if let Some(event) =
                                             app_server_event_from_notification(notification)
-                                            && let Err(err) = deliver_event(
-                                                &event_tx,
-                                                event,
-                                            )
-                                            {
+                                        {
+                                            let archive = is_archive(&event);
+                                            if let Err(err) = deliver_event(&event_tx, event) {
                                                 warn!(%err, "failed to deliver remote app-server event");
                                                 break;
                                             }
+                                            if archive {
+                                                archived += 1;
+                                            }
+                                        }
                                     }
                                     Ok(JSONRPCMessage::Request(request)) => {
                                         let request_id = request.id.clone();
@@ -525,6 +538,7 @@ impl RemoteAppServerClient {
         });
 
         Ok(Self {
+            archive_order,
             command_tx,
             event_rx,
             pending_events: pending_events.into(),
@@ -603,6 +617,7 @@ impl RemoteAppServerClient {
 
     pub async fn shutdown(self) -> IoResult<()> {
         let Self {
+            archive_order: _,
             command_tx,
             event_rx,
             pending_events: _pending_events,
@@ -1004,6 +1019,10 @@ fn app_server_event_from_notification(notification: JSONRPCNotification) -> Opti
     }
 }
 
+fn is_archive(event: &AppServerEvent) -> bool {
+    matches!(event, AppServerEvent::ServerNotification(n) if matches!(n.as_ref(), ServerNotification::ThreadArchived(_)))
+}
+
 fn deliver_event(
     event_tx: &mpsc::UnboundedSender<AppServerEvent>,
     event: AppServerEvent,
@@ -1090,6 +1109,7 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            archive_order: Arc::default(),
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),

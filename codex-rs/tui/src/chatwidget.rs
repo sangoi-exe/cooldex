@@ -1868,7 +1868,13 @@ impl ChatWidget {
             AppCommand::Compact | AppCommand::RunUserShellCommand { .. }
         ) {
             self.transcript.last_status_copy_targets = None;
-            self.input_queue.begin_pending_start(None);
+            // Merge-safety anchor: an auxiliary shell runs inside the current turn and receives no start of its own.
+            if !self.input_queue.user_turn_pending_start
+                && (matches!(op, AppCommand::Compact) || !self.turn_lifecycle.agent_turn_running)
+            {
+                self.safety_buffering_prompt = None;
+                self.input_queue.begin_pending_start(None);
+            }
         }
         if matches!(op, AppCommand::Interrupt) && self.turn_lifecycle.agent_turn_running {
             if let Some(controller) = self.stream_controller.as_mut() {

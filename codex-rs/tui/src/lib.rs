@@ -869,6 +869,16 @@ async fn shutdown_startup_session(
     session_log::log_session_end();
 }
 
+fn startup_resume_picker_session(owner: &mut Option<AppServerSession>) -> AppServerSession {
+    // Merge-safety anchor: the supervised connection must observe both the restore response and the queued archives.
+    match owner {
+        Some(session) if session.is_instance_child() => session.request_view(),
+        _ => owner
+            .take()
+            .unwrap_or_else(|| unreachable!("--resume picker requires a startup connection")),
+    }
+}
+
 fn session_target_from_app_server_thread(
     backend_id: crate::backend_id::BackendId,
     thread: AppServerThread,
@@ -1853,28 +1863,9 @@ async fn run_ratatui_app(
             shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
             return Err(err.into());
         }
-        let Some(startup_app_server) = app_server.as_ref() else {
-            unreachable!("app server should be initialized for --resume picker");
-        };
-        let picker_app_server = if startup_app_server.is_instance_child() {
-            let endpoint = startup_app_server.instance_child_endpoint().ok_or_else(|| {
-                color_eyre::eyre::eyre!(
-                    "instance-owned app-server picker connection requires the owning TUI endpoint"
-                )
-            })?;
-            AppServerSession::new(
-                startup_app_server.backend_id(),
-                connect_remote_app_server(endpoint).await?,
-                ThreadParamsMode::Embedded,
-            )
-        } else {
-            let Some(picker_app_server) = app_server.take() else {
-                unreachable!("non-instance app server should still be available");
-            };
-            picker_app_server
-        };
+        let picker_app_server = startup_resume_picker_session(&mut app_server);
         let picker_local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);
-        match resume_picker::run_resume_picker_with_app_server(
+        let outcome = resume_picker::run_resume_picker_with_app_server(
             uses_remote_workspace_or_environment(&app_server_target, &environment_manager),
             &mut tui,
             &config,
@@ -1883,8 +1874,8 @@ async fn run_ratatui_app(
             cli.resume_include_non_interactive,
             picker_app_server,
         )
-        .await?
-        {
+        .await?;
+        match outcome.into_startup_selection(app_server.as_mut()) {
             resume_picker::SessionSelection::Exit => {
                 shutdown_app_server_if_present(app_server.take()).await;
                 terminal_restore_guard.restore_silently();

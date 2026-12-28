@@ -516,6 +516,7 @@ impl App {
         op: AppCommand,
     ) -> Result<()> {
         let Some(thread_id) = self.active_thread_id else {
+            self.chat_widget.cancel_unsent_manual_start(&op);
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
                 self.chat_widget
                     .restore_undelivered_realtime_speech(*delivery_id);
@@ -543,6 +544,9 @@ impl App {
         op: AppCommand,
     ) -> Result<()> {
         if self.thread_unavailable(thread_id) {
+            if self.current_displayed_thread_id() == Some(thread_id) {
+                self.chat_widget.cancel_unsent_manual_start(&op);
+            }
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
                 self.chat_widget
                     .restore_undelivered_realtime_speech(*delivery_id);
@@ -561,6 +565,9 @@ impl App {
             return Ok(());
         }
         if self.chat_widget.rejects_misalignment_policy_op(&op) {
+            if self.current_displayed_thread_id() == Some(thread_id) {
+                self.chat_widget.cancel_unsent_manual_start(&op);
+            }
             if let AppCommand::RealtimeConversationSpeech { delivery_id, .. } = &op {
                 self.chat_widget
                     .restore_undelivered_realtime_speech(*delivery_id);
@@ -584,6 +591,7 @@ impl App {
                     crate::app_server_session::model_provider_error(&error)
                     && self.current_displayed_thread_id() == Some(thread_id)
                 {
+                    self.chat_widget.cancel_unsent_manual_start(&op);
                     self.chat_widget.show_provider_error(
                         provider_error,
                         match &op {
@@ -1210,7 +1218,7 @@ impl App {
             }
             let notification = if guard.active {
                 if !confirmed_settings_folded {
-                    guard.push_notification_ref(&notification);
+                    guard.push_notification_inner(std::borrow::Cow::Borrowed(&notification), live);
                 }
                 Some(notification)
             } else {
@@ -1222,7 +1230,7 @@ impl App {
                     self.retain_inactive_realtime_transcript(thread_id, &notification);
                 }
                 if !confirmed_settings_folded {
-                    guard.push_notification(notification);
+                    guard.push_notification_inner(std::borrow::Cow::Owned(notification), live);
                 }
                 None
             };

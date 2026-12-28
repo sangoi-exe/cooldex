@@ -1318,6 +1318,9 @@ computer_use = false
     }
 
     let retry_thread_id = app.chat_widget.thread_id().expect("retry thread id");
+    let mut parked_retry = app.chat_widget.capture_thread_input_state().unwrap();
+    assert!(parked_retry.has_pending_start());
+    parked_retry.reconnect_pending = true;
     // Capture the completed retry before processing its automatic goal continuation.
     wait_for_turn_completed(&mut app, &mut app_server, retry_thread_id).await;
     if scenario == SafetyRetryScenario::PendingPermissions {
@@ -1373,6 +1376,15 @@ computer_use = false
     let retry = app_server
         .thread_read(retry_thread_id, /*include_turns*/ true)
         .await?;
+    ThreadEventStore::settle_replay_input(
+        retry.turns.iter(),
+        std::iter::empty(),
+        &mut parked_retry,
+    );
+    assert!(
+        !parked_retry.has_pending_start(),
+        "the retry's own receipt and terminal must settle its parked opener"
+    );
     assert_ne!(retry_thread_id, source_thread_id);
     assert_eq!(
         source.turns.last().map(|turn| &turn.status),

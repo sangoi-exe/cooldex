@@ -784,7 +784,7 @@ impl ChatWidget {
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let interrupted = input_state.as_ref().is_some_and(|input| {
             input.input_interrupted
-                && !input.reconnect_pending
+                && (!input.reconnect_pending || input.pending_steers.is_empty())
                 && !input.has_unconfirmed_messages()
                 && !input.recovered_queue
         });

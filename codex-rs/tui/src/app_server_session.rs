@@ -25,6 +25,7 @@ mod web_search;
 mod collaboration_catalog_tests;
 
 pub(crate) use events::AppServerSessionEvent;
+pub(crate) use events::PickerRestore;
 pub(crate) use history::HISTORY_ITEM_PAGE_LIMIT;
 pub(crate) use history::HISTORY_ITEM_SCAN_LIMIT;
 pub(crate) use history::HistoryHydrationScope;
@@ -292,6 +293,7 @@ pub(crate) enum AppServerConnectionKind {
 }
 
 pub(crate) struct AppServerSession {
+    archives: events::Archives,
     backend_id: crate::backend_id::BackendId,
     /// Owns events and the connection lifetime for live sessions. Request-only views share the
     /// request handle below and have no connection owner.
@@ -502,6 +504,12 @@ impl AppServerSession {
         thread_params_mode: ThreadParamsMode,
     ) -> Self {
         Self {
+            archives: events::Archives {
+                order: connection_owner
+                    .as_ref()
+                    .and_then(AppServerClient::archive_order),
+                ..Default::default()
+            },
             backend_id,
             connection_owner,
             request_handle,
@@ -544,6 +552,7 @@ impl AppServerSession {
             self.thread_params_mode,
         );
         view.request_id_namespace = Some(Uuid::new_v4());
+        view.archives.order = self.archives.order.clone();
         view.remote_cwd_override = self.remote_cwd_override.clone();
         view.model_provider_override = self.model_provider_override.clone();
         view.thread_settings_update_supported = self.thread_settings_update_supported;
@@ -1026,8 +1035,31 @@ impl AppServerSession {
             .map_err(|err| bootstrap_request_error("account/read failed during TUI bootstrap", err))
     }
 
+    pub(crate) fn archive_order(&self) -> Option<Arc<codex_app_server_client::ArchiveOrder>> {
+        self.archives.order.clone()
+    }
+
+    pub(crate) fn set_picker_restore(&mut self, restore: Option<PickerRestore>) {
+        self.archives.pending = restore;
+    }
+
+    pub(crate) fn take_picker_restore(&mut self, thread: ThreadId) -> Option<PickerRestore> {
+        self.archives
+            .pending
+            .take_if(|restore| restore.thread == thread)
+    }
+
+    pub(crate) fn attach_picker_restore(&mut self, thread: ThreadId) -> bool {
+        self.archives.attach(self.backend_id, thread)
+    }
+
     pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
-        let event = self.connection_owner.as_mut()?.next_event().await?;
+        let event = loop {
+            let event = self.connection_owner.as_mut()?.next_event().await?;
+            if !self.archives.superseded(&event) {
+                break event;
+            }
+        };
         if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = &event
             && let codex_app_server_protocol::ServerNotification::ThreadReadStateChanged(change) =
                 notification.as_ref()

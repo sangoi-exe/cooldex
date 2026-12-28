@@ -69,8 +69,9 @@ impl ChatWidget {
             // Navigation can continue an unresolved recovery while new steers are in flight.
             input.reconnect_pending |= input.has_unconfirmed_messages();
             // Pending operations without a user message have no receipt to reconcile.
-            input.recovered_queue |=
-                input.user_turn_pending_start && input.safety_buffering_prompt.is_none();
+            input.recovered_queue |= input.user_turn_pending_start
+                && input.pending_user_message_client_id.is_none()
+                && input.safety_buffering_prompt.is_none();
             // Only an exact submission ID confirms receipt; missing or legacy history
             // must never cause us to retry an already submitted message automatically.
             if input.user_turn_pending_start
@@ -128,19 +129,15 @@ impl ChatWidget {
     }
 
     pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
-        let mut index = 0;
-        self.input_queue.queued_user_messages.retain(|message| {
-            let confirmed = matches!(&message.delivery,
-                MessageDelivery::Unconfirmed(Some(id)) if confirmed_message_ids.contains(id));
-            if confirmed {
-                self.input_queue
-                    .queued_user_message_history_records
-                    .remove(index);
-            } else {
-                index += 1;
-            }
-            !confirmed
-        });
+        super::user_messages::remove_confirmed_messages(
+            &mut self.input_queue.queued_user_messages,
+            &mut self.input_queue.queued_user_message_history_records,
+            |id| {
+                confirmed_message_ids
+                    .iter()
+                    .any(|confirmed| confirmed == id)
+            },
+        );
         self.refresh_pending_input_preview();
     }
 

@@ -267,6 +267,10 @@ impl ChatWidget {
     /// This does not clear MCP startup tracking, because MCP startup can overlap with turn cleanup
     /// and should continue to drive the bottom-pane running indicator while it is in progress.
     pub(super) fn finalize_turn(&mut self) {
+        self.finalize_turn_inner(self.thread_usage.replaying_turn_completion);
+    }
+
+    pub(super) fn finalize_turn_inner(&mut self, preserve_pending_start: bool) {
         self.flush_answer_stream_with_separator();
         self.flush_interrupt_activity();
         self.finish_dynamic_activity();
@@ -289,7 +293,7 @@ impl ChatWidget {
         // event arrived before cancellation.
         self.clear_active_hook_cell();
         // Reset running state and clear streaming buffers.
-        if !self.thread_usage.replaying_turn_completion {
+        if !preserve_pending_start {
             self.input_queue.clear_pending_start();
         }
         self.clear_guardian_review_status();
@@ -338,6 +342,36 @@ impl ChatWidget {
 
         // After an error ends the turn, try sending the next queued input.
         self.maybe_send_next_queued_input();
+    }
+
+    // Merge-safety anchor: a shell inside a running turn has no start to reject. Neither it nor a refused compact owns a user submission.
+    pub(crate) fn pending_manual_start_method(&self, op: &AppCommand) -> Option<&'static str> {
+        if !self.input_queue.user_turn_pending_start
+            || self.input_queue.pending_user_message_client_id.is_some()
+            || self.input_queue.accepted_turn_id.is_some()
+        {
+            return None;
+        }
+        match op {
+            AppCommand::Compact => Some("thread/compact/start"),
+            AppCommand::RunUserShellCommand { .. } if !self.turn_lifecycle.agent_turn_running => {
+                Some("thread/shellCommand")
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cancel_unsent_manual_start(&mut self, op: &AppCommand) {
+        if self.pending_manual_start_method(op).is_some() {
+            self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages();
+            self.clear_manual_start();
+        }
+    }
+
+    pub(crate) fn clear_manual_start(&mut self) {
+        self.input_queue.clear_pending_start();
+        self.update_task_running_state();
+        self.request_redraw();
     }
 
     pub(crate) fn handle_turn_start_rejection(&mut self, message: String) -> bool {

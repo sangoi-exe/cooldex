@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use codex_app_server::app_server_control_socket_path;
+pub use codex_app_server::in_process::ArchiveOrder;
 pub use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 pub use codex_app_server::in_process::EmbeddedNetworkPolicy;
 pub use codex_app_server::in_process::InProcessServerEvent;
@@ -342,6 +343,7 @@ enum ClientCommand {
 /// callers aligned with app-server behavior while still avoiding a process
 /// boundary.
 pub struct InProcessAppServerClient {
+    archive_order: Arc<ArchiveOrder>,
     command_tx: mpsc::Sender<ClientCommand>,
     event_rx: mpsc::UnboundedReceiver<InProcessServerEvent>,
     worker_handle: tokio::task::JoinHandle<()>,
@@ -375,6 +377,7 @@ impl InProcessAppServerClient {
         let mut handle =
             codex_app_server::in_process::start(args.into_runtime_start_args()).await?;
         let request_sender = handle.sender();
+        let archive_order = Arc::clone(&handle.archive_order);
         let (command_tx, mut command_rx) = mpsc::channel::<ClientCommand>(channel_capacity);
         // e9996ec62a preserved transcript events by awaiting a bounded queue, but that can
         // deadlock a foreground request whose response is behind unread notifications.
@@ -478,6 +481,7 @@ impl InProcessAppServerClient {
         });
 
         Ok(Self {
+            archive_order,
             command_tx,
             event_rx,
             worker_handle,
@@ -592,6 +596,7 @@ impl InProcessAppServerClient {
     /// avoid leaking background tasks in embedding callers.
     pub async fn shutdown(self) -> IoResult<()> {
         let Self {
+            archive_order: _,
             command_tx,
             event_rx,
             worker_handle,
@@ -754,6 +759,14 @@ impl AppServerRequestHandle {
 }
 
 impl AppServerClient {
+    pub fn archive_order(&self) -> Option<Arc<ArchiveOrder>> {
+        match self {
+            Self::InProcess(client) => Some(Arc::clone(&client.archive_order)),
+            Self::Remote(client) => Some(Arc::clone(&client.archive_order)),
+            Self::Cloud(_) => None,
+        }
+    }
+
     /// App-server platform family, which can differ from the executor's platform.
     /// Older remote servers may omit this metadata.
     pub fn platform_family(&self) -> Option<&str> {
@@ -2152,6 +2165,7 @@ mod tests {
         drop(event_tx);
 
         let mut client = InProcessAppServerClient {
+            archive_order: Arc::default(),
             command_tx,
             event_rx,
             worker_handle,
@@ -2260,6 +2274,7 @@ mod tests {
             let _ = response_tx.send(Ok(()));
         });
         let client = InProcessAppServerClient {
+            archive_order: Arc::default(),
             command_tx,
             event_rx,
             worker_handle,

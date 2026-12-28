@@ -102,6 +102,9 @@ impl App {
                     | AppEvent::FatalExitRequest(_)
             )
         {
+            if let AppEvent::CodexOp(op) = &event {
+                self.chat_widget.cancel_unsent_manual_start(op);
+            }
             return Ok(AppRunControl::Continue);
         }
         if matches!(
@@ -978,6 +981,7 @@ impl App {
                     self.active_thread_id = self.chat_widget.thread_id();
                 }
                 self.chat_widget.prepare_local_op_submission(&op);
+                let manual_start = self.chat_widget.pending_manual_start_method(&op);
                 let result = self.submit_active_thread_op(app_server, op).await;
                 if result.is_err()
                     && let Some(delivery_id) = realtime_speech_delivery_id
@@ -1009,6 +1013,15 @@ impl App {
                         Some(owner) if parked_voice => owner,
                         _ => &mut self.chat_widget,
                     };
+                    // Merge-safety anchor: only the matching RPC refusal proves a manual operation never started. Transport recovery retains uncertainty.
+                    if let Some(TypedRequestError::Server { method, .. }) = err.downcast_ref::<TypedRequestError>()
+                        && manual_start == Some(method.as_str())
+                    {
+                        chat_widget.clear_manual_start();
+                        chat_widget.add_error_message(format!("Failed to start turn: {err:#}"));
+                        chat_widget.maybe_send_next_queued_input();
+                        return Ok(AppRunControl::Continue);
+                    }
                     let unsupported_permissions = err
                         .downcast_ref::<UnsupportedLegacyPermissionProfile>()
                         .is_some();

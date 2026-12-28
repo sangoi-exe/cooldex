@@ -548,9 +548,12 @@ impl ChatWidget {
                     TurnAbortReason::Interrupted
                 };
                 // Merge-safety anchor: an old header or buffered interruption cannot drain input captured during a later turn.
-                if replay_kind.is_some() {
+                let awaiting_compact = self.input_queue.user_turn_pending_start
+                    && self.input_queue.pending_user_message_client_id.is_none()
+                    && self.input_queue.accepted_turn_id.is_none();
+                if replay_kind.is_some() || awaiting_compact {
                     if self.last_turn_id() == Some(notification.turn.id.as_str()) {
-                        self.finalize_turn();
+                        self.finalize_turn_inner(/*preserve_pending_start*/ true);
                     }
                     self.show_interruption_notice(reason, /*steer_notice*/ None);
                 } else {

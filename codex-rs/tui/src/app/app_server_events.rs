@@ -96,12 +96,6 @@ impl App {
         app_server_client: &AppServerSession,
         event: AppServerEvent,
     ) {
-        if self
-            .navigation
-            .superseded_archive(app_server_client.backend_id(), &event)
-        {
-            return;
-        }
         match event {
             AppServerEvent::Lagged { skipped } => {
                 tracing::warn!(
@@ -471,55 +465,19 @@ impl App {
                     }
                     self.retire_parked_input(thread_id).await;
                 }
-                if self.current_displayed_thread_id() != Some(thread_id)
-                    && let ServerNotification::TurnCompleted(done) = &notification
-                    && let Some(input) = self.agents_overview.input_states.get_mut(&thread_id)
-                {
-                    // A parked primary can outlive its channel. Settle that copy before routing can drop the terminal.
-                    ThreadEventStore::settle_replay_input(
-                        std::iter::once(&done.turn),
-                        std::iter::empty(),
-                        input,
-                    );
-                }
-                if self.current_displayed_thread_id() != Some(thread_id)
-                    && let ServerNotification::ItemCompleted(item) = &notification
-                    && let ThreadItemPayload::UserMessage {
-                        client_id, content, ..
-                    } = &item.item.payload
-                {
-                    // Merge-safety anchor: routing can discard an offscreen receipt. Question IDs are independent of local submission IDs.
-                    let ids = crate::bottom_pane::QuestionState::committed_answer_ids(content);
-                    if !ids.is_empty()
-                        && let Some(questions) =
-                            self.agents_overview.detached_answers.get_mut(&thread_id)
-                    {
-                        questions.resolve_answers(&ids);
+                if self.current_displayed_thread_id() != Some(thread_id) {
+                    // Merge-safety anchor: a parked primary can outlive its channel. Fold live evidence before untracked routing discards it.
+                    if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
+                        ThreadEventStore::settle_live_input(&notification, input);
                     }
-                    let mut store = match self.thread_event_channels.get(&thread_id) {
-                        Some(channel) => Some(channel.store.lock().await),
-                        None => None,
-                    };
-                    for input in store
-                        .as_mut()
-                        .and_then(|store| store.input_state.as_mut())
-                        .into_iter()
-                        .chain(self.agents_overview.input_states.get_mut(&thread_id))
+                    if let Some(questions) =
+                        self.agents_overview.detached_answers.get_mut(&thread_id)
+                        && let ServerNotification::ItemCompleted(item) = &notification
+                        && let ThreadItemPayload::UserMessage { content, .. } = &item.item.payload
                     {
-                        if !ids.is_empty()
-                            && let Some(questions) = &mut input.questions
-                        {
+                        let ids = crate::bottom_pane::QuestionState::committed_answer_ids(content);
+                        if !ids.is_empty() {
                             questions.resolve_answers(&ids);
-                        }
-                        if let Some(client_id) = client_id {
-                            input.note_input_receipt(client_id, &item.turn_id);
-                            if input
-                                .pending_steers
-                                .front()
-                                .is_some_and(|pending| pending.client_id == *client_id)
-                            {
-                                input.pending_steers.pop_front();
-                            }
                         }
                     }
                 }
@@ -531,16 +489,23 @@ impl App {
                     && self.side_threads.contains_key(&thread_id);
                 let awaiting_primary =
                     self.primary_thread_id.is_none() && !background_voice && !closing_side;
-                if awaiting_primary && !self.pending_startup_thread_start {
-                    return;
-                }
                 let untracked_thread =
                     self.primary_thread_id.is_some() && !self.owns_thread_for_routing(thread_id);
-                if untracked_thread
-                    && !self
-                        .owns_untracked_notification(app_server_client, thread_id, &notification)
-                        .await
+                if (awaiting_primary && !self.pending_startup_thread_start)
+                    || (untracked_thread
+                        && !self
+                            .owns_untracked_notification(
+                                app_server_client,
+                                thread_id,
+                                &notification,
+                            )
+                            .await)
                 {
+                    if let Some(channel) = self.thread_event_channels.get(&thread_id)
+                        && let Some(input) = channel.store.lock().await.input_state.as_mut()
+                    {
+                        ThreadEventStore::settle_live_input(&notification, input);
+                    }
                     return;
                 }
                 let result = if awaiting_primary {

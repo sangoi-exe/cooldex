@@ -87,11 +87,16 @@ impl ChatWidget {
                 .is_some_and(|active| active.turn_id == turn_id && !active.agent_message_started)
     }
 
-    pub(crate) fn prepare_safety_buffered_retry_submission(&mut self, prompt: UserMessage) {
+    pub(crate) fn prepare_safety_buffered_retry_submission(
+        &mut self,
+        prompt: UserMessage,
+        client_id: &str,
+    ) {
         self.last_rendered_user_message_display = None;
         self.finalize_turn();
         self.safety_buffering_prompt = Some(prompt);
-        self.input_queue.begin_pending_start(None);
+        self.input_queue
+            .begin_pending_start(Some(client_id.to_owned()));
     }
 
     pub(crate) fn commit_safety_buffered_retry_submission(
