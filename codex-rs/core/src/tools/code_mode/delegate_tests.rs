@@ -8,6 +8,8 @@ use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeSessionDelegate;
 use codex_code_mode::CodeModeToolKind;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_tools::ToolName;
 use pretty_assertions::assert_eq;
 use tokio_util::sync::CancellationToken;
@@ -23,8 +25,15 @@ use tracing_subscriber::registry::Registry;
 use super::CodeModeCellDelegate;
 use super::CodeModeDispatchBroker;
 use super::DispatchMessage;
+use crate::session::TurnInput;
+use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
+use crate::session::tests::make_session_and_context_with_rx;
+use crate::session::turn_context::TurnContext;
+use crate::state::TaskKind;
+use crate::tasks::SessionTask;
+use crate::tasks::SessionTaskResult;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::CoreToolRuntime;
@@ -259,4 +268,107 @@ async fn dropped_tool_callbacks_release_the_origin_before_dispatch() {
         response.unwrap(),
         Err("code mode nested tool call cancelled".to_string()),
     );
+}
+
+struct ReceivingTask;
+
+impl SessionTask for ReceivingTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.code_mode_notification_test"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<Session>,
+        _ctx: Arc<TurnContext>,
+        _input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
+        cancellation_token.cancelled().await;
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn cancelled_callbacks_preserve_sibling_and_independent_notifications() {
+    let (session, turn, _events) = make_session_and_context_with_rx().await;
+    assert!(
+        session
+            .spawn_task(Arc::clone(&turn), Vec::new(), ReceivingTask)
+            .await
+    );
+    let broker = Arc::new(CodeModeDispatchBroker::new(
+        session.thread_id,
+        Default::default(),
+    ));
+    let delegate = CodeModeCellDelegate {
+        broker: Arc::clone(&broker),
+        exec_call: None,
+        step_context: StepContext::for_test(turn),
+    };
+    let cell = CellId::new("live-cell".into());
+    let other = CellId::new("other-cell".into());
+    for id in [&cell, &other] {
+        broker.mark_cell_ready_for_dispatch(id, /*originating_call*/ None);
+    }
+    let cancelled = CancellationToken::new();
+    let mut invocation = delegate.invoke_tool(
+        CodeModeNestedToolCall {
+            cell_id: cell.clone(),
+            runtime_tool_call_id: "cancelled-call".into(),
+            tool_name: ToolName::plain("test-tool"),
+            tool_kind: CodeModeToolKind::Function,
+            input: None,
+        },
+        cancelled.clone(),
+    );
+    let mut notification = delegate.notify(
+        "sibling".into(),
+        cell.clone(),
+        "cancelled".into(),
+        cancelled.clone(),
+    );
+    assert!(futures::poll!(invocation.as_mut()).is_pending());
+    assert!(futures::poll!(notification.as_mut()).is_pending());
+    cancelled.cancel();
+    assert!(invocation.await.is_err());
+    assert!(notification.await.is_err());
+
+    let _worker = broker.start_turn_worker(
+        Arc::clone(&session),
+        Arc::clone(&delegate.step_context),
+        Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+    );
+    for (call, id) in [("sibling", &cell), ("other", &other)] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            delegate.notify(
+                call.into(),
+                id.clone(),
+                "survived".into(),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("cancelled callback stranded the worker")
+        .expect("enqueue notification");
+    }
+    let (pending, _) = session
+        .input_queue
+        .get_pending_input(&session.active_turn)
+        .await;
+    assert_eq!(pending.len(), 2);
+    for (input, expected) in pending.iter().zip(["sibling", "other"]) {
+        assert!(matches!(input, TurnInput::ResponseItem(envelope)
+            if matches!(&envelope.item, ResponseItem::CustomToolCallOutput { call_id, output, .. }
+                if call_id == expected && output.text_content() == Some("survived"))));
+    }
+    delegate.cell_closed(&cell);
+    delegate.cell_closed(&other);
+    assert!(!broker.has_active_cells());
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }

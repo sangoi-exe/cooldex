@@ -1116,6 +1116,7 @@ fn post_compact_recovery_marker_serializes_concrete_handoff_preparation() -> Res
         first_live_item_id: Some(codex_protocol::ResponseItemId::from_server(
             "msg_live".into(),
         )),
+        after_replacement: false,
         handoff_preparation: HandoffPreparation::Available,
         handoff_text: Some(" first line\n<&> second line ".to_string()),
     };
@@ -1132,6 +1133,18 @@ fn post_compact_recovery_marker_serializes_concrete_handoff_preparation() -> Res
     assert_eq!(
         serde_json::from_value::<PostCompactRecoveryMarker>(serde_json::to_value(&marker)?)?,
         marker
+    );
+    let historical = PostCompactRecoveryMarker {
+        first_live_item_id: None,
+        after_replacement: true,
+        ..marker
+    };
+    let serialized = serde_json::to_value(&historical)?;
+    assert_eq!(serialized["after_replacement"], true);
+    assert!(serialized.get("first_live_item_id").is_none());
+    assert_eq!(
+        serde_json::from_value::<PostCompactRecoveryMarker>(serialized)?,
+        historical
     );
     assert_eq!(
         serde_json::to_value(HandoffPreparation::ContextWindowExceeded)?,
@@ -1183,6 +1196,7 @@ fn historical_post_compact_recovery_telemetry_deserializes_as_legacy_unknown() -
         PostCompactRecoveryMarker {
             boundary_item_id: "msg_boundary".to_string(),
             first_live_item_id: None,
+            after_replacement: false,
             handoff_preparation: HandoffPreparation::LegacyUnknown,
             handoff_text: None,
         }

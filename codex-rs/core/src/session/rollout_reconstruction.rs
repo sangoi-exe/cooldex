@@ -10,6 +10,7 @@ use uuid::Uuid;
 mod post_compact_recovery;
 
 use post_compact_recovery::PostCompactRecoveryReplayItem;
+pub(crate) use post_compact_recovery::identity_from_compaction;
 use post_compact_recovery::reconstruct_post_compact_recovery;
 
 // Return value of `Session::reconstruct_history_from_rollout`, bundling the rebuilt history with
@@ -106,7 +107,7 @@ struct ActiveReplaySegment<'a> {
     history_checkpoint: Option<ReplayCheckpoint<'a>>,
     window: Option<ReconstructedWindow>,
     latest_compaction_index: Option<usize>,
-    post_compact_recovery_replay: Vec<&'a RolloutItem>,
+    post_compact_recovery_replay: Vec<(usize, &'a RolloutItem)>,
 }
 
 impl ActiveReplaySegment<'_> {
@@ -168,7 +169,9 @@ fn finalize_active_segment<'a>(
         active_segment
             .post_compact_recovery_replay
             .into_iter()
-            .map(|item| PostCompactRecoveryReplayItem::new(item, recovery_turn_id.clone())),
+            .map(|(index, item)| {
+                PostCompactRecoveryReplayItem::new(index, item, recovery_turn_id.clone())
+            }),
     );
 
     // A surviving replacement-history compaction is a complete history base. Once we
@@ -208,6 +211,19 @@ fn finalize_active_segment<'a>(
     active_segment.turn_attribution
 }
 
+#[cfg(test)]
+pub(crate) async fn project_forked_recovery_for_test(items: &[RolloutItem]) -> Vec<ResponseItem> {
+    let (session, turn) = crate::session::tests::make_session_and_context().await;
+    let replay = session.reconstruct_history_from_rollout(&turn, items).await;
+    session.state.lock().await.post_compact_recovery = replay.post_compact_recovery;
+    let mut input = replay.history.into_iter().map(|entry| entry.item).collect();
+    session
+        .prepare_post_compact_recovery(&mut input)
+        .await
+        .expect("prepare inherited recovery");
+    input
+}
+
 impl Session {
     pub(super) async fn reconstruct_history_from_rollout(
         &self,
@@ -225,13 +241,54 @@ impl Session {
     }
 }
 
+struct SurvivingReplay<'a> {
+    history_checkpoint: Option<ReplayCheckpoint<'a>>,
+    latest_surviving_compaction_index: Option<usize>,
+    last_started_turn_id: Option<String>,
+    previous_turn_settings: Option<PreviousTurnSettings>,
+    reference_context_item: TurnReferenceContextItem,
+    turn_attribution: Option<TurnAttribution>,
+    world_state_replay: Vec<&'a RolloutItem>,
+    post_compact_recovery_replay: Vec<PostCompactRecoveryReplayItem<'a>>,
+    window: Option<ReconstructedWindow>,
+}
+
+pub(crate) struct ForkRecovery {
+    pub(crate) checkpoint_index: usize,
+    pub(crate) application_indices: Vec<usize>,
+}
+
+/// Identify the original application records, not just their IDs: a rollback can discard one occurrence.
+pub(crate) fn fork_recovery(
+    items: &[RolloutItem],
+) -> Result<Option<ForkRecovery>, crate::state::PostCompactRecoveryFailureClass> {
+    if !items.iter().any(|item| {
+        matches!(item, RolloutItem::Compacted(record) if record.post_compact_recovery.is_some())
+    }) {
+        return Ok(None);
+    }
+    let replay = ContextManager::surviving_replay(items).post_compact_recovery_replay;
+    let source = replay
+        .iter()
+        .find(|entry| matches!(entry.item, RolloutItem::Compacted(_)))
+        .map(|checkpoint| ForkRecovery {
+            checkpoint_index: checkpoint.index,
+            application_indices: replay
+                .iter()
+                .rev()
+                .filter(|entry| entry.index > checkpoint.index)
+                .map(|entry| entry.index)
+                .collect(),
+        });
+    if let Some(failure) = reconstruct_post_compact_recovery(replay).blocked_failure() {
+        return Err(failure);
+    }
+    Ok(source)
+}
+
 impl ContextManager {
-    /// Replays stored history without starting a session or acquiring its writer.
-    pub(crate) fn reconstruct_rollout(
-        rollout_items: &[RolloutItem],
-        mut history: Self,
-        truncation_policy: TruncationPolicy,
-    ) -> RolloutReconstruction {
+    // Merge-safety anchor: inherited proof ownership and cold replay must use the same surviving turn segments.
+    fn surviving_replay(rollout_items: &[RolloutItem]) -> SurvivingReplay<'_> {
         // Select the compaction and suffix that can affect reconstruction.
         let has_legacy_compaction_without_window_number =
             rollout_items.iter().any(|item| {
@@ -320,7 +377,9 @@ impl ContextManager {
                         active_segment.latest_compaction_index = Some(index);
                     }
                     active_segment.world_state_replay.push(item);
-                    active_segment.post_compact_recovery_replay.push(item);
+                    active_segment
+                        .post_compact_recovery_replay
+                        .push((index, item));
                     if active_segment.window.is_none()
                         && let Some(compaction_window) =
                             reconstructed_window_from_compaction(compacted)
@@ -422,7 +481,10 @@ impl ContextManager {
                 RolloutItem::PostCompactRecoveryApplied(_) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    active_segment.post_compact_recovery_replay.push(item);
+                    let source_index = rollout_items.len() - replay_items.len() + index;
+                    active_segment
+                        .post_compact_recovery_replay
+                        .push((source_index, item));
                 }
                 RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
                     started_turn_ids.next();
@@ -525,11 +587,42 @@ impl ContextManager {
 
         if let Some(checkpoint) = input_checkpoint {
             post_compact_recovery_replay.push(PostCompactRecoveryReplayItem::new(
+                checkpoint.index,
                 checkpoint.item,
                 /*turn_id*/ None,
             ));
         }
 
+        SurvivingReplay {
+            history_checkpoint,
+            latest_surviving_compaction_index,
+            last_started_turn_id,
+            previous_turn_settings,
+            reference_context_item,
+            turn_attribution,
+            world_state_replay,
+            post_compact_recovery_replay,
+            window: window.or(initial_window),
+        }
+    }
+
+    /// Replays stored history without starting a session or acquiring its writer.
+    pub(crate) fn reconstruct_rollout(
+        rollout_items: &[RolloutItem],
+        mut history: Self,
+        truncation_policy: TruncationPolicy,
+    ) -> RolloutReconstruction {
+        let SurvivingReplay {
+            history_checkpoint,
+            latest_surviving_compaction_index,
+            last_started_turn_id,
+            previous_turn_settings,
+            reference_context_item,
+            turn_attribution,
+            mut world_state_replay,
+            post_compact_recovery_replay,
+            window,
+        } = Self::surviving_replay(rollout_items);
         let fallback_window_number = u64::try_from(
             rollout_items
                 .iter()
@@ -654,7 +747,7 @@ impl ContextManager {
             }
         }
 
-        let window = window.or(initial_window).unwrap_or(ReconstructedWindow {
+        let window = window.unwrap_or(ReconstructedWindow {
             number: fallback_window_number,
             first_id: None,
             previous_id: None,

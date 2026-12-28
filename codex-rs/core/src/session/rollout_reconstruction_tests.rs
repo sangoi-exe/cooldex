@@ -616,6 +616,7 @@ async fn record_initial_history_restores_pending_post_compact_recovery() {
             post_compact_recovery: Some(PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
                 handoff_preparation: HandoffPreparation::Available,
                 handoff_text: None,
             }),
@@ -654,6 +655,7 @@ async fn record_initial_history_restores_pending_post_compact_recovery() {
             compaction_window_id,
             boundary_item_id: boundary_item_id.to_string(),
             first_live_item_id: None,
+            after_replacement: false,
         }
     );
 }
@@ -688,6 +690,7 @@ async fn post_compact_recovery_rollback_of_consuming_turn_restores_pending() {
             post_compact_recovery: Some(PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
                 handoff_preparation: HandoffPreparation::Available,
                 handoff_text: None,
             }),

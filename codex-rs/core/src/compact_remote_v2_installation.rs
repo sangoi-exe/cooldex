@@ -258,10 +258,15 @@ async fn build_and_install_compaction(
             .await?;
         analytics_details.active_context_tokens_before = Some(token_usage.input_tokens);
     }
+    let producer_hash = match &prefix {
+        Some((_, model, _)) => model.comp_hash.clone(),
+        None => compaction_turn_context.model_info().comp_hash.clone(),
+    };
     let (compacted_history, retained_images) = build_v2_compacted_history(
         prompt_input,
         prompt_input_metadata,
         compaction_output,
+        producer_hash,
         sess.features().get(),
         if sess.enabled(Feature::CompactionImageBudget) {
             RetainedImageBudget::Enabled
@@ -274,7 +279,7 @@ async fn build_and_install_compaction(
         .await;
     // Merge-safety anchor: install V2 compaction without looking up a retired reviewer model hash.
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
-    let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
+    let installed = if let Some((prefix, _, cutoff_world_state)) = prefix {
         // Merge-safety anchor: retain the cutoff for ordinary sections, but discover project instructions at adoption.
         let (initial_context, world_state_baseline, staged) = sess
             .prepare_compaction_context(
@@ -306,7 +311,6 @@ async fn build_and_install_compaction(
                     .full_context_excluded_section_ids()
                     .chain(cutoff_world_state.full_context_excluded_section_ids())
                     .collect(),
-                model_info: &model_info,
                 compaction_response_id,
                 reviewer_compaction_hash: None,
                 turn_context,
@@ -329,7 +333,6 @@ async fn build_and_install_compaction(
             window_number,
             window_ids,
             compaction_response_id: Some(compaction_response_id),
-            compaction_model_hash: compaction_turn_context.model_info().comp_hash.clone(),
             reviewer_compaction_hash: None,
         };
         sess.replace_compacted_history_for_task(

@@ -404,7 +404,7 @@ pub(crate) async fn run_turn(
     }
     if !input.is_empty() {
         sess.input_queue
-            .claim_start_mail(&sess.active_turn, &turn_context.sub_id)
+            .accept_start_opener(&sess.active_turn, &turn_context.sub_id)
             .await;
     }
 
@@ -427,10 +427,10 @@ pub(crate) async fn run_turn(
     }))
     .await;
     for response_item in injection_items {
-        sess.record_conversation_items(
+        sess.record_continuation_items(
             &turn_context,
             &first_step_context.settings.model_info,
-            std::slice::from_ref(&response_item),
+            vec![codex_history::ResponseItemEnvelope::new(response_item)],
         )
         .await;
     }
@@ -533,7 +533,7 @@ pub(crate) async fn run_turn(
                 sess.capture_step_context_with_required_mcp_servers(
                     Arc::clone(&turn_context),
                     &cancellation_token,
-                    turn_context.attachment_selection(),
+                    sess.attachment_selection(&turn_context).await,
                     required_servers,
                     required_plugins,
                 )
@@ -567,9 +567,9 @@ pub(crate) async fn run_turn(
 
             // Construct the input that we will send to the model.
             let sampling_request_input = sess
-                .clone_history()
+                .sampling_input_snapshot(&step_context)
                 .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
-                .await;
+                .await?;
 
             run_sampling_request(
                 Arc::clone(&sess),
@@ -736,7 +736,7 @@ pub(crate) async fn run_turn(
                     .await;
                     match compacted {
                         Ok(true) => {
-                            compacted_input = turn_context.undispatched_input_id();
+                            compacted_input = sess.state.lock().await.undispatched_input.first_id();
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
@@ -1157,7 +1157,7 @@ async fn run_hooks_and_record_inputs(
             } else {
                 None
             };
-            let pending = turn_context.attachment_selection();
+            let pending = sess.attachment_selection(turn_context).await;
             let recording_model = selection
                 .as_ref()
                 .or(pending.as_ref())
@@ -1180,7 +1180,7 @@ async fn run_hooks_and_record_inputs(
                                 mail,
                                 Vec::new(),
                                 persist_context,
-                                |id| turn_context.note_recorded_input(id, None),
+                                None,
                             )
                             .await;
                         }
@@ -1196,7 +1196,7 @@ async fn run_hooks_and_record_inputs(
                 input_item.into_owned(),
                 hook_outcome.additional_contexts,
                 input_persist_context,
-                |id| turn_context.note_recorded_input(id, selection.clone()),
+                selection.as_ref(),
             )
             .await;
         }
@@ -2065,7 +2065,7 @@ async fn run_sampling_request(
     step_context: Arc<StepContext>,
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &mut ModelClientSession,
-    input: crate::context_manager::ContextManager,
+    input: super::undispatched_input::SamplingInputSnapshot,
     cancellation_token: CancellationToken,
 ) -> CodexResult<SamplingOutcome> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2135,16 +2135,16 @@ async fn run_sampling_request(
         // Running code-mode cells can request review while this response is in flight.
         // Keep the latest received ID until response.created replaces it.
         let first_attempt = initial_input.is_some();
-        let history = if let Some(input) = initial_input.take() {
+        let super::undispatched_input::SamplingInputSnapshot {
+            history,
+            first_attachment_batch,
+            dispatched,
+        } = if let Some(input) = initial_input.take() {
             input
         } else {
-            sess.clone_history().await
+            sess.sampling_input_snapshot(&step_context).await?
         };
-        let pending = turn_context.undispatched_input();
-        let reported_usage = pending
-            .as_ref()
-            .filter(|input| input.selection.is_some())
-            .map(|_| history.get_total_token_usage());
+        let budget = first_attachment_batch.map(|id| (id, history.get_total_token_usage()));
         let mut attempt = prepare_attempt(history, first_attempt).await?;
         let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
             &step_context.extension_data,
@@ -2153,22 +2153,19 @@ async fn run_sampling_request(
         );
         // Merge-safety anchor: a WebSocket stream can exist before response.create
         // is written. A skipped or failed pre-send attempt must keep this selection.
-        if let Some(pending) = pending {
-            let model = &step_context.settings.model_info;
-            if let (Some(used), Some(limit)) = (reported_usage, model.usable_context_window()) {
-                if used >= limit
-                    || attempt
-                        .prompt
-                        .estimated_token_count(model.use_responses_lite)?
-                        >= limit
-                {
-                    return Ok(SamplingOutcome::CompactBeforeDispatch(
-                        pending.first_input_id.clone(),
-                    ));
-                }
-            }
-            attempt.prompt.request_dispatched = Some(Arc::clone(&pending.dispatched));
+        let model = &step_context.settings.model_info;
+        if let Some((first_id, reported_usage)) = budget
+            && let Some(limit) = model.usable_context_window()
+            && (reported_usage >= limit
+                || attempt
+                    .prompt
+                    .estimated_token_count(model.use_responses_lite)?
+                    >= limit)
+        {
+            return Ok(SamplingOutcome::CompactBeforeDispatch(first_id));
         }
+        attempt.prompt.request_dispatched = Some(Arc::clone(&dispatched));
+        let mut start_mail_dispatch = Some(dispatched);
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
@@ -2184,8 +2181,10 @@ async fn run_sampling_request(
             cancellation_token.child_token(),
             &sampling_input,
             &mut draining_for_mailbox,
+            &mut start_mail_dispatch,
         )
         .await;
+        settle_start_mail(&sess, &turn_context, &mut start_mail_dispatch).await;
         let err = match sampling_result {
             Ok(output) => {
                 return Ok(SamplingOutcome::Finished(output, notify_messages));
@@ -2623,6 +2622,21 @@ async fn flush_assistant_text_segments_all(
     }
 }
 
+// Merge-safety anchor: only a real ordinary send releases opening mail. Observe it before
+// stream preemption and on exit, including failures with no mapped events.
+async fn settle_start_mail(
+    sess: &Session,
+    turn: &TurnContext,
+    dispatch: &mut Option<Arc<std::sync::OnceLock<()>>>,
+) {
+    if dispatch.as_ref().is_some_and(|ack| ack.get().is_some()) {
+        sess.input_queue
+            .claim_start_mail(&sess.active_turn, &turn.sub_id)
+            .await;
+        *dispatch = None;
+    }
+}
+
 #[instrument(level = "trace", skip_all)]
 async fn drain_in_flight(
     in_flight: &mut FuturesOrdered<InFlightFuture<'static>>,
@@ -2632,19 +2646,24 @@ async fn drain_in_flight(
     let turn_context = &step_context.turn;
     while let Some(res) = in_flight.next().await {
         match res {
-            Ok(envelope) => {
+            Ok(crate::stream_events_utils::InFlightOutput {
+                envelope,
+                human_answer,
+            }) => {
                 mark_thread_memory_mode_polluted_if_external_context(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     &envelope.item,
                 )
                 .await;
-                sess.record_annotated_conversation_items(
-                    turn_context,
-                    &step_context.settings.model_info,
-                    vec![envelope],
-                )
-                .await;
+                let model = &step_context.settings.model_info;
+                if human_answer {
+                    sess.record_continuation_items(turn_context, model, vec![envelope])
+                        .await;
+                } else {
+                    sess.record_annotated_conversation_items(turn_context, model, vec![envelope])
+                        .await;
+                }
             }
             Err(err) => {
                 error_or_panic(format!("in-flight tool future failed during drain: {err}"));
@@ -2700,6 +2719,7 @@ async fn try_run_sampling_request(
     cancellation_token: CancellationToken,
     sampling_input: &SamplingInput,
     draining_for_mailbox: &mut bool,
+    start_mail_dispatch: &mut Option<Arc<std::sync::OnceLock<()>>>,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
     feedback_tags!(
@@ -2924,6 +2944,7 @@ async fn try_run_sampling_request(
             "codex.response.receive_wait_ms",
             receive_started.elapsed().as_secs_f64() * 1000.0,
         );
+        settle_start_mail(&sess, &turn_context, start_mail_dispatch).await;
         // Account for an already-received terminal error even if cancellation raced it.
         // Cancellation still stops ordinary stream events before they can run tools.
         let event = match event {

@@ -170,6 +170,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
         compaction_window_id: "window-handoff".to_string(),
         boundary_item_id: "msg-boundary-handoff".to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let input = vec![message(
         Some(ResponseItemId::from_server(
@@ -253,6 +254,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
         compaction_window_id: "window-missing-packet".to_string(),
         boundary_item_id: "msg-boundary-missing-packet".to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let state = PostCompactRecoveryRuntimeState::pending(identity.clone(), None);
     let state_before = state.clone();
@@ -295,6 +297,7 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
         compaction_window_id: "window-id".to_string(),
         boundary_item_id: "live-steering".to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let summary =
         ContextualUserFragment::into(crate::context::CompactionSummary::new("checkpoint"));
@@ -391,13 +394,13 @@ fn handoff_outcomes_expose_content_free_persisted_preparation() {
 async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_input() {
     let (_, turn) = make_session_and_context().await;
     let step = StepContext::for_test(Arc::new(turn));
-    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let settings = PreCompactHandoffSettings::from_step_context(&step);
     let unsent = ResponseItemId::from_server("unsent".to_string());
-    settings.undispatched_input_id = Some(unsent.clone());
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "budget-window".to_string(),
         boundary_item_id: "later-steer".to_string(),
         first_live_item_id: Some(unsent.clone()),
+        after_replacement: false,
     };
     let caption = message(Some(unsent.clone()), "user", "unsent caption");
     let steer = message(
@@ -415,7 +418,7 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
         )
         .unwrap();
         let state = PostCompactRecoveryRuntimeState::pending_with_packet(identity.clone(), packet);
-        let snapshot = pre_compact_handoff_input_snapshot_from_parts(
+        let mut snapshot = pre_compact_handoff_input_snapshot_from_parts(
             vec![caption.clone(), steer.clone()],
             BaseInstructions::default(),
             state.projection_snapshot().unwrap(),
@@ -436,6 +439,7 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
             &snapshot.input[live_start..],
             &[caption.clone(), steer.clone()]
         );
+        snapshot.undispatched_input_id = Some(unsent.clone());
         let source = PreCompactHandoffSource::from_snapshot(snapshot, settings.clone());
         let prompt = source.synthesis_prompt().unwrap();
         assert_eq!(prompt.input.len(), live_start + 1);
@@ -449,7 +453,7 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
 async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output() {
     let (_, turn) = make_session_and_context().await;
     let step = StepContext::for_test(Arc::new(turn));
-    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let settings = PreCompactHandoffSettings::from_step_context(&step);
     let call: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "custom_tool_call", "id": "call", "call_id": "cell", "name": "exec", "input": "work"
     }))
@@ -457,11 +461,11 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
     let output: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "custom_tool_call_output", "id": "notification", "call_id": "cell", "output": "delayed"
     })).unwrap();
-    settings.undispatched_input_id = output.id().cloned();
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "budget-window".into(),
         boundary_item_id: "notification".into(),
-        first_live_item_id: settings.undispatched_input_id.clone(),
+        first_live_item_id: output.id().cloned(),
+        after_replacement: false,
     };
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
@@ -470,12 +474,13 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
     )
     .unwrap();
     let state = PostCompactRecoveryRuntimeState::pending_with_packet(identity, packet);
-    let snapshot = pre_compact_handoff_input_snapshot_from_parts(
+    let mut snapshot = pre_compact_handoff_input_snapshot_from_parts(
         vec![call.clone(), output.clone()],
         BaseInstructions::default(),
         state.projection_snapshot().unwrap(),
     )
     .unwrap();
+    snapshot.undispatched_input_id = output.id().cloned();
     assert_eq!(&snapshot.input[1..], &[call, output]);
     let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
     let prompt = source.synthesis_prompt().unwrap();
@@ -488,11 +493,12 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
 async fn handoff_validates_changes_to_excluded_unsent_input() {
     let (session, turn) = make_session_and_context().await;
     let step = StepContext::for_test(Arc::new(turn));
-    let mut settings = PreCompactHandoffSettings::from_step_context(&step);
+    let settings = PreCompactHandoffSettings::from_step_context(&step);
     let id = ResponseItemId::from_server("admitted".to_string());
-    settings.undispatched_input_id = Some(id.clone());
     let original = message(Some(id.clone()), "user", "original caption");
-    session.replace_history(vec![original.clone()], None).await;
+    session
+        .record_continuation_items(&step.turn, &step.settings.model_info, vec![original.into()])
+        .await;
     let source = PreCompactHandoffSource::from_snapshot(
         session
             .snapshot_pre_compact_handoff_input(&settings)
@@ -501,9 +507,22 @@ async fn handoff_validates_changes_to_excluded_unsent_input() {
         settings,
     );
     assert!(source.is_current_for(&session).await.unwrap());
-    assert!(!source.synthesis_prompt().unwrap().input.contains(&original));
+    assert_eq!(source.undispatched_input_id.as_ref(), Some(&id));
+    assert!(
+        !source
+            .synthesis_prompt()
+            .unwrap()
+            .input
+            .iter()
+            .any(|item| item.id() == Some(&id))
+    );
+    session.replace_history(Vec::new(), None).await;
     session
-        .replace_history(vec![message(Some(id), "user", "changed caption")], None)
+        .record_continuation_items(
+            &step.turn,
+            &step.settings.model_info,
+            vec![message(Some(id), "user", "changed caption").into()],
+        )
         .await;
     assert!(!source.is_current_for(&session).await.unwrap());
 }
@@ -858,7 +877,6 @@ async fn stale_prepared_source_rejects_installation_before_replacement() {
                 window_number,
                 window_ids,
                 compaction_response_id: None,
-                compaction_model_hash: None,
                 reviewer_compaction_hash: None,
             }
             .with_prepared_handoff(prepared),

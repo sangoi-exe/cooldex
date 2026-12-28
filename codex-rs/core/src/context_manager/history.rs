@@ -549,7 +549,11 @@ impl ContextManager {
         let Some(origin) = crate::tools::code_mode::notification_origin(output) else {
             return false;
         };
-        if self.raw_items().rev().any(|item| item.id() == origin.id()) {
+        if self.raw_items().rev().any(|item| {
+            item.id() == origin.id()
+                && crate::tools::code_mode::exec_call_id(item)
+                    == crate::tools::code_mode::exec_call_id(origin)
+        }) {
             return false;
         }
         Arc::make_mut(&mut self.items).push(ResponseItemEnvelope::new(origin.clone()));
@@ -564,6 +568,13 @@ impl ContextManager {
         policy: TruncationPolicy,
     ) {
         for envelope in items {
+            if let Some(origin) = crate::tools::code_mode::notification_origin(envelope) {
+                let source = origin.id().cloned();
+                envelope
+                    .metadata
+                    .get_or_insert_default()
+                    .exec_source_item_id = source;
+            }
             if !self.restore_exec_origin(envelope)
                 && let Some(metadata) = &mut envelope.metadata
             {

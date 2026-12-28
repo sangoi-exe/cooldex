@@ -213,6 +213,16 @@ pub(super) fn insert_post_compact_recovery_packet(
     };
     // Merge-safety anchor: the proof binds the final installed item. A typed checkpoint fixes placement even without a note or when later notifications reference an earlier call.
     let installed = &input[..=boundary_index];
+    let ends_in_output = match classify_tool_item(&installed[boundary_index]) {
+        ToolItemKind::UnsupportedOutput => {
+            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+        }
+        ToolItemKind::Output => true,
+        ToolItemKind::Call | ToolItemKind::UnsupportedCall | ToolItemKind::NonTool => false,
+    };
+    if identity.after_replacement && identity.first_live_item_id.is_some() {
+        return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+    }
     // A live injection can itself contain a checkpoint-shaped response item.
     // Only the historical prefix can identify what the operation summarized.
     let live_start = identity
@@ -222,7 +232,9 @@ pub(super) fn insert_post_compact_recovery_packet(
         .transpose()
         .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
     let historical = &installed[..live_start.unwrap_or(installed.len())];
-    let mut insertion_index = if let Some(checkpoint) = historical.iter().rposition(is_checkpoint) {
+    let mut insertion_index = if identity.after_replacement {
+        installed.len()
+    } else if let Some(checkpoint) = historical.iter().rposition(is_checkpoint) {
         let removed = if reminder.is_some() {
             input
                 .extract_if(..checkpoint, |item| !retain_uncovered_content(item))
@@ -234,14 +246,14 @@ pub(super) fn insert_post_compact_recovery_packet(
     } else if let Some(start) = live_start {
         start
     } else {
-        let mut index = match classify_tool_item(&installed[boundary_index]) {
-            ToolItemKind::Output => complete_trailing_tool_batch(installed)
+        let mut index = if ends_in_output {
+            complete_trailing_tool_batch(installed)
                 .map_err(|reason| {
                     warn!(%reason, "post-compact recovery boundary ends an invalid native tool batch");
                     PostCompactRecoveryFailureClass::BoundaryMismatch
-                })?.range.start,
-            ToolItemKind::UnsupportedOutput => return Err(PostCompactRecoveryFailureClass::BoundaryMismatch),
-            ToolItemKind::Call | ToolItemKind::UnsupportedCall | ToolItemKind::NonTool => installed.len(),
+                })?.range.start
+        } else {
+            installed.len()
         };
         while reminder.is_some()
             && index > 0

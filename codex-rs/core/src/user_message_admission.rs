@@ -24,7 +24,7 @@ pub enum UserMessageAttachment {
 }
 
 impl UserMessageAttachment {
-    fn supported_by(
+    pub(crate) fn supported_by(
         &self,
         turn: &TurnContext,
         model: &ModelInfo,

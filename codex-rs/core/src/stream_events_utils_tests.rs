@@ -5,6 +5,7 @@ use super::finalize_non_tool_response_item;
 use super::handle_non_tool_response_item;
 use super::handle_output_item_done;
 use super::last_assistant_message_from_item;
+use super::record_direct_call;
 use super::response_item_may_include_external_context;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -13,6 +14,8 @@ use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
 use crate::session::tests::tool_registry_for_test_step;
 use crate::session::turn_context::TurnContext;
 use crate::tools::ToolRouter;
+use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolPayload;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use codex_extension_api::ExtensionData;
@@ -30,6 +33,9 @@ use codex_protocol::models::LocalShellExecAction;
 use codex_protocol::models::LocalShellStatus;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::request_user_input::RequestUserInputAnswer;
+use codex_protocol::request_user_input::RequestUserInputResponse;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
@@ -327,6 +333,146 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
 }
 
 #[tokio::test]
+async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
+    let (session, turn) = make_session_and_context().await;
+    let mut ctx = output_context(Arc::new(session), Arc::new(turn)).await;
+    ctx.defer_tool_dispatch = true;
+    let exec = |input: &str| {
+        serde_json::from_value::<ResponseItem>(json!({
+            "type": "custom_tool_call", "name": "exec", "call_id": "shared", "input": input,
+        }))
+        .expect("exec call")
+    };
+    let first = handle_output_item_done(&mut ctx, exec("text('first')"), None)
+        .await
+        .unwrap()
+        .tool_future
+        .unwrap();
+    let middle = exec("text('middle')");
+    let call = ctx
+        .step_context
+        .tool_router
+        .build_tool_call(middle.clone())
+        .unwrap()
+        .unwrap();
+    let source = record_direct_call(&ctx, &call, middle).await;
+    let last = handle_output_item_done(&mut ctx, exec("text('last')"), None)
+        .await
+        .unwrap()
+        .tool_future
+        .unwrap();
+    let history = ctx.sess.clone_history().await;
+    let calls = history
+        .raw_items()
+        .filter(|item| matches!(item, ResponseItem::CustomToolCall { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].id().is_some());
+    assert_ne!(calls[0].id(), calls[1].id());
+    assert_ne!(calls[1].id(), calls[2].id());
+    let invocation = ToolInvocation {
+        session: Arc::clone(&ctx.sess),
+        turn: Arc::clone(&ctx.step_context.turn),
+        step_context: Arc::clone(&ctx.step_context),
+        cancellation_token: CancellationToken::new(),
+        tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+        call_id: call.call_id,
+        tool_name: call.tool_name,
+        source,
+        payload: ToolPayload::Custom {
+            input: "rewritten".into(),
+        },
+        environments: Default::default(),
+    };
+    let origin = invocation.originating_call().await.unwrap();
+    assert_eq!(origin.exec_call.as_deref(), Some(calls[1]));
+    assert_eq!(origin.item_id.as_ref(), calls[1].id());
+    assert_eq!(origin.window_id, ctx.sess.current_window_id().await);
+    ctx.cancellation_token.cancel();
+    for (future, original) in [(last, calls[2]), (first, calls[0])] {
+        let output = future.await.unwrap();
+        assert!(!output.human_answer);
+        assert_eq!(
+            output
+                .envelope
+                .metadata
+                .unwrap()
+                .exec_source_item_id
+                .as_ref(),
+            original.id()
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_user_input_marks_only_successful_answers() {
+    let (session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.experimental_request_user_input_enabled = true;
+            config
+                .features
+                .enable(Feature::DefaultModeRequestUserInput)
+                .unwrap();
+        },
+    )
+    .await;
+    *session.active_turn.lock().await = crate::session::tests::active_turn_for_tests();
+    let mut ctx = output_context(Arc::clone(&session), turn).await;
+    let request = |id: &str, args: serde_json::Value| {
+        serde_json::from_value(json!({
+            "type": "function_call", "call_id": id, "name": "request_user_input", "arguments": args.to_string(),
+        }))
+        .expect("user input call")
+    };
+    let failed = handle_output_item_done(&mut ctx, request("invalid", json!({})), None)
+        .await
+        .unwrap()
+        .tool_future
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(!failed.human_answer);
+    let args = json!({"questions": [{
+        "header": "Choice", "question": "Pick one", "id": "choice",
+        "options": [{"label":"A","description":"First"},{"label":"B","description":"Second"}]
+    }]});
+    let pending = handle_output_item_done(&mut ctx, request("valid", args), None)
+        .await
+        .unwrap()
+        .tool_future
+        .unwrap();
+    let answer = async {
+        loop {
+            if let EventMsg::RequestUserInput(event) = events.recv().await.unwrap().msg {
+                session
+                    .notify_user_input_response(
+                        &event.turn_id,
+                        RequestUserInputResponse {
+                            answers: [(
+                                "choice".into(),
+                                RequestUserInputAnswer {
+                                    answers: vec!["my answer".into()],
+                                },
+                            )]
+                            .into(),
+                        },
+                    )
+                    .await;
+                break;
+            }
+        }
+    };
+    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(pending, answer)
+    })
+    .await
+    .expect("answer should complete");
+    assert!(output.unwrap().human_answer);
+}
+
+#[tokio::test]
 async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
     let (session, turn_context, _events) = make_session_and_context_with_auth_and_config_and_rx(
         CodexAuth::from_api_key("Test API Key"),
@@ -369,7 +515,9 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
     // Await in reverse order: each result must already own its record before history attachment.
     let mut outputs = Vec::new();
     for (arguments, future) in pending.into_iter().rev() {
-        let envelope = future.await.expect("plan result");
+        let result = future.await.expect("plan result");
+        assert!(!result.human_answer);
+        let envelope = result.envelope;
         let item = &envelope.item;
         let ResponseItem::FunctionCallOutput {
             call_id: output_call_id,
@@ -428,7 +576,7 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         .remove(0)
         .await
         .expect("plan result after capture disabled");
-    assert!(result.item.executed_tool_call_metadata().is_none());
+    assert!(result.envelope.item.executed_tool_call_metadata().is_none());
     session
         .services
         .executed_tool_calls
@@ -450,7 +598,7 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         .expect("call prepared before disable")
         .await
         .expect("plan result after capture re-enabled");
-    assert!(result.item.executed_tool_call_metadata().is_none());
+    assert!(result.envelope.item.executed_tool_call_metadata().is_none());
 }
 
 #[tokio::test]

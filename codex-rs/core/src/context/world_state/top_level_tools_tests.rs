@@ -741,7 +741,7 @@ fn namespace_description_change_does_not_repeat_unchanged_tools(
             Vec::new()
         } else {
             vec![ContextualUserFragment::into(
-                DeveloperInstructions::new(expected).with_metadata(
+                IncrementalToolsHint(expected.to_string()).with_metadata(
                     codex_protocol::models::ContentItemMetadata::tool(Some(
                         codex_protocol::models::ContentItemNamespace::Functions,
                     )),

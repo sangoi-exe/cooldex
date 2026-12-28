@@ -14,7 +14,13 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::call_trace;
+use crate::tools::code_mode::is_exec_tool_name;
+use crate::tools::context::RecordedExec;
+use crate::tools::context::ToolCallSource;
+use crate::tools::context::ToolPayload;
+use crate::tools::handlers::request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME;
 use crate::tools::parallel::ToolCallRuntime;
+use crate::tools::router::ToolCall;
 use codex_memories_read::citations::parse_memory_citation;
 use codex_memories_read::citations::thread_ids_from_memory_citation;
 use codex_protocol::error::CodexErr;
@@ -27,6 +33,7 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_rollout::state_db;
 use futures::Future;
+use futures::TryFutureExt;
 use tracing::debug;
 use tracing::instrument;
 use tracing::warn;
@@ -191,11 +198,13 @@ async fn record_stage1_output_usage_for_memory_citation(
     true
 }
 
-/// Handle a completed output item from the model stream, recording it and
-/// queuing any tool execution futures. This records items immediately so
-/// history and rollout stay in sync even if the turn is later cancelled.
+pub(crate) struct InFlightOutput {
+    pub(crate) envelope: ResponseItemEnvelope,
+    pub(crate) human_answer: bool,
+}
+
 pub(crate) type InFlightFuture<'f> =
-    Pin<Box<dyn Future<Output = Result<ResponseItemEnvelope>> + Send + 'f>>;
+    Pin<Box<dyn Future<Output = Result<InFlightOutput>> + Send + 'f>>;
 
 #[derive(Default)]
 pub(crate) struct OutputItemResult {
@@ -302,6 +311,31 @@ pub(crate) async fn finalize_non_tool_response_item(
     })
 }
 
+async fn record_direct_call(
+    ctx: &HandleOutputCtx,
+    call: &ToolCall,
+    mut item: ResponseItem,
+) -> ToolCallSource {
+    // Merge-safety anchor: assign the native call's history identity before deferred execution or provider ID reuse.
+    let window_id = if is_exec_tool_name(&call.tool_name)
+        && matches!(call.payload, ToolPayload::Custom { .. })
+    {
+        Session::stamp_response_item_for_history(&mut item, &ctx.step_context.turn.sub_id);
+        Session::assign_missing_response_item_id(&mut item);
+        Some(ctx.sess.current_window_id().await)
+    } else {
+        None
+    };
+    record_completed_response_item(&ctx.sess, &ctx.step_context, &item).await;
+    match window_id {
+        Some(window_id) => ToolCallSource::DirectExec(RecordedExec {
+            item: Arc::new(item),
+            window_id,
+        }),
+        None => call.direct_source(),
+    }
+}
+
 #[instrument(level = "trace", skip_all)]
 pub(crate) async fn handle_output_item_done(
     ctx: &mut HandleOutputCtx,
@@ -332,9 +366,29 @@ pub(crate) async fn handle_output_item_done(
                 call.tool_name,
             );
 
-            record_completed_response_item(ctx.sess.as_ref(), ctx.step_context.as_ref(), &item)
-                .await;
-
+            let source = record_direct_call(ctx, &call, item).await;
+            let exec_source_item_id = match &source {
+                ToolCallSource::DirectExec(exec) => exec.item.id().cloned(),
+                _ => None,
+            };
+            let asks_user = call.tool_name.is_default_namespace()
+                && call.tool_name.name == REQUEST_USER_INPUT_TOOL_NAME
+                && matches!(call.payload, ToolPayload::Function { .. });
+            let finish = move |mut envelope: ResponseItemEnvelope| {
+                if let Some(id) = exec_source_item_id {
+                    envelope
+                        .metadata
+                        .get_or_insert_default()
+                        .exec_source_item_id = Some(id);
+                }
+                // Merge-safety anchor: only the actual successful answer is live input, not a denial, abort or hook replacement.
+                let human_answer = asks_user
+                    && matches!(&envelope.item, ResponseItem::FunctionCallOutput { output, .. } if output.success == Some(true));
+                InFlightOutput {
+                    envelope,
+                    human_answer,
+                }
+            };
             let cancellation_token = ctx.cancellation_token.child_token();
             let runtime = ctx.tool_runtime.clone();
             // handle_tool_call dispatches immediately, not when its future is polled.
@@ -345,12 +399,19 @@ pub(crate) async fn handle_output_item_done(
                         // The call is already in history; resume needs its output even if we never dispatch.
                         let output =
                             ToolCallRuntime::aborted_response(&call, /*elapsed_secs*/ None);
-                        return Ok(output.into_response());
+                        return Ok(finish(output.into_response()));
                     }
-                    runtime.handle_tool_call(call, cancellation_token).await
+                    runtime
+                        .handle_tool_call(call, source, cancellation_token)
+                        .await
+                        .map(finish)
                 })
             } else {
-                Box::pin(runtime.handle_tool_call(call, cancellation_token))
+                Box::pin(
+                    runtime
+                        .handle_tool_call(call, source, cancellation_token)
+                        .map_ok(finish),
+                )
             };
 
             output.needs_follow_up = true;

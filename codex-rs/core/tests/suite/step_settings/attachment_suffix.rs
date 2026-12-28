@@ -278,6 +278,60 @@ enum NotificationTiming {
     AfterReplacement,
 }
 
+async fn observe_notification_ack(
+    builder: TestCodexBuilder,
+    acknowledged: Arc<Notify>,
+) -> Result<(TestCodexBuilder, tokio::process::Child)> {
+    use codex_code_mode::GrpcCodeModeSessionProvider;
+    use http_body_util::BodyExt;
+    use tonic::body::Body;
+    use tonic::codegen::http::Request;
+    use tower::ServiceExt;
+    use tower::service_fn;
+
+    let (host, channel) = crate::suite::code_mode::local_host_channel().await?;
+    let transport = service_fn(move |request: Request<Body>| {
+        let channel = channel.clone();
+        let acknowledged = Arc::clone(&acknowledged);
+        async move {
+            let is_ack =
+                request.uri().path() == "/codex.code_mode.v1.CodeModeHost/AcknowledgeNotification";
+            let response = channel
+                .oneshot(request)
+                .await
+                .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+            if !is_ack {
+                return Ok::<_, tonic::Status>(response);
+            }
+            // A request or HTTP 200 alone does not prove the host returned credit.
+            Ok(response.map(|body| {
+                Body::new(body.map_frame(move |frame| {
+                    if frame
+                        .trailers_ref()
+                        .and_then(|trailers| trailers.get("grpc-status"))
+                        .is_some_and(|status| status == "0")
+                    {
+                        acknowledged.notify_one();
+                    }
+                    frame
+                }))
+            }))
+        }
+    });
+    let provider = GrpcCodeModeSessionProvider::with_transport(transport);
+    let builder = builder
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::CodeModeHost)
+                .expect("use the observed host");
+        })
+        .with_thread_manager(move |manager| {
+            manager.with_code_mode_session_provider(Arc::new(provider))
+        });
+    Ok((builder, host))
+}
+
 #[test_case(NotificationTiming::Queued; "queued_at_soft_limit")]
 #[test_case(NotificationTiming::Recorded; "recorded_at_hard_limit")]
 #[test_case(NotificationTiming::AfterReplacement; "emitted_after_replacement")]
@@ -327,19 +381,30 @@ notify("delayed " + "inspection result");"#,
     let release = Arc::new(Notify::new());
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.tool_contributor(Arc::new(NotificationGate(Arc::clone(&release))));
-    let test = smaller_photo_model()
+    let late = timing == NotificationTiming::AfterReplacement;
+    let builder = smaller_photo_model()
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(|config| {
+        .with_config(move |config| {
             config
                 .features
                 .enable(Feature::CodeMode)
                 .expect("enable exec");
             for model in &mut config.model_catalog.as_mut().expect("test models").models {
-                model.tool_mode = Some(ToolMode::CodeMode);
+                model.tool_mode = Some(if late && model.slug == MODEL_A {
+                    ToolMode::Direct
+                } else {
+                    ToolMode::CodeMode
+                });
             }
-        })
-        .build_with_auto_env(&server)
-        .await?;
+        });
+    let acknowledged = Arc::new(Notify::new());
+    let (mut builder, _host) = if late {
+        let (builder, host) = observe_notification_ack(builder, Arc::clone(&acknowledged)).await?;
+        (builder, Some(host))
+    } else {
+        (builder, None)
+    };
+    let test = builder.build_with_auto_env(&server).await?;
     let thread = &test.codex;
     let paused = start_paused_turn(thread).await?;
     let requests = responses.requests();
@@ -388,7 +453,7 @@ notify("delayed " + "inspection result");"#,
     );
     let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
     assert_eq!(pre[0]["model"], MODEL_A);
-    if timing == NotificationTiming::AfterReplacement {
+    if late {
         let sent = responses.requests();
         assert_eq!(sent.len(), 3);
         assert!(sent[2].body_contains_text(SUMMARY_PROMPT));
@@ -427,6 +492,19 @@ notify("delayed " + "inspection result");"#,
     let [_, _, compact, receiving] = requests.as_slice() else {
         panic!("expected only summary and generation after the pause");
     };
+    if late {
+        tokio::time::timeout(Duration::from_secs(10), acknowledged.notified())
+            .await
+            .expect("successful host acknowledgment before shutdown on Direct");
+        let body = receiving.body_json();
+        let tools = body["tools"].as_array().expect("Direct tools");
+        assert!(tools.iter().any(|tool| tool["name"] == "hold_notification"));
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool["name"] == "exec" || tool["name"] == "wait")
+        );
+    }
     let suffix = assert_live_suffix(
         &handoff.single_request(),
         compact,
@@ -514,7 +592,16 @@ notify("delayed " + "inspection result");"#,
     });
     let source = raw_calls.next().expect("recorded exec");
     assert!(raw_calls.next().is_none(), "must not record the exec twice");
-    let late = timing == NotificationTiming::AfterReplacement;
+    assert_eq!(
+        original
+            .metadata
+            .as_ref()
+            .unwrap()
+            .exec_source_item_id
+            .as_ref(),
+        source.id()
+    );
+    assert!(!receiving.body_contains_text("exec_source_item_id"));
     assert_eq!(
         original
             .metadata

@@ -107,10 +107,10 @@ impl ToolCallRuntime {
     pub(crate) fn handle_tool_call(
         self,
         call: ToolCall,
+        source: ToolCallSource,
         cancellation_token: CancellationToken,
     ) -> impl std::future::Future<Output = Result<ResponseItemEnvelope, CodexErr>> {
         let error_call = call.clone();
-        let source = call.direct_source();
         let recorder = self.session.services.executed_tool_calls.clone();
         let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
         let step_context = Arc::clone(&self.step_context);
@@ -202,7 +202,9 @@ impl ToolCallRuntime {
             turn.turn_timing_state.invalidate_critical_path();
         }
         let work_timing = self.timing.and_then(|timing| match &source {
-            ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
+            ToolCallSource::Direct
+            | ToolCallSource::DirectExec(_)
+            | ToolCallSource::DirectPlaintextMessage => {
                 let work = turn
                     .turn_timing_state
                     .direct_tool_timings
@@ -245,9 +247,9 @@ impl ToolCallRuntime {
         let dispatch_call = call.clone();
         let thread_id = session.thread_id;
         let trace_source = match &source {
-            ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
-                call_trace::Source::Direct
-            }
+            ToolCallSource::Direct
+            | ToolCallSource::DirectExec(_)
+            | ToolCallSource::DirectPlaintextMessage => call_trace::Source::Direct,
             ToolCallSource::CodeMode { .. } => call_trace::Source::CodeMode,
         };
         let dispatch_tool_name = call.tool_name.clone();
@@ -517,7 +519,9 @@ impl ToolCallTimingGuard {
         // not mistake overlapping events for independent tool-call latency.
         if !matches!(
             source,
-            ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage
+            ToolCallSource::Direct
+                | ToolCallSource::DirectExec(_)
+                | ToolCallSource::DirectPlaintextMessage
         ) {
             return None;
         }
@@ -851,8 +855,11 @@ mod tests {
             },
             encrypted_function_args: None,
         };
-        let response_task =
-            tokio::spawn(runtime.handle_tool_call(call, cancellation_token.clone()));
+        let response_task = tokio::spawn(runtime.handle_tool_call(
+            call,
+            ToolCallSource::Direct,
+            cancellation_token.clone(),
+        ));
         cancellation_token.cancel();
         tokio::time::timeout(Duration::from_secs(1), response_task)
             .await
@@ -1026,8 +1033,11 @@ mod tests {
             encrypted_function_args: None,
         };
 
-        let response_task =
-            tokio::spawn(runtime.handle_tool_call(call, cancellation_token.clone()));
+        let response_task = tokio::spawn(runtime.handle_tool_call(
+            call,
+            ToolCallSource::Direct,
+            cancellation_token.clone(),
+        ));
         tokio::time::timeout(Duration::from_secs(1), finish_started_rx)
             .await
             .expect("timed out waiting for lifecycle notification to start")

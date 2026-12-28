@@ -75,6 +75,7 @@ async fn spawned_dispatch_preserves_caller_context(level: LevelFilter) -> anyhow
                     },
                     encrypted_function_args: None,
                 },
+                ToolCallSource::Direct,
                 CancellationToken::new(),
             )
             .await

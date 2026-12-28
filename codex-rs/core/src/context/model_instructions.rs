@@ -17,9 +17,13 @@ pub(crate) struct ModelInstructions {
     pub(crate) instructions: Option<String>,
 }
 
+impl ModelInstructions {
+    pub(crate) const KIND: &str = "model.instructions";
+}
+
 impl ContextualUserFragment for ModelInstructions {
     fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("model.instructions".to_string())
+        ContentItemKind(Self::KIND.to_string())
     }
 
     fn role(&self) -> &'static str {

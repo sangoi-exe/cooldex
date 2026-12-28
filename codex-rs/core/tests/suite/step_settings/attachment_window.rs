@@ -3,7 +3,9 @@ use super::attachment_admission::PHOTO;
 use super::attachment_admission::attachment_test;
 use super::attachment_admission::photo_request;
 use super::*;
+use codex_core::StartIfIdleSubmission;
 use codex_core::UserMessageAdmission;
+use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
 use codex_core::UserMessageRouting;
 use codex_protocol::AgentPath;
@@ -11,6 +13,7 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputMode;
+use core_test_support::ThreadIdle;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_reasoning_item;
@@ -316,10 +319,96 @@ async fn mandatory_photo_compaction_reports_one_failure(remote: bool) -> Result<
     Ok(())
 }
 
-#[test_case(false; "mail_waits_for_first_generation")]
-#[test_case(true; "compact_stop_vetoes_mail_restart")]
+const FOLLOW_UP: &str = "second deferred update";
+
+fn mail_test() -> TestCodexBuilder {
+    let mut registry = ExtensionRegistryBuilder::new();
+    registry.thread_lifecycle_contributor(Arc::new(ThreadIdle));
+    window_test(false)
+        .with_extensions(Arc::new(registry.build()))
+        .with_config(|config| {
+            config
+                .features
+                .disable(Feature::WakeOnAgentMessages)
+                .unwrap();
+        })
+}
+
+async fn queue_start_mail(thread: &CodexThread) -> Result<()> {
+    for text in [MAIL, FOLLOW_UP] {
+        thread
+            .submit(Op::InterAgentCommunication {
+                communication: InterAgentCommunication::new(
+                    AgentPath::root().join("worker").expect("worker path"),
+                    AgentPath::root(),
+                    Vec::new(),
+                    text.into(),
+                    /*trigger_turn*/ false,
+                ),
+                start_options: Default::default(),
+            })
+            .await?;
+    }
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    Ok(())
+}
+
+fn delivery_responses() -> [String; 2] {
+    [
+        sse(vec![
+            ev_response_created("first"),
+            ev_reasoning_item("reasoning", &["thinking"], &[]),
+            ev_completed("first"),
+        ]),
+        sse(vec![
+            ev_assistant_message("answer", "All done."),
+            ev_completed("last"),
+        ]),
+    ]
+}
+
+fn assert_photo_then_mail(requests: &[ResponsesRequest]) {
+    let [first, second] = requests else {
+        panic!("expected opener then eligible mail generation")
+    };
+    assert_eq!(first.message_input_image_urls("user"), [PHOTO]);
+    assert_eq!(
+        first
+            .message_input_texts("user")
+            .iter()
+            .filter(|text| text.as_str() == CAPTION)
+            .count(),
+        1
+    );
+    assert!(first.inputs_of_type("agent_message").is_empty());
+    let mail = second.inputs_of_type("agent_message");
+    assert_eq!(mail.len(), 2);
+    for (item, text) in mail.iter().zip([MAIL, FOLLOW_UP]) {
+        assert_eq!(item["author"], "/root/worker");
+        assert_eq!(item["content"], json!([{"type":"input_text","text":text}]));
+    }
+}
+
+fn assert_maintenance(request: &ResponsesRequest) {
+    for text in [MAIL, FOLLOW_UP, PHOTO, CAPTION] {
+        assert!(!request.body_contains_text(text));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    Continue,
+    Stop,
+    Fail,
+}
+
+#[test_case(Opener::Continue; "mail_waits_for_first_generation")]
+#[test_case(Opener::Stop; "compact_stop_vetoes_mail_restart")]
+#[test_case(Opener::Fail; "compact_failure_preserves_mail")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn photo_opener_keeps_mail_deferred_across_rollover(stop: bool) -> Result<()> {
+async fn photo_opener_keeps_mail_deferred_across_rollover(outcome: Opener) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let handoff = mount_pre_compact_handoff_once(
@@ -330,81 +419,173 @@ async fn photo_opener_keeps_mail_deferred_across_rollover(stop: bool) -> Result<
         ]),
     )
     .await;
-    let mut bodies = vec![seed(79_000), summary()];
-    if !stop {
-        bodies.extend([
-            sse(vec![
-                ev_response_created("first"),
-                ev_reasoning_item("reasoning", &["thinking"], &[]),
-                ev_completed("first"),
-            ]),
-            sse(vec![
-                ev_assistant_message("answer", "All done."),
-                ev_completed("last"),
-            ]),
-        ]);
+    let mut bodies = vec![
+        seed(79_000),
+        if outcome == Opener::Fail {
+            sse_failed("compact", "insufficient_quota", "quota exhausted")
+        } else {
+            summary()
+        },
+    ];
+    if outcome != Opener::Continue {
+        bodies.push(summary());
     }
+    bodies.extend(delivery_responses());
     let responses = mount_sse_sequence(&server, bodies).await;
-    let mut builder = window_test(false);
-    if stop {
+    let mut builder = mail_test();
+    if outcome == Opener::Stop {
         builder = builder.with_config(trust_discovered_hooks).with_pre_build_hook(|home| {
-            let command = format!(r#"cat > '{}' && printf '%s\n' '{{"continue":false,"stopReason":"stop after compact"}}'"#, home.join("compact-start.json").display());
+            let command = format!(r#"input=$(cat)
+if test ! -e '{path}'; then
+    printf '%s\n' "$input" > '{path}'
+    printf '%s\n' '{{"continue":false,"stopReason":"stop after compact"}}'
+fi"#, path = home.join("compact-start.json").display());
             let hooks = json!({"hooks": {"SessionStart": [{"matcher": "compact", "hooks": [{"type": "command", "command": command}]}]}});
             std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("install stopping compact hook");
         });
     }
     let test = builder.build_with_auto_env(&server).await?;
-    test.submit_text_turn("seed").await?;
     let thread = &test.codex;
-    thread
-        .submit(Op::InterAgentCommunication {
-            communication: InterAgentCommunication::new(
-                AgentPath::root().join("worker").expect("worker path"),
-                AgentPath::root(),
-                Vec::new(),
-                MAIL.into(),
-                /*trigger_turn*/ false,
-            ),
-            start_options: Default::default(),
-        })
-        .await?;
-    thread
-        .update_thread_settings(ThreadSettingsOverrides::default())
-        .await?;
+    test.submit_text_turn("seed").await?;
+    ThreadIdle::wait(thread).await;
+    queue_start_mail(thread).await?;
     open_photo(thread).await;
-    wait_for_successful_turn(thread).await;
+    if outcome == Opener::Fail {
+        expect_failure(thread, CodexErrorInfo::UsageLimitExceeded, false, None).await;
+    } else {
+        wait_for_successful_turn(thread).await;
+    }
+    ThreadIdle::wait(thread).await;
     let requests = responses.requests();
     let [_, compact, ordinary @ ..] = requests.as_slice() else {
         panic!("missing opening rollover")
     };
     assert!(compact.body_contains_text(SUMMARY));
-    for maintenance in [&handoff.single_request(), compact] {
-        assert!(!maintenance.body_contains_text(MAIL));
-        assert!(!maintenance.body_contains_text(PHOTO));
-        assert!(!maintenance.body_contains_text(CAPTION));
+    assert_maintenance(&handoff.single_request());
+    assert_maintenance(compact);
+    if outcome == Opener::Continue {
+        assert_photo_then_mail(ordinary);
+        return Ok(());
     }
-    if stop {
+    if outcome == Opener::Stop {
         let hook: Value = serde_json::from_slice(&std::fs::read(
             test.codex_home_path().join("compact-start.json"),
         )?)?;
         assert_eq!(hook["source"], "compact");
-        assert!(
-            ordinary.is_empty(),
-            "stopped opener must not restart for mail"
-        );
-    } else {
-        let [first, second] = ordinary else {
-            panic!("expected opener then eligible mail generation")
-        };
-        assert!(first.body_contains_text(PHOTO));
-        assert!(first.body_contains_text(CAPTION));
-        assert!(!first.body_contains_text(MAIL));
-        let mail = second.inputs_of_type("agent_message");
-        assert_eq!(mail.len(), 1);
-        assert_eq!(
-            mail[0]["content"],
-            json!([{"type":"input_text","text":MAIL}])
-        );
     }
+    assert!(
+        ordinary.is_empty(),
+        "retired opener must not restart for mail"
+    );
+    thread.flush_rollout().await?;
+    let history = thread.load_history(/*include_archived*/ false).await?;
+    assert!(!history.items.iter().any(|item| matches!(
+        item,
+        RolloutItem::ResponseItem(response) if matches!(response.item, ResponseItem::AgentMessage { .. })
+    )));
+    let manual_handoff = mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("manual-note", "Manual maintenance."),
+            ev_completed("manual-handoff"),
+        ]),
+    )
+    .await;
+    thread.submit(Op::Compact).await?;
+    wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
+    assert_maintenance(&manual_handoff.single_request());
+    let requests = responses.requests();
+    let [_, _, manual] = requests.as_slice() else {
+        panic!("expected only a manual compact after retirement")
+    };
+    assert!(manual.body_contains_text(SUMMARY));
+    assert_maintenance(manual);
+    let StartIfIdleSubmission::Started { .. } = thread
+        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "fresh opener".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?
+    else {
+        panic!("non-triggering mail reserved the next turn")
+    };
+    wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
+    let requests = responses.requests();
+    assert_photo_then_mail(&requests[3..]);
+    assert!(requests[3].body_contains_text("fresh opener"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_steer_before_first_photo_dispatch_does_not_release_mail() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(&server, delivery_responses().into()).await;
+    const REFUSED: &str = "blocked concurrent steer";
+    let test = mail_test()
+        .with_config(trust_discovered_hooks)
+        .with_pre_build_hook(|home| {
+            let hold = format!(
+                r#"input=$(cat)
+if test ! -e '{home}/release'; then
+    printf '%s\n' "$input" > '{home}/PreModelRequest.jsonl'
+    while test ! -e '{home}/release'; do sleep 0.02; done
+fi"#,
+                home = home.display()
+            );
+            let block = format!(
+                r#"case "$(cat)" in
+    *"{REFUSED}"*) printf '%s\n' '{{"decision":"block","reason":"refused steer"}}' ;;
+esac"#
+            );
+            let hooks = json!({"hooks": {
+                "PreModelRequest": [{"hooks": [{"type": "command", "command": hold}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": block}]}]
+            }});
+            std::fs::write(home.join("hooks.json"), hooks.to_string())
+                .expect("install request and steer hooks");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    queue_start_mail(thread).await?;
+    open_photo(thread).await;
+    let home = test.codex_home_path();
+    wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
+    assert!(responses.requests().is_empty());
+    let routing = thread
+        .submit_user_input_for_recording(
+            TurnInputRequest::new(TurnInput::UserInput {
+                client_id: Some("blocked-steer".into()),
+                content: vec![UserInput::Text {
+                    text: REFUSED.into(),
+                    text_elements: Vec::new(),
+                }],
+            }),
+            TurnInputMode::Steer {
+                expected_turn_id: thread.installed_turn_id().await.expect("active opener"),
+            },
+            None,
+        )
+        .await;
+    std::fs::write(home.join("release"), "")?;
+    let UserMessageRouting::Pending(receipt) = routing.expect("route steer") else {
+        panic!("expected a pending steer")
+    };
+    assert!(matches!(
+        receipt.await,
+        Err(UserMessageAdmissionError::RejectedByHook)
+    ));
+    wait_for_successful_turn(thread).await;
+    ThreadIdle::wait(thread).await;
+    let requests = responses.requests();
+    assert_photo_then_mail(&requests);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.body_contains_text(REFUSED))
+    );
     Ok(())
 }

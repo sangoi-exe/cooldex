@@ -532,6 +532,7 @@ fn build_v2_compacted_history(
     prompt_input: Vec<ResponseItem>,
     prompt_input_metadata: Vec<Option<CodexHarnessMetadata>>,
     compaction_output: ResponseItem,
+    producer_hash: Option<String>,
     features: &Features,
     image_budget: RetainedImageBudget,
 ) -> (Vec<ResponseItemEnvelope>, usize) {
@@ -551,7 +552,15 @@ fn build_v2_compacted_history(
         .iter()
         .map(|envelope| retained_input_image_count(&envelope.item))
         .sum::<usize>();
-    retained.push(ResponseItemEnvelope::new(compaction_output));
+    // Merge-safety anchor: only the opaque item returned by this attempt belongs to its producer.
+    let mut checkpoint = ResponseItemEnvelope::new(compaction_output);
+    if let Some(hash) = producer_hash {
+        checkpoint
+            .metadata
+            .get_or_insert_default()
+            .compaction_model_hash = Some(hash);
+    }
+    retained.push(checkpoint);
     (retained, retained_image_count)
 }
 
@@ -894,6 +903,7 @@ mod tests {
             input,
             metadata,
             output,
+            /*producer_hash*/ None,
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
         )
@@ -1018,6 +1028,7 @@ mod tests {
                     None,
                 ],
                 output.clone(),
+                /*producer_hash*/ None,
                 &features,
                 RetainedImageBudget::Disabled,
             );

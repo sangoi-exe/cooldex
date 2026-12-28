@@ -33,11 +33,20 @@ pub(super) async fn assert_budget_recovery(test: &TestCodex) -> Result<()> {
         .post_compact_recovery
         .as_ref()
         .expect("recovery marker");
-    assert_eq!(marker.first_live_item_id.as_ref(), Some(photo_id));
+    let answer = items[..index].iter().find_map(|item| match item {
+        RolloutItem::ResponseItem(entry)
+            if matches!(&entry.item, ResponseItem::FunctionCallOutput { call_id: Some(id), output, .. }
+                if id == "before-photo" && output.text_content().is_some_and(|text| text.contains(ANSWER))) => Some(entry),
+        _ => None,
+    }).expect("recorded answer before the steered photo");
+    let answer_id = answer.id().expect("recorded answer ID");
+    assert_ne!(answer_id, photo_id);
+    assert_eq!(marker.first_live_item_id.as_ref(), Some(answer_id));
     let replacement = checkpoint
         .replacement_history
         .as_ref()
         .expect("installed history");
+    assert!(replacement.iter().any(|entry| entry.item == answer.item));
     assert!(replacement.iter().any(|entry| entry.item == photo.item));
     let tail = replacement
         .last()
@@ -89,6 +98,14 @@ pub(super) async fn assert_budget_recovery(test: &TestCodex) -> Result<()> {
     resumed.codex.shutdown_and_wait().await?;
     let request = requests.single_request();
     assert!(!request.body_contains_text("<post_compact_recovery>"));
-    assert_photo_after_note(&request, [CAPTION, TEXT, FOLLOW_UP])?;
+    let note = assert_photo_after_note(&request, [CAPTION, TEXT, FOLLOW_UP])?;
+    let input = request.input();
+    assert!(
+        input[note + 1..]
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["call_id"] == "before-photo"
+                && item.to_string().contains(ANSWER))
+    );
     Ok(())
 }

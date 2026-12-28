@@ -12,6 +12,7 @@ pub(crate) struct PostCompactRecoveryIdentity {
     pub(crate) boundary_item_id: String,
     /// Placement belongs to the installed window, not the sampling attempt that dispatched the input.
     pub(crate) first_live_item_id: Option<codex_protocol::ResponseItemId>,
+    pub(crate) after_replacement: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

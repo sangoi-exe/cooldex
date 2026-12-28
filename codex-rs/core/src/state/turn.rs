@@ -213,10 +213,11 @@ impl RunningTask {
     }
 }
 
-/// Mail waiting at installation remains session-owned until a user prompt survives.
+/// Mail waiting at installation remains session-owned until dispatch or an independent steer.
 struct StartMail {
     count: usize,
     interrupted: bool,
+    opener_accepted: bool,
 }
 
 /// Mutable state for a single turn.
@@ -439,12 +440,26 @@ impl TurnState {
     }
 
     pub(crate) fn reserve_start_mail(&mut self, count: usize, interrupted: bool) {
-        self.unclaimed_start_mail = Some(StartMail { count, interrupted });
+        self.unclaimed_start_mail = Some(StartMail {
+            count,
+            interrupted,
+            opener_accepted: false,
+        });
         self.mailbox_delivery_phase = MailboxDeliveryPhase::NextTurn;
     }
 
-    pub(crate) fn claim_start_mail(&mut self) -> Option<usize> {
-        let mail = self.unclaimed_start_mail.take()?;
+    pub(crate) fn accept_start_opener(&mut self) {
+        if let Some(mail) = self.unclaimed_start_mail.as_mut() {
+            mail.opener_accepted = true;
+        }
+    }
+
+    pub(crate) fn claim_start_mail(&mut self, dispatched_opener: bool) -> Option<usize> {
+        // Merge-safety anchor: a skipped attempt can process a steer before the opener is sent.
+        // Only a refused opener lets that steer claim the prefix independently.
+        let mail = self
+            .unclaimed_start_mail
+            .take_if(|mail| mail.opener_accepted == dispatched_opener)?;
         self.accept_mailbox_delivery_for_current_turn();
         Some(mail.count)
     }

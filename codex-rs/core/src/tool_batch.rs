@@ -1,7 +1,12 @@
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 
+use codex_history::ResponseItemEnvelope;
+use codex_protocol::ResponseItemId;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -11,10 +16,10 @@ enum PairKind {
     ToolSearch,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ToolIdentity {
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ToolIdentity<'a> {
     kind: PairKind,
-    call_id: String,
+    call_id: &'a str,
 }
 
 pub(crate) enum ToolItemKind {
@@ -38,46 +43,204 @@ pub(crate) enum ToolBatchMatch {
     Incomplete(IncompleteToolBatch),
 }
 
-/// Each delayed output needs its original call only if that call would otherwise
-/// disappear. Return the position of the first such output and its source call.
-pub(crate) fn missing_suffix_calls<'a>(
-    prefix: impl Iterator<Item = &'a ResponseItem>,
-    suffix: impl Iterator<Item = &'a ResponseItem> + Clone,
-    retained: impl Iterator<Item = &'a ResponseItem>,
-) -> HashMap<usize, usize> {
-    let mut needed = HashMap::new();
-    for (index, item) in suffix.clone().enumerate() {
-        if let ClassifiedToolItem::Output(id) = classified_identity(item) {
-            needed.entry(id).or_insert(index);
-        }
-    }
-    if needed.is_empty() {
-        return HashMap::new();
-    }
-    for item in retained.chain(suffix) {
-        if let ClassifiedToolItem::Call(id) = classified_identity(item) {
-            needed.remove(&id);
-        }
-    }
-    let mut calls = HashMap::new();
-    for (index, item) in prefix.enumerate() {
-        if needed.is_empty() {
-            break;
-        }
-        if let ClassifiedToolItem::Call(id) = classified_identity(item)
-            && let Some(output) = needed.remove(&id)
-        {
-            calls.insert(output, index);
-        }
-    }
-    calls
+// Merge-safety anchor: a provider can reuse call IDs. Native exec results carry the
+// specific recorded call; unannotated inputs depend on the preceding call of their kind.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum CallKey<'a> {
+    Provider(ToolIdentity<'a>),
+    Exec(&'a str, &'a ResponseItemId),
 }
 
-pub(crate) fn is_paired_output(call: &ResponseItem, output: &ResponseItem) -> bool {
-    matches!(
-        (classified_identity(call), classified_identity(output)),
-        (ClassifiedToolItem::Call(a), ClassifiedToolItem::Output(b)) if a == b
-    )
+fn call_keys(item: &ResponseItem) -> impl Iterator<Item = CallKey<'_>> {
+    let provider = match classified_identity(item) {
+        ClassifiedToolItem::Call(id) => Some(CallKey::Provider(id)),
+        _ => None,
+    };
+    let exec = crate::tools::code_mode::exec_call_id(item)
+        .zip(item.id())
+        .map(|(call_id, id)| CallKey::Exec(call_id, id));
+    provider.into_iter().chain(exec)
+}
+
+fn output_key(envelope: &ResponseItemEnvelope) -> Option<CallKey<'_>> {
+    let ClassifiedToolItem::Output(id) = classified_identity(&envelope.item) else {
+        return None;
+    };
+    if id.kind == PairKind::Custom
+        && let Some(source) = envelope
+            .metadata
+            .as_ref()
+            .and_then(|m| m.exec_source_item_id.as_ref())
+    {
+        return Some(CallKey::Exec(id.call_id, source));
+    }
+    Some(CallKey::Provider(id))
+}
+
+/// The first retained output of a missing call brings that call back exactly once.
+pub(crate) fn missing_suffix_calls(
+    prefix: &[ResponseItemEnvelope],
+    suffix: &[ResponseItemEnvelope],
+    retained: &[ResponseItemEnvelope],
+) -> HashMap<usize, usize> {
+    let mut calls = HashMap::new();
+    let mut missing = HashMap::new();
+    if !suffix.iter().any(|entry| output_key(entry).is_some()) {
+        return missing;
+    }
+    for (index, entry) in prefix.iter().enumerate() {
+        calls.extend(call_keys(entry).map(|key| (key, index)));
+    }
+    for entry in retained {
+        for key in call_keys(entry) {
+            calls.remove(&key);
+        }
+    }
+    for (index, entry) in suffix.iter().enumerate() {
+        for key in call_keys(entry) {
+            calls.remove(&key);
+        }
+        if let Some(key) = output_key(entry)
+            && let Some(&source) = calls.get(&key)
+        {
+            missing.insert(index, source);
+            for key in call_keys(&prefix[source]) {
+                if calls.get(&key) == Some(&source) {
+                    calls.remove(&key);
+                }
+            }
+        }
+    }
+    missing
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PendingExecOrigin {
+    pub(crate) call_id: String,
+    pub(crate) source: Option<ResponseItemId>,
+}
+
+impl PendingExecOrigin {
+    fn key(&self) -> CallKey<'_> {
+        match &self.source {
+            Some(source) => CallKey::Exec(&self.call_id, source),
+            None => CallKey::Provider(ToolIdentity {
+                kind: PairKind::Custom,
+                call_id: &self.call_id,
+            }),
+        }
+    }
+}
+
+pub(crate) fn pending_exec_origins<'a>(
+    items: impl Iterator<Item = &'a ResponseItemEnvelope>,
+) -> Vec<PendingExecOrigin> {
+    let mut pending_calls = HashSet::new();
+    let mut needed = Vec::new();
+    for entry in items {
+        if crate::tools::code_mode::exec_call_id(&entry.item).is_some() {
+            pending_calls.extend(call_keys(entry));
+        }
+        if let ResponseItem::CustomToolCallOutput {
+            call_id,
+            name: Some(name),
+            ..
+        } = &entry.item
+            && name == crate::tools::code_mode::PUBLIC_TOOL_NAME
+        {
+            let origin = PendingExecOrigin {
+                call_id: call_id.clone(),
+                source: crate::tools::code_mode::notification_origin(entry)
+                    .and_then(ResponseItem::id)
+                    .cloned(),
+            };
+            if !pending_calls.contains(&origin.key()) {
+                needed.push(origin);
+            }
+        }
+    }
+    needed
+}
+
+// A checkpoint can be resumed before a pending notification drains. Copy its
+// already-closed source pair in history order, never a bare executing call.
+pub(crate) fn pending_exec_pairs(
+    retained: &[ResponseItemEnvelope],
+    history: &[ResponseItemEnvelope],
+    needed: Vec<PendingExecOrigin>,
+) -> CodexResult<Vec<ResponseItemEnvelope>> {
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut calls = HashMap::new();
+    let mut outputs = HashMap::new();
+    for (index, entry) in history.iter().enumerate() {
+        if crate::tools::code_mode::exec_call_id(&entry.item).is_some() {
+            calls.extend(call_keys(entry).map(|key| (key, index)));
+        } else if let Some(key) = output_key(entry)
+            && let Some(&call) = calls.get(&key)
+        {
+            outputs.entry(call).or_insert(index);
+        }
+    }
+    let present: HashSet<_> = retained
+        .iter()
+        .filter(|entry| crate::tools::code_mode::exec_call_id(&entry.item).is_some())
+        .flat_map(|entry| call_keys(entry))
+        .collect();
+    let mut indices = BTreeSet::new();
+    for origin in needed {
+        let key = origin.key();
+        if present.contains(&key) {
+            continue;
+        }
+        match calls.get(&key) {
+            Some(call) if outputs.contains_key(call) => indices.extend([*call, outputs[call]]),
+            // A late notification can restore an absent origin when recorded. It
+            // cannot close an incomplete call in the checkpoint being built now.
+            None if origin.source.is_some() => continue,
+            _ => {
+                return Err(CodexErr::Fatal(
+                    "queued exec notification has no complete source pair".into(),
+                ));
+            }
+        }
+    }
+    Ok(indices
+        .into_iter()
+        .map(|index| history[index].clone())
+        .collect())
+}
+
+/// A hook can intervene between parallel calls and the first live answer.
+/// Expand the cut across every overlapping first-result interval. A later
+/// notification does not pull an already closed yield back into live input.
+pub(crate) fn dependency_safe_cut<'a>(
+    items: impl Iterator<Item = &'a ResponseItem>,
+    mut cut: usize,
+) -> usize {
+    let mut open = HashMap::new();
+    let mut pairs = Vec::new();
+    for (index, item) in items.enumerate() {
+        match classified_identity(item) {
+            ClassifiedToolItem::Call(id) => {
+                open.insert(id, index);
+            }
+            ClassifiedToolItem::Output(id) => {
+                if let Some(start) = open.remove(&id) {
+                    pairs.push((start, index));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (start, end) in pairs.into_iter().rev() {
+        if end < cut {
+            break;
+        }
+        cut = cut.min(start);
+    }
+    cut
 }
 
 pub(crate) fn complete_trailing_tool_batch(
@@ -145,7 +308,7 @@ pub(crate) fn tool_batch_at(
                 if saw_output {
                     return Err("tool_call_follows_output");
                 }
-                if !call_ids.insert(identity.call_id.clone()) {
+                if !call_ids.insert(identity.call_id) {
                     return Err("duplicate_call_id");
                 }
                 if !call_identities.insert(identity) {
@@ -162,7 +325,7 @@ pub(crate) fn tool_batch_at(
             }
             ClassifiedToolItem::Output(identity) => {
                 saw_output = true;
-                if !output_call_ids.insert(identity.call_id.clone()) {
+                if !output_call_ids.insert(identity.call_id) {
                     return Err("duplicate_output_call_id");
                 }
                 if !output_identities.insert(identity) {
@@ -210,15 +373,15 @@ pub(crate) fn classify_tool_item(item: &ResponseItem) -> ToolItemKind {
     }
 }
 
-enum ClassifiedToolItem {
-    Call(ToolIdentity),
-    Output(ToolIdentity),
+enum ClassifiedToolItem<'a> {
+    Call(ToolIdentity<'a>),
+    Output(ToolIdentity<'a>),
     UnsupportedCall,
     UnsupportedOutput,
     NonTool,
 }
 
-fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem {
+fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
     match item {
         ResponseItem::FunctionCall { call_id, .. } => identity(call_id, PairKind::Function).map_or(
             ClassifiedToolItem::UnsupportedCall,
@@ -292,13 +455,10 @@ fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem {
     }
 }
 
-fn identity(call_id: &str, kind: PairKind) -> Option<ToolIdentity> {
+fn identity(call_id: &str, kind: PairKind) -> Option<ToolIdentity<'_>> {
     let call_id = call_id.trim();
     if call_id.is_empty() {
         return None;
     }
-    Some(ToolIdentity {
-        kind,
-        call_id: call_id.to_string(),
-    })
+    Some(ToolIdentity { kind, call_id })
 }

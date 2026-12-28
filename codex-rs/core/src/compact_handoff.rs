@@ -39,7 +39,6 @@ pub(crate) const PRE_COMPACT_HANDOFF_INSTRUCTIONS: &str = "Write a concise conti
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreCompactHandoffSettings {
     pub(crate) model_info: Arc<ModelInfo>,
-    pub(crate) undispatched_input_id: Option<ResponseItemId>,
     reasoning_effort: Option<ReasoningEffortConfig>,
     reasoning_summary: ReasoningSummaryConfig,
     service_tier: Option<String>,
@@ -51,7 +50,6 @@ impl PreCompactHandoffSettings {
         let settings = &step_context.settings;
         Self {
             model_info: Arc::clone(&settings.model_info.model),
-            undispatched_input_id: step_context.turn.undispatched_input_id(),
             reasoning_effort: settings.reasoning_effort().cloned(),
             reasoning_summary: settings.reasoning_summary,
             service_tier: settings.service_tier.clone(),
@@ -63,6 +61,7 @@ impl PreCompactHandoffSettings {
 /// The exact model-visible source captured after the compaction hook accepts an operation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreCompactHandoffInputSnapshot {
+    pub(crate) undispatched_input_id: Option<ResponseItemId>,
     input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
 }
@@ -72,6 +71,7 @@ impl PreCompactHandoffInputSnapshot {
         Self {
             input,
             base_instructions,
+            undispatched_input_id: None,
         }
     }
 }
@@ -79,6 +79,7 @@ impl PreCompactHandoffInputSnapshot {
 /// Immutable source evidence retained with one operation-local preparation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreCompactHandoffSource {
+    undispatched_input_id: Option<ResponseItemId>,
     input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
     settings: PreCompactHandoffSettings,
@@ -95,6 +96,7 @@ impl PreCompactHandoffSource {
     ) -> Self {
         Self {
             input: snapshot.input,
+            undispatched_input_id: snapshot.undispatched_input_id,
             base_instructions: snapshot.base_instructions,
             settings,
         }
@@ -105,7 +107,8 @@ impl PreCompactHandoffSource {
             .snapshot_pre_compact_handoff_input(&self.settings)
             .await?;
         // The captured source, including existing goals, must remain an unchanged prefix; only native host-annotated goal updates may have been appended meanwhile.
-        Ok(self.base_instructions == current.base_instructions
+        Ok(self.undispatched_input_id == current.undispatched_input_id
+            && self.base_instructions == current.base_instructions
             && current.input.starts_with(&self.input)
             && current.input[self.input.len()..]
                 .iter()
@@ -114,7 +117,7 @@ impl PreCompactHandoffSource {
 
     fn synthesis_prompt(&self) -> CodexResult<Prompt> {
         // Merge-safety anchor: compare the entire admitted source, but synthesize only the recovered prefix.
-        let mut input = if let Some(id) = &self.settings.undispatched_input_id {
+        let mut input = if let Some(id) = &self.undispatched_input_id {
             let end = crate::compact::undispatched_input_index(self.input.iter(), id)?;
             self.input[..end].to_vec()
         } else {
@@ -188,7 +191,7 @@ pub(crate) struct PreparedPreCompactHandoff {
 
 impl PreparedPreCompactHandoff {
     pub(crate) fn undispatched_input_id(&self) -> Option<&ResponseItemId> {
-        self.source.settings.undispatched_input_id.as_ref()
+        self.source.undispatched_input_id.as_ref()
     }
 
     pub(crate) fn source(&self) -> &PreCompactHandoffSource {

@@ -64,11 +64,11 @@ impl ToolDispatchTrace {
 
 fn tool_dispatch_invocation(invocation: &ToolInvocation) -> Option<ToolDispatchInvocation> {
     let requester = match &invocation.source {
-        ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
-            ToolDispatchRequester::Model {
-                model_visible_call_id: invocation.call_id.clone(),
-            }
-        }
+        ToolCallSource::Direct
+        | ToolCallSource::DirectExec(_)
+        | ToolCallSource::DirectPlaintextMessage => ToolDispatchRequester::Model {
+            model_visible_call_id: invocation.call_id.clone(),
+        },
         ToolCallSource::CodeMode {
             cell_id,
             runtime_tool_call_id,
@@ -101,11 +101,11 @@ fn tool_dispatch_result(
     result: &dyn ToolOutput,
 ) -> Option<ToolDispatchResult> {
     match invocation.source {
-        ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
-            Some(ToolDispatchResult::DirectResponse {
-                response_item: result.to_response_item(call_id, payload),
-            })
-        }
+        ToolCallSource::Direct
+        | ToolCallSource::DirectExec(_)
+        | ToolCallSource::DirectPlaintextMessage => Some(ToolDispatchResult::DirectResponse {
+            response_item: result.to_response_item(call_id, payload),
+        }),
         ToolCallSource::CodeMode { .. } => Some(ToolDispatchResult::CodeModeResponse {
             // Tracing borrows the projection, which may be bounded independently of the final JavaScript value.
             value: result.code_mode_result(payload),

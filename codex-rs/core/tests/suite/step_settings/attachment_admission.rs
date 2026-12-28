@@ -17,6 +17,8 @@ use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 
+#[path = "attachment_lite.rs"]
+mod lite;
 #[path = "attachment_resume.rs"]
 mod resume;
 #[path = "attachment_suffix.rs"]
@@ -24,6 +26,7 @@ mod suffix;
 
 pub(super) const CAPTION: &str = "inspect the steered photo";
 const TEXT: &str = "ordinary text steer";
+const ANSWER: &str = "Examine the green folder first.";
 pub(super) const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 pub(super) fn attachment_test() -> TestCodexBuilder {
@@ -315,7 +318,7 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         panic!("photo must steer the paused turn");
     };
     if !hard_limit {
-        answer_paused_turn(thread, &paused.turn_id).await?;
+        answer_paused_turn_with(thread, &paused.turn_id, ANSWER).await?;
         let pre = wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
         assert_eq!(pre[0]["model"], MODEL_A);
     }
@@ -329,7 +332,7 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
     )
     .await?;
     if hard_limit {
-        answer_paused_turn(thread, &paused.turn_id).await?;
+        answer_paused_turn_with(thread, &paused.turn_id, ANSWER).await?;
     }
     assert_eq!(
         receipt.await.expect("record photo"),
@@ -338,6 +341,18 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         }
     );
     if !hard_limit {
+        if rollover == Rollover::Local {
+            // Merge-safety anchor: these items are still together in the pending queue
+            // when a later steer skips the held request and triggers maintenance.
+            thread.inject_response_items(vec![
+                serde_json::from_value(json!({
+                    "type":"custom_tool_call", "name":"exec", "call_id":"injected", "input":"text(23)"
+                }))?,
+                serde_json::from_value(json!({
+                    "type":"custom_tool_call_output", "name":"exec", "call_id":"injected", "output":"injected reply"
+                }))?,
+            ]).await?;
+        }
         steer_text(thread, &paused.turn_id).await?;
         assert_eq!(responses.requests().len(), 1);
         std::fs::remove_file(hold)?;
@@ -373,6 +388,9 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         assert!(request.message_input_image_urls("user").is_empty());
         assert!(!request.body_contains_text(CAPTION));
         assert!(!request.body_contains_text(TEXT));
+        assert!(!request.body_contains_text(ANSWER));
+        assert!(!request.body_contains_text("before-photo"));
+        assert!(!request.body_contains_text("injected reply"));
     }
     assert_eq!(receiving.body_json()["model"], MODEL_A);
     let note = assert_photo_after_note(
@@ -380,6 +398,39 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         [CAPTION].into_iter().chain((!hard_limit).then_some(TEXT)),
     )?;
     let input = receiving.input();
+    let answer_items: Vec<_> = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["call_id"] == "before-photo")
+        .collect();
+    let [(question_index, question), (_, answer)] = answer_items.as_slice() else {
+        panic!("expected exactly the question and its real answer")
+    };
+    assert!(*question_index > note);
+    assert_eq!(question["type"], "function_call");
+    assert_eq!(question["name"], "request_user_input");
+    assert_eq!(answer["type"], "function_call_output");
+    let payload = receiving
+        .function_call_output_content_and_success("before-photo")
+        .and_then(|(text, _)| text)
+        .expect("serialized answer");
+    assert_eq!(
+        serde_json::from_str::<Value>(&payload)?["answers"]["continue"]["answers"],
+        json!([ANSWER])
+    );
+    if rollover == Rollover::Local {
+        let injected: Vec<_> = input
+            .iter()
+            .filter(|item| item["call_id"] == "injected")
+            .collect();
+        let [call, result] = injected.as_slice() else {
+            panic!("expected a single injected pair")
+        };
+        assert_eq!(call["type"], "custom_tool_call");
+        assert_eq!(call["input"], "text(23)");
+        assert_eq!(result["type"], "custom_tool_call_output");
+        assert_eq!(result["output"], "injected reply");
+    }
     let boundary = input[..note].last().expect("boundary before note");
     assert_eq!(boundary["role"], "developer");
     assert!(

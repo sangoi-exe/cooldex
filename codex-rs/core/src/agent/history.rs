@@ -16,10 +16,16 @@ use crate::context::world_state::IncrementalToolsHint;
 use crate::context::world_state::PersistentModeState;
 use crate::context::world_state::RemovedTools;
 use crate::session::multi_agents::resolve_usage_hints_unchecked;
+use crate::session::rollout_reconstruction::ForkRecovery;
+use crate::session::rollout_reconstruction::fork_recovery;
+use crate::session::rollout_reconstruction::identity_from_compaction;
+use crate::state::PostCompactRecoveryFailureClass;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::thread_manager::ForkSnapshot;
 use crate::thread_manager::ThreadManagerState;
 use crate::thread_manager::fork_history_from_snapshot;
+use crate::tool_batch::ToolItemKind;
+use crate::tool_batch::classify_tool_item;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::to_annotated_content;
 use codex_history::InitialHistory;
@@ -181,41 +187,86 @@ fn retain_forked_developer_message(
     !content.is_empty() && set_annotated_content(item, content).is_some()
 }
 
-// Merge-safety anchor: filtering a copied checkpoint can remove its first live message.
-// Rebase only that cut, never the final item used for the application proof.
-fn retain_forked_replacement(
-    history: &mut Vec<ResponseItemEnvelope>,
-    marker: Option<&mut codex_history::PostCompactRecoveryMarker>,
+fn invalid_fork_recovery(failure: PostCompactRecoveryFailureClass) -> CodexErr {
+    CodexErr::Fatal(format!(
+        "invalid inherited post-compact recovery: {failure}"
+    ))
+}
+
+// Merge-safety anchor: validate consumption against the original checkpoint before a child can inherit a different terminal.
+fn filter_forked_replacements(
+    items: &mut Vec<RolloutItem>,
+    source: Option<ForkRecovery>,
     retain: impl Fn(&mut ResponseItemEnvelope) -> bool,
-) {
-    let Some(first_live) = marker
-        .and_then(|marker| marker.first_live_item_id.as_mut())
-        .filter(|id| !id.is_empty())
-    else {
-        history.retain_mut(retain);
-        return;
-    };
-    let mut matches = 0;
-    let mut retained = 0;
-    let mut removed_at = None;
-    history.retain_mut(|entry| {
-        let at_cut = entry.id() == Some(&*first_live);
-        let keep = retain(entry);
-        if at_cut {
-            matches += 1;
-            if !keep {
-                removed_at = Some(retained);
+) -> CodexResult<()> {
+    let malformed = || invalid_fork_recovery(PostCompactRecoveryFailureClass::MalformedMarker);
+    let mut projected_boundary = None;
+    for (index, item) in items.iter_mut().enumerate() {
+        let RolloutItem::Compacted(record) = item else {
+            continue;
+        };
+        let Some(history) = &mut record.replacement_history else {
+            continue;
+        };
+        let Some(marker) = record.post_compact_recovery.as_mut().filter(|_| {
+            source
+                .as_ref()
+                .is_some_and(|source| source.checkpoint_index == index)
+        }) else {
+            history.retain_mut(&retain);
+            continue;
+        };
+
+        let original_len = history.len();
+        let mut retained = 0;
+        let mut live_start = None;
+        history.retain_mut(|entry| {
+            if marker.first_live_item_id.is_some()
+                && entry.id() == marker.first_live_item_id.as_ref()
+            {
+                live_start = Some(retained);
             }
+            let keep = retain(entry);
+            retained += usize::from(keep);
+            keep
+        });
+        if history.len() == original_len {
+            continue;
         }
-        retained += usize::from(keep);
-        keep
-    });
-    if matches == 1
-        && let Some(index) = removed_at
-        && let Some(id) = history.get(index).and_then(|entry| entry.id())
-    {
-        *first_live = id.clone();
+
+        let terminal = history.last().ok_or_else(malformed)?;
+        marker.boundary_item_id = terminal.id().ok_or_else(malformed)?.to_string();
+        if let Some(start) = live_start {
+            marker.first_live_item_id = history
+                .get(start)
+                .map(|entry| entry.id().cloned().ok_or_else(malformed))
+                .transpose()?;
+            marker.after_replacement = marker.first_live_item_id.is_none()
+                && matches!(classify_tool_item(&terminal.item), ToolItemKind::Output);
+        }
+        let identity = identity_from_compaction(record).map_err(invalid_fork_recovery)?;
+        projected_boundary = Some(identity.boundary_item_id);
     }
+
+    if let (Some(source), Some(boundary)) = (source, projected_boundary) {
+        // A filtered parent turn can cease to count for rollback. Never let that resurrect its discarded proof.
+        let mut applications = source.application_indices.into_iter().peekable();
+        let mut position = 0;
+        items.retain_mut(|item| {
+            let index = position;
+            position += 1;
+            if index > source.checkpoint_index
+                && let RolloutItem::PostCompactRecoveryApplied(applied) = item
+            {
+                if applications.next_if_eq(&index).is_none() {
+                    return false;
+                }
+                applied.boundary_item_id.clone_from(&boundary);
+            }
+            true
+        });
+    }
+    Ok(())
 }
 
 pub(super) async fn load_agent_model_context(
@@ -350,6 +401,8 @@ pub(super) async fn prepare_forked_history(
     let preserve_fork_prefix = multi_agent_version == MultiAgentVersion::V2
         && config.multi_agent_v2.preserve_fork_prefix
         && preserve_context_baselines;
+    // The synthetic interrupted boundary belongs to the child, not to the parent's proof.
+    let source_recovery = fork_recovery(&forked_rollout_items).map_err(invalid_fork_recovery)?;
     if preserve_fork_prefix {
         let InitialHistory::Forked(items) = fork_history_from_snapshot(
             ForkSnapshot::Interrupted,
@@ -440,6 +493,11 @@ pub(super) async fn prepare_forked_history(
 
         true
     };
+    filter_forked_replacements(
+        &mut forked_rollout_items,
+        source_recovery,
+        &retain_forked_item,
+    )?;
     forked_rollout_items.retain_mut(|item| {
         let keep = (preserve_fork_prefix && matches!(item, RolloutItem::ResponseItem(_)))
             || keep_forked_rollout_item(item, preserve_context_baselines);
@@ -487,13 +545,6 @@ pub(super) async fn prepare_forked_history(
                 // V1 must remain incomplete when inherited authorization has been stripped.
                 compacted.retained_context = (multi_agent_version == MultiAgentVersion::V2)
                     .then(codex_history::RetainedContext::default);
-                if let Some(replacement_history) = compacted.replacement_history.as_mut() {
-                    retain_forked_replacement(
-                        replacement_history,
-                        compacted.post_compact_recovery.as_mut(),
-                        &retain_forked_item,
-                    );
-                }
                 true
             }
             RolloutItem::WorldState(_) => true,

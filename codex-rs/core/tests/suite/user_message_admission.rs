@@ -517,8 +517,9 @@ fn stop_session_start(home: &Path) {
         r#"import json, sys
 from pathlib import Path
 source = json.load(sys.stdin)["source"]
-Path(__file__).with_name("stopped").write_text(source)
-print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
+if source == "startup":
+    Path(__file__).with_name("stopped").write_text(source)
+    print(json.dumps({"continue": False, "stopReason": "stop before recording"}))
 "#,
     )
     .unwrap();
@@ -587,8 +588,17 @@ async fn hold_document_opener<'a>(
 #[tokio::test]
 async fn steer_during_refused_opener_respects_start_mail_and_stop(stop: bool) -> Result<()> {
     let server = start_mock_server().await;
+    const SUMMARY: &str = "Summarize before resuming the stopped steer.";
     let answers = if stop {
-        deferred_delivery_responses()
+        let mut answers = deferred_delivery_responses();
+        answers.insert(
+            0,
+            responses::sse(vec![
+                responses::ev_assistant_message("summary", "Prior context."),
+                ev_completed("compact"),
+            ]),
+        );
+        answers
     } else {
         vec![responses::sse(vec![
             ev_response_created("steer"),
@@ -610,7 +620,13 @@ async fn steer_during_refused_opener_respects_start_mail_and_stop(stop: bool) ->
                 block_refused_prompt(home);
             }
         })
-        .with_config(|config| {
+        .with_config(move |config| {
+            if stop {
+                config.model_provider.name = "Local compaction test".into();
+                config.features.disable(Feature::TokenBudget).unwrap();
+                config.token_budget = None;
+                config.compact_prompt = Some(SUMMARY.into());
+            }
             config
                 .features
                 .disable(Feature::WakeOnAgentMessages)
@@ -655,7 +671,32 @@ async fn steer_during_refused_opener_respects_start_mail_and_stop(stop: bool) ->
             std::fs::read_to_string(test.codex_home_path().join("stopped"))?,
             "startup"
         );
-        assert_deferred_delivery(&test, &requests, /*prior*/ 0).await?;
+        assert!(requests.requests().is_empty());
+        test.codex.flush_rollout().await?;
+        let history = test.codex.load_history(/*include_archived*/ false).await?;
+        assert!(!history.items.iter().any(|item| matches!(
+            item,
+            RolloutItem::ResponseItem(response) if matches!(response.item, ResponseItem::AgentMessage { .. })
+        )));
+        let handoff = responses::mount_pre_compact_handoff_once(
+            &server,
+            responses::sse(vec![
+                responses::ev_assistant_message("note", "Resume the conversation."),
+                ev_completed("handoff"),
+            ]),
+        )
+        .await;
+        test.codex.submit(Op::Compact).await?;
+        wait_for_successful_turn(&test.codex).await;
+        ThreadIdle::wait(&test.codex).await;
+        let compact = requests.single_request();
+        assert!(compact.body_contains_text(SUMMARY));
+        for maintenance in [handoff.single_request(), compact] {
+            assert!(!maintenance.body_contains_text("concurrent steer"));
+            assert!(!maintenance.body_contains_text("deferred update"));
+            assert!(!maintenance.body_contains_text("refused document caption"));
+        }
+        assert_deferred_delivery(&test, &requests, /*prior*/ 1).await?;
     } else {
         assert!(matches!(refusal, UserMessageAdmissionError::RejectedByHook));
         let request = requests.single_request();
@@ -675,7 +716,7 @@ async fn steer_during_refused_opener_respects_start_mail_and_stop(stop: bool) ->
     }
     let observed = requests.requests();
     assert_eq!(
-        observed[0]
+        observed[usize::from(stop)]
             .message_input_texts("user")
             .iter()
             .filter(|text| text.as_str() == "concurrent steer")

@@ -10,7 +10,6 @@ use super::WorldStateHash;
 use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
-use crate::context::DeveloperInstructions;
 use codex_code_mode::ExecDefinitions;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
@@ -272,9 +271,10 @@ impl WorldStateSection for TopLevelToolsState {
                 };
                 if !text.is_empty() {
                     namespace_updates.push(WorldStateUpdate::fragment(
-                        DeveloperInstructions::new(text).with_metadata(ContentItemMetadata::tool(
-                            Some(name.to_string().into()),
-                        )),
+                        // Merge-safety anchor: namespace-only deltas follow the catalog, not arbitrary tool guidance.
+                        IncrementalToolsHint(text).with_metadata(ContentItemMetadata::tool(Some(
+                            name.to_string().into(),
+                        ))),
                     ));
                 }
             }

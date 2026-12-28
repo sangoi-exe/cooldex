@@ -179,6 +179,26 @@ impl Session {
             model_info,
             annotated_items,
             image_preparations,
+            super::RecordingIntent::History,
+        )
+        .await;
+    }
+
+    pub(crate) async fn record_continuation_items(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        items: Vec<ResponseItemEnvelope>,
+    ) {
+        let (items, images) = self
+            .prepare_annotated_conversation_items_for_history(turn_context, model_info, items)
+            .await;
+        self.record_prepared_conversation_items(
+            turn_context,
+            model_info,
+            items,
+            images,
+            super::RecordingIntent::Continuation,
         )
         .await;
     }

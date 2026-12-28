@@ -2480,6 +2480,91 @@ fn repeated_notifications_restore_one_exec_without_copying_it_into_a_checkpoint(
         replay.replay_annotated_item(output, policy);
     }
     assert_eq!(raw_items(&replay), expected);
+    let mut trimmed = replay.clone();
+    trimmed.remove_first_item();
+    trimmed.normalize_history(&[InputModality::Text]);
+    assert!(trimmed.annotated_items().is_empty());
+    assert_eq!(replay.annotated_items(), history.annotated_items());
+    for entry in &outputs {
+        assert_eq!(
+            entry
+                .metadata
+                .as_ref()
+                .unwrap()
+                .exec_source_item_id
+                .as_ref(),
+            call.id()
+        );
+    }
+}
+
+#[test]
+fn trimming_reused_exec_id_retires_only_the_removed_origin() {
+    let call = |id: &str| -> ResponseItem {
+        from_value(json!({
+            "type":"custom_tool_call", "name":"exec", "id":id, "call_id":"same", "input":id
+        }))
+        .unwrap()
+    };
+    let first = call("old");
+    let second = call("new");
+    let output = |origin: &ResponseItem, text: &str| ResponseItemEnvelope {
+        item: from_value(json!({
+            "type":"custom_tool_call_output", "name":"exec", "call_id":"same", "output":text
+        }))
+        .unwrap(),
+        metadata: Some(CodexHarnessMetadata {
+            exec_source_item_id: origin.id().cloned(),
+            ..Default::default()
+        }),
+    };
+    let retained = [
+        ResponseItemEnvelope::new(second.clone()),
+        output(&second, "yield B"),
+        output(&second, "notify B"),
+    ];
+    let source = vec![
+        ResponseItemEnvelope::new(first.clone()),
+        output(&first, "yield A"),
+        retained[0].clone(),
+        retained[1].clone(),
+        output(&first, "notify A"),
+        retained[2].clone(),
+    ];
+    let mut history = ContextManager::new();
+    history.replace_annotated(source.clone());
+    let mut private = history.clone();
+    private.remove_first_item();
+    private.normalize_history(&[InputModality::Text]);
+    assert_eq!(private.annotated_items(), retained);
+    assert_eq!(history.annotated_items(), source);
+}
+
+#[test]
+fn compaction_cut_closes_over_parallel_calls_but_not_a_prior_yield() {
+    let mut hook = developer_msg("input from hook");
+    hook.set_id(Some(ResponseItemId::new("hook")));
+    let mut items: Vec<ResponseItem> = [
+        json!({"type":"custom_tool_call", "name":"exec","call_id":"cell","input":"work()"}),
+        json!({"type":"custom_tool_call_output", "name":"exec","call_id":"cell","output":"yield"}),
+        json!({"type":"function_call", "name":"a","call_id":"first","arguments":"{}"}),
+        json!({"type":"function_call", "name":"request_user_input","call_id":"second","arguments":"{}"}),
+        json!({"type":"function_call_output", "call_id":"first","output":"machine"}),
+        json!({"type":"function_call_output", "id":"answer","call_id":"second","output":"human"}),
+        json!({"type":"custom_tool_call_output", "id":"late","name":"exec","call_id":"cell","output":"notify"}),
+    ].into_iter().map(|item| from_value(item).unwrap()).collect();
+    items.insert(5, hook);
+    let history = create_history_with_items(items.clone());
+    for first_live in [5, 6] {
+        assert_eq!(
+            history.compaction_prefix(items[first_live].id()).unwrap(),
+            &history.annotated_items()[..2]
+        );
+    }
+    assert_eq!(
+        history.compaction_prefix(items[7].id()).unwrap(),
+        &history.annotated_items()[..7]
+    );
 }
 
 #[test]

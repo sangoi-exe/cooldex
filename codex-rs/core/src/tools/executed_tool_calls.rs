@@ -479,7 +479,9 @@ impl ExecutedToolCalls {
             return;
         }
         match source {
-            ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage => {
+            ToolCallSource::Direct
+            | ToolCallSource::DirectExec(_)
+            | ToolCallSource::DirectPlaintextMessage => {
                 let mut state = self.lock_state();
                 let Some(state) = state.as_mut() else {
                     return;
@@ -702,8 +704,10 @@ impl ExecutedToolCalls {
 }
 
 fn is_code_mode_wrapper(call: &ToolCall, source: &ToolCallSource, tool_mode: ToolMode) -> bool {
-    matches!(source, ToolCallSource::Direct)
-        && matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly)
+    matches!(
+        source,
+        ToolCallSource::Direct | ToolCallSource::DirectExec(_)
+    ) && matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly)
         && call.tool_name.is_default_namespace()
         && matches!(
             (call.tool_name.name.as_str(), &call.payload),

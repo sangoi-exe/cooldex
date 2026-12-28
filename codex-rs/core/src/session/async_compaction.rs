@@ -68,7 +68,6 @@ pub(super) async fn maybe_start(
     }
     // Merge-safety anchor: an older speculative prefix may be adopted, but a new capture must not cover undispatched input.
     if !enabled(turn_context)
-        || turn_context.undispatched_input_id().is_some()
         || token_status.token_limit_reached
         || (matches!(phase, CompactionPhase::PostTurn)
             && token_status.turn_end_compaction_threshold_reached)
@@ -99,6 +98,7 @@ pub(super) async fn maybe_start(
         if turn_cancellation.is_cancelled()
             || sess.shutting_down.is_cancelled()
             || state.async_compaction.last_attempt.as_ref() == Some(&attempt)
+            || state.undispatched_input.first_id().is_some()
             || state.history.annotated_items().is_empty()
             || sess.services.model_client.auth_owner_generation() != auth_owner_generation
         {

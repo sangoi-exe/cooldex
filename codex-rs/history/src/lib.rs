@@ -71,6 +71,14 @@ pub struct CodexHarnessMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_notification_origin: Option<Arc<ResponseItem>>,
 
+    /// Native exec results and delayed notifications share the exact source, even when a provider reuses a call ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_source_item_id: Option<codex_protocol::ResponseItemId>,
+
+    /// Only live, runtime-rendered updates can be superseded in an undispatched suffix.
+    #[serde(skip)]
+    pub generated_world_state: bool,
+
     /// Complete retained records actually delivered by this Guardian message. Host-only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guardian_sources: Vec<RetainedSource>,
@@ -384,6 +392,9 @@ pub struct PostCompactRecoveryMarker {
     // Merge-safety anchor: the final ID proves installation; this ID separates retained context from still-live input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_live_item_id: Option<codex_protocol::ResponseItemId>,
+    /// A known historical tail, not a legacy trailing batch that still needs delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_replacement: bool,
     #[serde(default, skip_serializing_if = "HandoffPreparation::is_legacy_unknown")]
     pub handoff_preparation: HandoffPreparation,
     // Merge-safety anchor: store only the exact validated assistant handoff text on the checkpoint, not synthesis inputs or transient carriers.

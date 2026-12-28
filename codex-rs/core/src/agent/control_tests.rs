@@ -5562,6 +5562,37 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
 
 #[tokio::test]
 async fn fork_rebases_first_live_mail_only_when_filtered() {
+    check_forked_recovery(ForkRecoveryCase::FirstMail).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ForkRecoveryCase {
+    FirstMail,
+    TerminalMail,
+    OnlyLiveMail,
+    Applied,
+    StaleBoundary,
+    StaleMarker,
+    EmptyReplacement,
+    WrongTurn,
+    RolledBack,
+}
+
+#[test_case::test_case(ForkRecoveryCase::TerminalMail; "terminal mail with surviving live input")]
+#[test_case::test_case(ForkRecoveryCase::OnlyLiveMail; "only live mail after historical tool batch")]
+#[test_case::test_case(ForkRecoveryCase::Applied; "applied terminal mail")]
+#[test_case::test_case(ForkRecoveryCase::StaleBoundary; "proof already naming future child tail")]
+#[test_case::test_case(ForkRecoveryCase::StaleMarker; "marker already naming future child tail")]
+#[test_case::test_case(ForkRecoveryCase::EmptyReplacement; "no retained boundary")]
+#[test_case::test_case(ForkRecoveryCase::WrongTurn; "proof in wrong source turn")]
+#[test_case::test_case(ForkRecoveryCase::RolledBack; "rolled back application remains pending")]
+#[tokio::test]
+async fn fork_projects_filtered_recovery(case: ForkRecoveryCase) {
+    check_forked_recovery(case).await;
+}
+
+async fn check_forked_recovery(case: ForkRecoveryCase) {
+    use ForkRecoveryCase::*;
     let harness = AgentControlHarness::new().await;
     let (parent_id, parent) = harness.start_thread().await;
     let mut historical = user_message("retained");
@@ -5579,10 +5610,29 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
     let mut live = user_message("live");
     let live_id = ResponseItemId::new("msg");
     live.set_id(Some(live_id.clone()));
+    let output_id = ResponseItemId::new("output");
+    let output = ResponseItem::FunctionCallOutput {
+        id: Some(output_id.clone()),
+        call_id: Some("historical".into()),
+        name: Some("spawn_agent".into()),
+        namespace: None,
+        output: FunctionCallOutputPayload::from_text("finished".into()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let (replacement, first_live, terminal) = match case {
+        FirstMail => (vec![historical, mail, live], &mail_id, &live_id),
+        TerminalMail => (vec![historical, live, mail], &live_id, &mail_id),
+        EmptyReplacement => (vec![mail], &mail_id, &mail_id),
+        _ => (
+            vec![historical, spawn_agent_call("historical"), output, mail],
+            &mail_id,
+            &mail_id,
+        ),
+    };
     let window_id = uuid::Uuid::now_v7().to_string();
     let checkpoint = CompactedItem {
         message: String::new(),
-        replacement_history: Some(vec![historical.into(), mail.into(), live.into()]),
+        replacement_history: Some(replacement.into_iter().map(Into::into).collect()),
         guardian_history: None,
         retained_context: None,
         mcp_resource_origins: None,
@@ -5591,21 +5641,61 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
         previous_window_id: None,
         window_id: Some(window_id.clone()),
         post_compact_recovery: Some(codex_history::PostCompactRecoveryMarker {
-            boundary_item_id: live_id.to_string(),
-            first_live_item_id: Some(mail_id.clone()),
-            handoff_preparation: codex_history::HandoffPreparation::NotAttempted,
-            handoff_text: None,
+            boundary_item_id: if case == StaleMarker {
+                output_id.to_string()
+            } else {
+                terminal.to_string()
+            },
+            first_live_item_id: Some(first_live.clone()),
+            after_replacement: false,
+            handoff_preparation: codex_history::HandoffPreparation::Available,
+            handoff_text: Some("inherited note".into()),
         }),
         compaction_response_id: None,
         latest_token_usage_record: None,
         resume_metadata: None,
     };
+    let mut records = vec![RolloutItem::Compacted(Box::new(checkpoint))];
+    if matches!(case, Applied | StaleBoundary | WrongTurn | RolledBack) {
+        records.push(RolloutItem::EventMsg(EventMsg::TurnStarted(
+            TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: "consuming".into(),
+                root_turn_id: None,
+                trace_id: None,
+                started_at: None,
+                model_context_window: None,
+                collaboration_mode_kind: ModeKind::Default,
+            },
+        )));
+        records.push(rollout_response_item(user_message("next turn")));
+        records.push(RolloutItem::PostCompactRecoveryApplied(
+            codex_history::PostCompactRecoveryAppliedItem {
+                compaction_window_id: window_id.clone(),
+                boundary_item_id: if case == StaleBoundary {
+                    output_id.to_string()
+                } else {
+                    terminal.to_string()
+                },
+                turn_id: if case == WrongTurn {
+                    "wrong"
+                } else {
+                    "consuming"
+                }
+                .into(),
+                payload_kind: codex_history::PostCompactRecoveryPayloadKind::HandoffAndRecovery,
+            },
+        ));
+        if case == RolledBack {
+            records.push(RolloutItem::EventMsg(EventMsg::ThreadRolledBack(
+                codex_protocol::protocol::ThreadRolledBackEvent { num_turns: 1 },
+            )));
+        }
+    }
+    records.push(rollout_response_item(spawn_agent_call("fork")));
     let _ = parent
         .session
-        .persist_rollout_items(&[
-            RolloutItem::Compacted(Box::new(checkpoint)),
-            rollout_response_item(spawn_agent_call("fork")),
-        ])
+        .persist_rollout_items(&records)
         .await
         .expect("persist parent checkpoint");
     let state = harness.control.runtime.upgrade().unwrap();
@@ -5623,7 +5713,7 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
         ..Default::default()
     };
     let mut config = harness.config.clone();
-    for (preserve, expected) in [(false, &live_id), (true, &mail_id)] {
+    for preserve in [false, true] {
         config.multi_agent_v2.preserve_fork_prefix = preserve;
         let prepared = crate::agent::history::prepare_forked_history(
             &state,
@@ -5632,8 +5722,21 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
             &config,
             MultiAgentVersion::V2,
         )
-        .await
-        .expect("prepare child history");
+        .await;
+        let failure = match case {
+            StaleBoundary | StaleMarker => Some("boundary_mismatch"),
+            WrongTurn => Some("malformed_application_proof"),
+            EmptyReplacement if !preserve => Some("malformed_marker"),
+            _ => None,
+        };
+        if let Some(failure) = failure {
+            let Err(error) = prepared else {
+                panic!("invalid source proof accepted")
+            };
+            assert!(error.to_string().contains(failure), "{error}");
+            continue;
+        }
+        let prepared = prepared.expect("prepare child history");
         let codex_history::InitialHistory::Forked(items) = prepared.initial_history else {
             panic!("expected forked history");
         };
@@ -5645,13 +5748,60 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
             })
             .expect("copied checkpoint");
         let marker = copied.post_compact_recovery.as_ref().unwrap();
-        assert_eq!(marker.first_live_item_id.as_ref(), Some(expected));
-        assert_eq!(marker.boundary_item_id, live_id.to_string());
+        let (expected_live, expected_terminal, cut) = if preserve {
+            let cut = match case {
+                FirstMail | TerminalMail => 1,
+                EmptyReplacement => 0,
+                _ => 3,
+            };
+            (Some(first_live), terminal, cut)
+        } else if matches!(case, FirstMail | TerminalMail) {
+            (Some(&live_id), &live_id, 1)
+        } else {
+            (None, &output_id, 3)
+        };
+        assert_eq!(marker.first_live_item_id.as_ref(), expected_live);
+        assert_eq!(marker.after_replacement, expected_live.is_none());
+        assert_eq!(marker.boundary_item_id, expected_terminal.to_string());
         assert_eq!(copied.window_id.as_ref(), Some(&window_id));
-        assert_eq!(
-            copied.replacement_history.as_ref().unwrap()[1].id(),
-            Some(expected)
+        let proofs = items
+            .iter()
+            .filter_map(|item| match item {
+                RolloutItem::PostCompactRecoveryApplied(proof) => Some(proof),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if case == Applied {
+            assert_eq!(proofs.len(), 1);
+            assert_eq!(proofs[0].boundary_item_id, expected_terminal.to_string());
+            assert_eq!(proofs[0].turn_id, "consuming");
+            assert_eq!(
+                proofs[0].payload_kind,
+                codex_history::PostCompactRecoveryPayloadKind::HandoffAndRecovery
+            );
+        } else if !preserve || case != RolledBack {
+            assert!(proofs.is_empty());
+        }
+        let input =
+            crate::session::rollout_reconstruction::project_forked_recovery_for_test(&items).await;
+        let note = cut + usize::from(case != Applied);
+        if case != Applied {
+            assert!(
+                matches!(&input[cut], ResponseItem::Message {role, content, ..} if role == "developer" && matches!(content.as_slice(), [ContentItem::InputText {text}] if text.contains("<post_compact_recovery>") && text.contains(expected_terminal.as_str())))
+            );
+        }
+        assert!(
+            matches!(&input[note], ResponseItem::Message {role, content, ..} if role == "user" && matches!(content.as_slice(), [ContentItem::InputText {text}] if text.contains("inherited note")))
         );
+        assert_eq!(
+            input.iter().any(|item| item.id() == Some(&mail_id)),
+            preserve
+        );
+        if let Some(expected_live) = expected_live {
+            assert_eq!(input[note + 1].id(), Some(expected_live));
+        } else {
+            assert_eq!(input[cut - 1].id(), Some(&output_id));
+        }
     }
     parent.submit(Op::Shutdown {}).await.unwrap();
 }

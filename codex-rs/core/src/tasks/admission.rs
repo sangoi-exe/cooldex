@@ -124,7 +124,7 @@ impl Session {
                 item.into_owned(),
                 Vec::new(),
                 PersistContext::Standard,
-                |_| {},
+                None,
             )
             .await;
         }

@@ -6,7 +6,6 @@ use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::turn_input::TurnInputSource;
@@ -14,7 +13,6 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -350,7 +348,7 @@ impl InputQueue {
 
     // Merge-safety anchor: user openers can still be refused after installation.
     // Keep the original envelopes, including idle-only error wake eligibility,
-    // in the session until the opener survives both start and prompt hooks.
+    // in the session through hook acceptance until the first ordinary send.
     pub(crate) async fn install_mailbox_input(
         &self,
         turn_state: &Mutex<TurnState>,
@@ -371,17 +369,23 @@ impl InputQueue {
         }
     }
 
+    pub(super) async fn accept_start_opener(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) {
+        if let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await {
+            state.lock().await.accept_start_opener();
+        }
+    }
+
     pub(super) async fn claim_start_mail(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
     ) {
-        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
-            return;
-        };
-        let mut state = state.lock().await;
-        let mail = self.take_start_mail(&mut state).await;
-        state.pending_input.items.splice(0..0, mail);
+        self.take_start_mail(active_turn, sub_id, /*dispatched_opener*/ true)
+            .await;
     }
 
     // A surviving steer is already outside the queue. Record the original prefix
@@ -391,26 +395,42 @@ impl InputQueue {
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
     ) -> Vec<TurnInput> {
-        let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
-            return Vec::new();
-        };
-        let mut state = state.lock().await;
-        self.take_start_mail(&mut state).await
+        self.take_start_mail(active_turn, sub_id, /*dispatched_opener*/ false)
+            .await
     }
 
-    async fn take_start_mail(&self, state: &mut TurnState) -> Vec<TurnInput> {
-        let Some(count) = state.claim_start_mail() else {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "a retiring task cannot claim a successor's mailbox prefix"
+    )]
+    async fn take_start_mail(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+        dispatched_opener: bool,
+    ) -> Vec<TurnInput> {
+        let active_turn = active_turn.lock().await;
+        let Some(turn) = active_turn.as_ref().filter(|turn| {
+            turn.installed_task()
+                .is_some_and(|task| task.turn_context.sub_id == sub_id)
+        }) else {
             return Vec::new();
         };
-        if count == 0 {
-            return Vec::new();
-        }
-        // Later mail retains its ordinary opportunity to preempt at a reasoning or commentary boundary.
+        let mut state = turn.turn_state.lock().await;
         let mut pending = self.mailbox_pending_mails.lock().await;
-        pending
+        let Some(count) = state.claim_start_mail(dispatched_opener) else {
+            return Vec::new();
+        };
+        // Later mail retains its ordinary opportunity to preempt at a reasoning or commentary boundary.
+        let mail = pending
             .drain(..count)
-            .map(|mail| TurnInput::InterAgentCommunication(mail.communication))
-            .collect()
+            .map(|mail| TurnInput::InterAgentCommunication(mail.communication));
+        if dispatched_opener {
+            state.pending_input.items.splice(0..0, mail);
+            Vec::new()
+        } else {
+            mail.collect()
+        }
     }
 
     pub(crate) async fn stop_current_turn(
@@ -632,26 +652,11 @@ impl InputQueue {
 impl TurnInputQueue {
     // Merge-safety anchor: pending exec notifications still need their original calls.
     // Reading the dependencies must not claim mail or inspect a neighboring prompt.
-    pub(super) fn pending_exec_origins(&self) -> HashMap<String, Option<ResponseItemId>> {
-        self.items
-            .iter()
-            .filter_map(|input| {
-                let TurnInput::ResponseItem(envelope) = input else {
-                    return None;
-                };
-                match &envelope.item {
-                    ResponseItem::CustomToolCallOutput {
-                        call_id,
-                        name: Some(name),
-                        ..
-                    } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME => {
-                        let source = crate::tools::code_mode::notification_origin(envelope);
-                        Some((call_id.clone(), source.and_then(ResponseItem::id).cloned()))
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
+    pub(super) fn pending_exec_origins(&self) -> Vec<crate::tool_batch::PendingExecOrigin> {
+        crate::tool_batch::pending_exec_origins(self.items.iter().filter_map(|input| match input {
+            TurnInput::ResponseItem(envelope) => Some(envelope),
+            _ => None,
+        }))
     }
 
     // Merge-safety anchor: register and signal under the queue lock. A drain detaches the batch; dropping the request retires its signals without an async cleanup.
@@ -894,7 +899,10 @@ mod tests {
         }
         assert_eq!(
             state.lock().await.pending_input.pending_exec_origins(),
-            HashMap::from([("cell-origin".to_string(), None)])
+            [crate::tool_batch::PendingExecOrigin {
+                call_id: "cell-origin".to_string(),
+                source: None,
+            }]
         );
         let (batch, _) = queue.take_pending_input_for_turn_state(&state).await;
         assert_eq!(batch, [steer, notify]);

@@ -58,6 +58,15 @@ struct CellDispatchGate {
     originating_call: Option<ToolCallOrigin>,
 }
 
+impl Default for CellDispatchGate {
+    fn default() -> Self {
+        Self {
+            ready: watch::channel(false).0,
+            originating_call: None,
+        }
+    }
+}
+
 impl CodeModeDispatchBroker {
     pub(super) fn new(thread_id: ThreadId, executed_tool_calls: ExecutedToolCalls) -> Self {
         let (dispatch_tx, dispatch_rx) = async_channel::unbounded();
@@ -80,12 +89,7 @@ impl CodeModeDispatchBroker {
                 .dispatch_gates
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let gate = dispatch_gates
-                .entry(cell_id.clone())
-                .or_insert_with(|| CellDispatchGate {
-                    ready: watch::channel(false).0,
-                    originating_call: None,
-                });
+            let gate = dispatch_gates.entry(cell_id.clone()).or_default();
             gate.originating_call = originating_call;
             gate.ready.clone()
         };
@@ -107,6 +111,14 @@ impl CodeModeDispatchBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         dispatch_gates.remove(cell_id);
         self.executed_tool_calls.finish_cell_recording(cell_id);
+    }
+
+    pub(super) fn has_active_cells(&self) -> bool {
+        !self
+            .dispatch_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
     }
 
     pub(super) fn active_cell_ids(&self) -> Vec<CellId> {
@@ -161,7 +173,6 @@ impl CodeModeDispatchBroker {
                             host.notify(call_id, cell_id, text, output_token_limit, exec_call)
                                 .await
                         } else {
-                            remove_dispatch_gate(&dispatch_gates, &cell_id);
                             Err("code mode notification cancelled".to_string())
                         };
                         let _ = response_tx.send(response);
@@ -187,7 +198,6 @@ impl CodeModeDispatchBroker {
                                 DispatchInterruption::CellClosed
                             };
                             dispatch_trace.interruption = Some(outcome);
-                            remove_dispatch_gate(&dispatch_gates, &cell_id);
                             continue;
                         }
                         let Some(step_context) = step_context
@@ -252,44 +262,21 @@ impl CodeModeDispatchBroker {
     }
 }
 
-fn dispatch_gate(
-    dispatch_gates: &Mutex<HashMap<CellId, CellDispatchGate>>,
-    cell_id: &CellId,
-) -> watch::Sender<bool> {
-    let mut dispatch_gates = match dispatch_gates.lock() {
-        Ok(dispatch_gates) => dispatch_gates,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    dispatch_gates
-        .entry(cell_id.clone())
-        .or_insert_with(|| CellDispatchGate {
-            ready: watch::channel(false).0,
-            originating_call: None,
-        })
-        .ready
-        .clone()
-}
-
-fn remove_dispatch_gate(
-    dispatch_gates: &Mutex<HashMap<CellId, CellDispatchGate>>,
-    cell_id: &CellId,
-) {
-    let mut dispatch_gates = match dispatch_gates.lock() {
-        Ok(dispatch_gates) => dispatch_gates,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    dispatch_gates.remove(cell_id);
-}
-
 async fn wait_until_cell_ready_for_dispatch(
     dispatch_gates: &Mutex<HashMap<CellId, CellDispatchGate>>,
     cell_id: &CellId,
     cancellation_token: &CancellationToken,
 ) -> bool {
-    if cancellation_token.is_cancelled() {
-        return false;
-    }
-    let mut ready_rx = dispatch_gate(dispatch_gates, cell_id).subscribe();
+    // Merge-safety anchor: cancellation retires one callback, not its siblings' gate. Check under the close lock before creating an early gate.
+    let mut ready_rx = {
+        let mut gates = dispatch_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cancellation_token.is_cancelled() {
+            return false;
+        }
+        gates.entry(cell_id.clone()).or_default().ready.subscribe()
+    };
     loop {
         if *ready_rx.borrow_and_update() {
             return true;

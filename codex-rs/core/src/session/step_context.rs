@@ -1,7 +1,6 @@
 //! Request-scoped settings and capabilities, with live grants bound to the originating turn.
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use crate::agents_md::LoadedAgentsMd;
 use crate::config::TokenBudgetConfig;
@@ -16,7 +15,6 @@ use codex_file_system::EnvironmentAccess;
 use codex_mcp::McpBinding;
 use codex_otel::SessionTelemetry;
 use codex_plugin::ExecutorPluginHookSource;
-use codex_protocol::ResponseItemId;
 use codex_protocol::items::ModelInvocationContext;
 use codex_protocol::protocol::TurnContextItem;
 use tokio_util::sync::CancellationToken;
@@ -27,44 +25,6 @@ pub(crate) struct StepSelection {
     pub(super) settings: Arc<ResolvedStepSettings>,
     pub(super) environments: TurnEnvironmentSnapshot,
     pub(super) inherited_environments: TurnEnvironmentSnapshot,
-}
-
-// Merge-safety anchor: all outstanding input stays on the live side of a rollover.
-// Only a checked attachment pins the selection, and only actual dispatch retires the batch.
-pub(super) struct UndispatchedInput {
-    pub(super) selection: Option<StepSelection>,
-    pub(super) first_input_id: ResponseItemId,
-    pub(super) dispatched: Arc<OnceLock<()>>,
-}
-
-impl TurnContext {
-    pub(super) fn undispatched_input(&self) -> Option<Arc<UndispatchedInput>> {
-        self.extension_data
-            .get::<UndispatchedInput>()
-            .filter(|input| input.dispatched.get().is_none())
-    }
-
-    pub(super) fn attachment_selection(&self) -> Option<StepSelection> {
-        self.undispatched_input()
-            .and_then(|input| input.selection.clone())
-    }
-
-    pub(super) fn note_recorded_input(&self, id: ResponseItemId, selection: Option<StepSelection>) {
-        let pending = self.undispatched_input();
-        if pending.is_some() && selection.is_none() {
-            return;
-        }
-        self.extension_data.insert(UndispatchedInput {
-            selection,
-            first_input_id: pending.map_or(id, |input| input.first_input_id.clone()),
-            dispatched: Arc::default(),
-        });
-    }
-
-    pub(crate) fn undispatched_input_id(&self) -> Option<ResponseItemId> {
-        self.undispatched_input()
-            .map(|input| input.first_input_id.clone())
-    }
 }
 
 /// Request-scoped state that may change between model sampling requests.

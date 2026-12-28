@@ -4795,10 +4795,8 @@ try {
     Ok(())
 }
 
-// Merge-safety anchor: isolate the Wait deadline from the process provider's independent HTTP/2 keepalive.
-async fn host_with_stalled_wait(
-    wait_started: Arc<Notify>,
-) -> Result<(tokio::process::Child, GrpcCodeModeSessionProvider)> {
+pub(super) async fn local_host_channel()
+-> Result<(tokio::process::Child, tonic::transport::Channel)> {
     let program = codex_utils_cargo_bin::cargo_bin("codex-code-mode-host")?;
     let mut child = Command::from(background_command(program))
         .stdin(Stdio::piped())
@@ -4817,6 +4815,14 @@ async fn host_with_stalled_wait(
             )
         }))
         .await?;
+    Ok((child, channel))
+}
+
+// Merge-safety anchor: isolate the Wait deadline from the process provider's independent HTTP/2 keepalive.
+async fn host_with_stalled_wait(
+    wait_started: Arc<Notify>,
+) -> Result<(tokio::process::Child, GrpcCodeModeSessionProvider)> {
+    let (child, channel) = local_host_channel().await?;
     let transport = service_fn(move |request: HttpRequest<Body>| {
         let channel = channel.clone();
         let wait_started = Arc::clone(&wait_started);

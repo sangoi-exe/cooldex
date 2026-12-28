@@ -78,6 +78,8 @@ pub(crate) struct SessionState {
     /// Persisted origin of the session base instructions, when known.
     pub(crate) base_instructions_provenance: Option<BaseInstructionsProvenance>,
     pub(crate) history: ContextManager,
+    // Merge-safety anchor: task retirement and compaction do not consume unsent live history.
+    pub(crate) undispatched_input: crate::session::undispatched_input::UndispatchedInput,
     /// Cancels work bound to discarded history or a superseded Guardian evidence policy.
     pub(crate) history_reset: CancellationToken,
     pub(crate) latest_rate_limits: Option<RateLimitSnapshot>,
@@ -134,6 +136,7 @@ impl SessionState {
             session_configuration,
             base_instructions_provenance: None,
             history,
+            undispatched_input: Default::default(),
             history_reset: CancellationToken::new(),
             latest_rate_limits: None,
             latest_token_usage_record: None,
@@ -214,6 +217,7 @@ impl SessionState {
                 .replace_compacted(items, reviewer_compaction_hash.as_deref()),
             HistoryReplacement::Reset => {
                 self.turn_attribution = None;
+                self.undispatched_input = Default::default();
                 self.history.replace_annotated(items);
                 true
             }

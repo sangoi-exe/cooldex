@@ -61,6 +61,7 @@ fn compaction(
             PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
                 handoff_preparation: HandoffPreparation::Available,
                 handoff_text: None,
             }
@@ -83,13 +84,14 @@ fn application(window_id: &str, boundary_item_id: &str, turn_id: &str) -> Rollou
 fn reconstruct(items_chronological: &[RolloutItem]) -> PostCompactRecoveryRuntimeState {
     let replay = items_chronological
         .iter()
+        .enumerate()
         .rev()
-        .map(|item| {
+        .map(|(index, item)| {
             let turn_id = match item {
                 RolloutItem::PostCompactRecoveryApplied(applied) => Some(applied.turn_id.clone()),
                 _ => None,
             };
-            PostCompactRecoveryReplayItem::new(item, turn_id)
+            PostCompactRecoveryReplayItem::new(index, item, turn_id)
         })
         .collect();
     reconstruct_post_compact_recovery(replay)
@@ -101,15 +103,16 @@ fn reconstruct_with_application_turn(
 ) -> PostCompactRecoveryRuntimeState {
     let replay = items_chronological
         .iter()
+        .enumerate()
         .rev()
-        .map(|item| {
+        .map(|(index, item)| {
             let turn_id = match item {
                 RolloutItem::PostCompactRecoveryApplied(_) => {
                     application_turn_id.map(ToString::to_string)
                 }
                 _ => None,
             };
-            PostCompactRecoveryReplayItem::new(item, turn_id)
+            PostCompactRecoveryReplayItem::new(index, item, turn_id)
         })
         .collect();
     reconstruct_post_compact_recovery(replay)
@@ -140,6 +143,7 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let mut input = vec![
         ResponseItem::FunctionCall {
@@ -317,6 +321,21 @@ async fn budget_recovery_distinguishes_retained_and_live_siblings_after_restart(
 }
 
 #[test]
+fn recovery_rejects_conflicting_live_and_historical_placement() {
+    let mut saved = marked_compaction();
+    let RolloutItem::Compacted(record) = &mut saved else {
+        unreachable!()
+    };
+    let marker = record.post_compact_recovery.as_mut().unwrap();
+    marker.first_live_item_id = Some(ResponseItemId::from_server(BOUNDARY_ID.into()));
+    marker.after_replacement = true;
+    assert_eq!(
+        reconstruct(&[saved]).blocked_failure(),
+        Some(PostCompactRecoveryFailureClass::MalformedMarker)
+    );
+}
+
+#[test]
 fn invalid_first_live_id_cannot_reclassify_installed_history() {
     for (first, expected) in [
         ("", PostCompactRecoveryFailureClass::MalformedMarker),
@@ -470,6 +489,7 @@ fn checkpoint_keeps_delayed_notification_with_its_completed_call() {
         compaction_window_id: WINDOW_ID.into(),
         boundary_item_id: BOUNDARY_ID.into(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).unwrap();
     let output = |id: &str, text: &str| ResponseItem::CustomToolCallOutput {
@@ -630,6 +650,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let standalone_output = ResponseItem::FunctionCallOutput {
         id: Some(ResponseItemId::from_server(BOUNDARY_ID.to_string())),
@@ -693,6 +714,7 @@ fn marked_compaction_without_application_is_pending() {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
         ))
@@ -713,6 +735,7 @@ fn saved_handoff_is_pending_without_constructing_a_packet() {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared {
                 handoff_text: Some(text.to_string()),
@@ -818,6 +841,7 @@ fn latest_compaction_owns_recovery_after_multiple_windows() {
                 compaction_window_id: OTHER_WINDOW_ID.to_string(),
                 boundary_item_id: latest_boundary_id.to_string(),
                 first_live_item_id: None,
+                after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
         ))

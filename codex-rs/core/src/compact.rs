@@ -80,19 +80,7 @@ pub(crate) fn undispatched_input_index<'a>(
         .enumerate()
         .filter(|(_, item)| item.id() == Some(id));
     match (matches.next(), matches.next()) {
-        (Some((index, item)), None) => {
-            // A previous replacement may have restored the call immediately before
-            // the first live output. A second rollover must not separate them.
-            if index > 0
-                && items
-                    .take(index)
-                    .last()
-                    .is_some_and(|call| crate::tool_batch::is_paired_output(call, item))
-            {
-                return Ok(index - 1);
-            }
-            Ok(index)
-        }
+        (Some((index, _)), None) => Ok(crate::tool_batch::dependency_safe_cut(items, index)),
         _ => Err(CodexErr::Fatal(
             "undispatched input has no unique compaction boundary".into(),
         )),
@@ -177,7 +165,6 @@ pub(crate) struct CompactedHistoryMetadata {
     pub(crate) window_number: u64,
     pub(crate) window_ids: AutoCompactWindowIds,
     pub(crate) compaction_response_id: Option<String>,
-    pub(crate) compaction_model_hash: Option<String>,
     pub(crate) reviewer_compaction_hash: Option<String>,
 }
 
@@ -639,7 +626,6 @@ async fn run_compact_task_inner_impl(
             window_number,
             window_ids,
             compaction_response_id: Some(compaction_response.response_id),
-            compaction_model_hash: step_context.settings.model_info.comp_hash.clone(),
             reviewer_compaction_hash: None,
         }
         .with_prepared_handoff(prepared_handoff),

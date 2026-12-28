@@ -51,9 +51,25 @@ pub(crate) struct ToolCallState {
     pub(crate) invocation: crate::agent::host::InvocationReservation,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, PartialEq)]
+pub struct RecordedExec {
+    pub(crate) item: Arc<ResponseItem>,
+    pub(crate) window_id: String,
+}
+
+impl std::fmt::Debug for RecordedExec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RecordedExec")
+            .field("id", &self.item.id())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToolCallSource {
     Direct,
+    DirectExec(RecordedExec),
     DirectPlaintextMessage,
     CodeMode {
         /// Runtime cell that issued the nested tool request.
@@ -136,6 +152,14 @@ pub(crate) struct ToolCallOrigin {
 impl ToolInvocation {
     /// Returns the item and window that requested this call or started its code-mode cell.
     pub(crate) async fn originating_call(&self) -> Option<ToolCallOrigin> {
+        // Merge-safety anchor: deferred cells own the recorded JavaScript, not rewritten input or the newest call with the same provider ID.
+        if let ToolCallSource::DirectExec(exec) = &self.source {
+            return Some(ToolCallOrigin {
+                item_id: exec.item.id().cloned(),
+                window_id: exec.window_id.clone(),
+                exec_call: Some(Arc::clone(&exec.item)),
+            });
+        }
         if let ToolCallSource::CodeMode { cell_id, .. } = &self.source {
             return self
                 .session
@@ -151,15 +175,10 @@ impl ToolInvocation {
                 | ResponseItem::CustomToolCall { id: Some(_), call_id, .. }
                 if call_id == &self.call_id)
         });
-        // Merge-safety anchor: an exec cell can notify after compaction. Keep the
-        // recorded call, not the potentially rewritten JavaScript in the invocation.
-        let exec_call = original
-            .filter(|item| matches!(item, ResponseItem::CustomToolCall { name, .. } if name == crate::tools::code_mode::PUBLIC_TOOL_NAME))
-            .map(|item| Arc::new(item.clone()));
         Some(ToolCallOrigin {
             item_id: original.and_then(ResponseItem::id).cloned(),
             window_id: self.session.current_window_id().await,
-            exec_call,
+            exec_call: None,
         })
     }
 }

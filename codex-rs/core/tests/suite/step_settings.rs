@@ -244,6 +244,10 @@ async fn start_paused_turn(thread: &CodexThread) -> Result<RequestUserInputEvent
 }
 
 async fn answer_paused_turn(thread: &CodexThread, turn_id: &str) -> Result<()> {
+    answer_paused_turn_with(thread, turn_id, "Yes (Recommended)").await
+}
+
+async fn answer_paused_turn_with(thread: &CodexThread, turn_id: &str, answer: &str) -> Result<()> {
     thread
         .submit(Op::UserInputAnswer {
             id: turn_id.to_string(),
@@ -251,7 +255,7 @@ async fn answer_paused_turn(thread: &CodexThread, turn_id: &str) -> Result<()> {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
-                        answers: vec!["Yes (Recommended)".to_string()],
+                        answers: vec![answer.to_string()],
                     },
                 )]),
             },

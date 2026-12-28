@@ -287,7 +287,7 @@ pub(crate) mod recall;
 mod retained_context;
 // Merge-safety anchor: native Review session creation is retired; Guardian context restoration remains separate.
 mod rollout_budget;
-mod rollout_reconstruction;
+pub(crate) mod rollout_reconstruction;
 #[allow(clippy::module_inception)]
 pub(crate) mod session;
 pub(crate) mod startup_prewarm;
@@ -301,6 +301,8 @@ pub(crate) mod turn;
 pub(crate) mod turn_context;
 mod turn_input;
 mod turn_suspension;
+pub(crate) mod undispatched_input;
+pub(crate) use self::undispatched_input::RecordingIntent;
 mod world_state;
 use self::code_mode_warning::unsupported_code_mode_warning;
 pub(crate) use self::compaction_installation::CompactedHistoryInstallation;
@@ -1710,13 +1712,13 @@ impl Session {
     }
 
     // Merge-safety anchor: a pre-compaction handoff snapshots live prompt source atomically and
-    // overlays the current reminder and any cached directive without recall loading or state mutation.
+    // overlays the current reminder and cached structured developer boundary without recall loading.
     pub(crate) async fn snapshot_pre_compact_handoff_input(
         &self,
         settings: &PreCompactHandoffSettings,
     ) -> CodexResult<PreCompactHandoffInputSnapshot> {
-        let (history, base_instructions, recovery_packet) = {
-            let state = self.state.lock().await;
+        let (history, base_instructions, recovery_packet, undispatched_input_id) = {
+            let mut state = self.state.lock().await;
             let instructions = BaseInstructions {
                 text: state.session_configuration.base_instructions.clone(),
                 provenance: state.base_instructions_provenance.clone(),
@@ -1730,7 +1732,12 @@ impl Session {
                     .map_err(|failure| {
                         CodexErr::Fatal(format!("post-compact recovery is blocked: {failure}"))
                     })?;
-            (state.clone_history(), base_instructions, recovery_packet)
+            (
+                state.clone_history(),
+                base_instructions,
+                recovery_packet,
+                state.undispatched_input.first_id(),
+            )
         };
         let input = history
             .for_prompt(
@@ -1739,6 +1746,10 @@ impl Session {
             )
             .await;
         pre_compact_handoff_input_snapshot_from_parts(input, base_instructions, recovery_packet)
+            .map(|mut snapshot| {
+                snapshot.undispatched_input_id = undispatched_input_id;
+                snapshot
+            })
             .map_err(|failure| {
                 CodexErr::Fatal(format!(
                     "post-compact recovery overlay could not be placed: {failure}"
@@ -4153,6 +4164,7 @@ impl Session {
             model_info,
             items,
             image_preparations,
+            RecordingIntent::History,
         )
         .await;
     }
@@ -4163,6 +4175,7 @@ impl Session {
         model_info: &ModelInfo,
         mut items: Vec<ResponseItemEnvelope>,
         image_preparations: Vec<ImagePreparationMetadata>,
+        intent: RecordingIntent<'_>,
     ) {
         // Save the originating history budget for replay.
         // Preserve any existing tool-specific override.
@@ -4253,6 +4266,10 @@ impl Session {
                 }
             }
             state.history.record_annotated_items(&mut items, policy);
+            // Merge-safety anchor: publish the prepared model-facing identity under the history lock before any recording receipt.
+            state
+                .undispatched_input
+                .record_prepared(turn_context, &items, intent);
         }
         for image in image_preparations {
             self.services
@@ -4316,8 +4333,15 @@ impl Session {
             .render_step_world_state(&world_state);
         let items = crate::context_manager::updates::merge_world_state_updates(fragments);
         if !items.is_empty() {
-            self.record_conversation_items(turn_context, &step_context.settings.model_info, &items)
-                .await;
+            self.record_annotated_conversation_items(
+                turn_context,
+                &step_context.settings.model_info,
+                items
+                    .into_iter()
+                    .map(compaction_installation::world_state_entry)
+                    .collect(),
+            )
+            .await;
         }
 
         self.state
@@ -4681,7 +4705,7 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         communication: impl Into<crate::PendingAgentMessage>,
-    ) -> ResponseItemId {
+    ) {
         let communication = communication.into();
         // Agent-message dependencies are not captured by direct-tool timing.
         if turn_context
@@ -4756,6 +4780,13 @@ impl Session {
                 std::slice::from_mut(&mut response_item),
                 model_info.truncation_policy.into(),
             );
+            state.undispatched_input.record(
+                response_item
+                    .id()
+                    .expect("prepared agent message has a stable ID")
+                    .clone(),
+                None,
+            );
         }
         if let Some(delivery) = &communication.delivery {
             delivery.consumed(self.thread_id);
@@ -4770,10 +4801,6 @@ impl Session {
             .await;
         drop(boundary);
         self.send_raw_response_items(turn_context, items).await;
-        items[0]
-            .id()
-            .expect("prepared agent message has a stable ID")
-            .clone()
     }
 
     async fn maybe_warn_on_server_model_mismatch(
@@ -5432,7 +5459,6 @@ impl Session {
             window_number,
             window_ids,
             compaction_response_id: None,
-            compaction_model_hash: None,
             reviewer_compaction_hash: None,
         };
         self.replace_compacted_history_inner(
@@ -5483,7 +5509,7 @@ impl Session {
             .build_world_state_for_step(step_context, should_inject_full_context)
             .await?;
         // Full initial context resets the baseline; later turns persist only its changes.
-        let (mut context_items, world_state_item) = if should_inject_full_context {
+        let (context_items, world_state_item) = if should_inject_full_context {
             let (context_updates, snapshot) = self
                 .build_initial_context_with_world_state(step_context, &world_state)
                 .await;
@@ -5509,10 +5535,16 @@ impl Session {
             };
             (world_state_items, world_state_item)
         };
+        let mut context_items: Vec<_> = context_items
+            .into_iter()
+            .map(compaction_installation::world_state_entry)
+            .collect();
         if !should_inject_full_context && turn_context_changed {
             context_items.extend(
                 self.build_turn_context_contribution_items(step_context)
-                    .await,
+                    .await
+                    .into_iter()
+                    .map(ResponseItemEnvelope::new),
             );
         }
         // A snapshot can change without producing model-visible or TurnContext updates.
@@ -5521,10 +5553,10 @@ impl Session {
             return Ok(Arc::new(world_state));
         }
         if !context_items.is_empty() {
-            self.record_conversation_items(
+            self.record_annotated_conversation_items(
                 turn_context,
                 &step_context.settings.model_info,
-                &context_items,
+                context_items,
             )
             .await;
         }
@@ -5832,16 +5864,15 @@ impl Session {
         model_info: &ModelInfo,
         response_item: ResponseItem,
     ) {
-        // Add to conversation history and persist response item to rollout.
-        self.record_conversation_items(
+        let turn_item = parse_turn_item(&response_item);
+        self.record_continuation_items(
             turn_context,
             model_info,
-            std::slice::from_ref(&response_item),
+            vec![ResponseItemEnvelope::new(response_item)],
         )
         .await;
 
-        // Derive a turn item and emit lifecycle events if applicable.
-        if let Some(item) = parse_turn_item(&response_item) {
+        if let Some(item) = turn_item {
             self.emit_turn_item_started(turn_context, &item).await;
             self.emit_turn_item_completed(turn_context, item).await;
         }
@@ -5852,10 +5883,10 @@ impl Session {
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         input: &[UserInput],
-        client_id: Option<String>,
-        metadata: UserInputMetadata,
+        (client_id, metadata): (Option<String>, UserInputMetadata),
         persist_context: PersistContext,
-    ) -> ResponseItemId {
+        intent: RecordingIntent<'_>,
+    ) {
         // Persist the user message to history, but emit the turn item from `UserInput` so
         // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
         // those spans, and `record_response_item_and_emit_turn_item` would drop them.
@@ -5898,19 +5929,12 @@ impl Session {
             &prepared_items,
             &user_image_content_indices,
         );
-        // Merge-safety anchor: bind undispatched media to the prepared history message, not its UI turn item.
-        let recorded_id = prepared_items
-            .iter()
-            .find_map(|envelope| match &envelope.item {
-                ResponseItem::Message { role, id, .. } if role == "user" => id.clone(),
-                _ => None,
-            })
-            .expect("prepared user message has a stable history ID");
         self.record_prepared_conversation_items(
             turn_context,
             model_info,
             prepared_items,
             image_preparations,
+            intent,
         )
         .await;
         user_message_item.client_id = client_id;
@@ -5918,7 +5942,6 @@ impl Session {
         self.emit_turn_item_started(turn_context, &turn_item).await;
         self.emit_turn_item_completed(turn_context, turn_item).await;
         self.ensure_rollout_materialized(persist_context).await;
-        recorded_id
     }
 
     pub(crate) async fn notify_stream_error(

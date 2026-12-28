@@ -1,4 +1,6 @@
 use crate::agent::LocalAgentControl;
+#[path = "compaction_installation_tests.rs"]
+mod compaction_installation_tests;
 #[path = "event_position_tests.rs"]
 mod event_position_tests;
 #[path = "notification_tests.rs"]
@@ -4518,14 +4520,28 @@ async fn start_new_context_window_with_prepared_handoff_persists_checkpoint_stat
         .reconstruct_history_from_rollout(turn_context.as_ref(), &resumed.history)
         .await;
     assert_eq!(replayed.history.as_slice(), live_history.annotated_items());
-    assert_eq!(
-        replayed
-            .post_compact_recovery
-            .pending_identity()
-            .unwrap()
-            .boundary_item_id,
-        boundary_id
-    );
+    let live_recovery = session.state.lock().await.post_compact_recovery.clone();
+    for recovery in [live_recovery, replayed.post_compact_recovery] {
+        let identity = recovery.pending_identity().unwrap().clone();
+        assert_eq!(identity.boundary_item_id, boundary_id);
+        assert_eq!(
+            identity.first_live_item_id.as_ref(),
+            late_goal.as_ref().and_then(ResponseItem::id)
+        );
+        session.state.lock().await.post_compact_recovery = recovery;
+        let mut projected = prompt_items.clone();
+        session
+            .prepare_post_compact_recovery(&mut projected)
+            .await
+            .unwrap();
+        let recovery_index = prompt_items.len() - usize::from(with_late_clear);
+        assert_eq!(projected.len(), prompt_items.len() + 1);
+        assert_eq!(
+            projected.remove(recovery_index).id().unwrap().as_str(),
+            format!("msg_{}-recovery", identity.compaction_window_id)
+        );
+        assert_eq!(projected, prompt_items);
+    }
     assert_eq!(
         persisted_compacted.map(|compacted| {
             (
@@ -6428,7 +6444,6 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
                 window_number,
                 window_ids,
                 compaction_response_id: None,
-                compaction_model_hash: None,
                 reviewer_compaction_hash: None,
             },
         ),
@@ -6561,7 +6576,6 @@ async fn mcp_attribution_checkpoints_cover_batch_prefixes_compaction_and_restore
                 window_number,
                 window_ids,
                 compaction_response_id: None,
-                compaction_model_hash: None,
                 reviewer_compaction_hash: None,
             },
         )
@@ -6912,7 +6926,6 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
                         prefix_context: Vec::new(),
                         initial_context: Vec::new(),
                         reset_world_state_sections: Vec::new(),
-                        model_info: turn_context.model_info(),
                         compaction_response_id: "prefix-compaction".to_string(),
                         reviewer_compaction_hash: None,
                         turn_context: &turn_context,
@@ -6924,7 +6937,6 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
                         window_number,
                         window_ids,
                         compaction_response_id: None,
-                        compaction_model_hash: None,
                         reviewer_compaction_hash: None,
                     }
                     .with_prepared_handoff(prepared_handoff.clone())
@@ -6951,6 +6963,10 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
         let state = session.state.lock().await;
         let identity = state.post_compact_recovery.pending_identity().unwrap();
         assert_eq!(identity.boundary_item_id, boundary_id);
+        assert_eq!(
+            identity.first_live_item_id.as_ref(),
+            live_history[1].item.id()
+        );
         let (packet_identity, packet) = state
             .post_compact_recovery
             .projection_snapshot()
@@ -13142,7 +13158,6 @@ async fn start_gated_compaction_publication(
                         window_number,
                         window_ids,
                         compaction_response_id: None,
-                        compaction_model_hash: None,
                         reviewer_compaction_hash: None,
                     },
                 )
@@ -13220,7 +13235,6 @@ impl SessionTask for DeferredCompactionPublicationTask {
                     window_number,
                     window_ids,
                     compaction_response_id: None,
-                    compaction_model_hash: None,
                     reviewer_compaction_hash: None,
                 },
             )
@@ -13307,7 +13321,6 @@ async fn install_test_post_compact_recovery(session: &Session) -> PostCompactRec
                 window_number,
                 window_ids,
                 compaction_response_id: None,
-                compaction_model_hash: None,
                 reviewer_compaction_hash: None,
             },
         )
@@ -13675,6 +13688,7 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
         compaction_window_id: Uuid::now_v7().to_string(),
         boundary_item_id: Uuid::now_v7().to_string(),
         first_live_item_id: None,
+        after_replacement: false,
     };
     let packet = crate::context::PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
@@ -13732,7 +13746,6 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
                         window_number,
                         window_ids,
                         compaction_response_id: None,
-                        compaction_model_hash: None,
                         reviewer_compaction_hash: None,
                     },
                 )
@@ -14644,7 +14657,10 @@ async fn make_remote_compaction_session(
 #[tokio::test]
 async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: FirstAttempt) {
     let server = responses::start_mock_server().await;
-    let (session, turn, events) = make_remote_compaction_session(&server.uri()).await;
+    let (session, mut turn, events) = make_remote_compaction_session(&server.uri()).await;
+    update_turn_settings_for_test(Arc::get_mut(&mut turn).unwrap(), |settings| {
+        Arc::make_mut(&mut settings.model_info).comp_hash = Some("fallback".into());
+    });
     session
         .record_conversation_items(
             &turn,
@@ -14662,10 +14678,13 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
             },
         )
         .await;
-    let primary_turn = Arc::new(
-        turn.with_model("gpt-5.4".to_string(), &session.services.models_manager)
-            .await,
-    );
+    let mut primary_turn = turn
+        .with_model("gpt-5.4".to_string(), &session.services.models_manager)
+        .await;
+    update_turn_settings_for_test(&mut primary_turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).comp_hash = Some("primary".into());
+    });
+    let primary_turn = Arc::new(primary_turn);
     let primary = session
         .capture_step_context(primary_turn, &CancellationToken::new())
         .await
@@ -14728,10 +14747,29 @@ async fn remote_compaction_v2_retains_only_the_selected_step(first_attempt: Firs
     .await
     .expect("compaction succeeds");
 
-    let (expected, models) = match first_attempt {
-        FirstAttempt::Succeeds => (&primary, vec![json!("gpt-5.4")]),
-        FirstAttempt::Retries => (&fallback, vec![json!("gpt-5.4"), json!("gpt-5.2")]),
+    let (expected, models, producer) = match first_attempt {
+        FirstAttempt::Succeeds => (&primary, vec![json!("gpt-5.4")], "primary"),
+        FirstAttempt::Retries => (
+            &fallback,
+            vec![json!("gpt-5.4"), json!("gpt-5.2")],
+            "fallback",
+        ),
     };
+    let history = session.clone_history().await;
+    let checkpoint = history
+        .annotated_items()
+        .iter()
+        .find(|entry| matches!(entry.item, ResponseItem::Compaction { .. }))
+        .unwrap();
+    assert_eq!(
+        checkpoint
+            .metadata
+            .as_ref()
+            .unwrap()
+            .compaction_model_hash
+            .as_deref(),
+        Some(producer)
+    );
     assert_eq!(
         state
             .lock()

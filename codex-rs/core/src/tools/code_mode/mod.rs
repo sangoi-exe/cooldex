@@ -76,27 +76,37 @@ pub(crate) fn notification_origin(
         .as_ref()?
         .exec_notification_origin
         .as_deref()?;
-    match (&envelope.item, origin) {
-        (
-            ResponseItem::CustomToolCallOutput {
-                call_id,
-                name: Some(name),
-                ..
-            },
-            ResponseItem::CustomToolCall {
-                id: Some(_),
-                call_id: source_id,
-                name: source_name,
-                ..
-            },
-        ) if call_id == source_id
-            && name == PUBLIC_TOOL_NAME
-            && source_name == PUBLIC_TOOL_NAME =>
+    match &envelope.item {
+        ResponseItem::CustomToolCallOutput {
+            call_id,
+            name: Some(name),
+            ..
+        } if name == PUBLIC_TOOL_NAME
+            && origin.id().is_some()
+            && exec_call_id(origin) == Some(call_id.as_str()) =>
         {
             Some(origin)
         }
         _ => None,
     }
+}
+
+pub(crate) fn exec_call_id(item: &ResponseItem) -> Option<&str> {
+    let ResponseItem::CustomToolCall {
+        call_id,
+        name,
+        namespace,
+        ..
+    } = item
+    else {
+        return None;
+    };
+    (name == PUBLIC_TOOL_NAME
+        && matches!(
+            namespace.as_deref(),
+            None | Some("") | Some(codex_protocol::DEFAULT_FUNCTION_NAMESPACE)
+        ))
+    .then_some(call_id)
 }
 
 /// Returns true for the code-mode `exec` tool in the default namespace.
@@ -269,7 +279,10 @@ impl CodeModeService {
         step_context: Arc<StepContext>,
         tracker: SharedTurnDiffTracker,
     ) -> Option<CodeModeDispatchWorker> {
-        if !step_context.tool_router.requires_code_mode_worker() {
+        // Merge-safety anchor: a Direct step can still receive callbacks from a yielded cell without advertising exec or wait.
+        if !step_context.tool_router.requires_code_mode_worker()
+            && !self.dispatch_broker.has_active_cells()
+        {
             return None;
         }
 

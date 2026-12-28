@@ -1,3 +1,5 @@
+use codex_context_fragments::set_annotated_content;
+use codex_context_fragments::to_annotated_content;
 use codex_history::CompactedItem;
 use codex_history::CompactionResumeMetadata;
 use codex_history::DynamicToolsSnapshot;
@@ -10,10 +12,8 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
-use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
 
 use super::CompactionPrefix;
@@ -24,9 +24,13 @@ use crate::agents_md_manager::StagedAgentsMd;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreparedPreCompactHandoff;
+use crate::context::BaseInstructionsFragment;
+use crate::context::ModelInstructions;
 use crate::context::ModelSwitchInstructions;
 use crate::context::PostCompactRecoveryContext;
 use crate::context::UserInstructions;
+use crate::context::world_state::IncrementalToolsHint;
+use crate::context::world_state::RemovedTools;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::HistoryReplacement;
 use crate::state::AutoCompactWindowIds;
@@ -48,7 +52,6 @@ pub(crate) enum CompactedHistoryInstallation<'a> {
         prefix_context: Vec<ResponseItem>,
         initial_context: Vec<ResponseItemEnvelope>,
         reset_world_state_sections: Vec<&'static str>,
-        model_info: &'a ModelInfo,
         compaction_response_id: String,
         reviewer_compaction_hash: Option<String>,
         turn_context: &'a TurnContext,
@@ -65,6 +68,63 @@ impl From<CompactedHistoryMetadata> for CompactedHistoryInstallation<'_> {
     }
 }
 
+fn regenerated_fragment(kind: &str) -> bool {
+    matches!(
+        kind,
+        ModelSwitchInstructions::KIND
+            | ModelInstructions::KIND
+            | BaseInstructionsFragment::KIND
+            | IncrementalToolsHint::KIND
+            | RemovedTools::KIND
+    )
+}
+
+pub(super) fn world_state_entry(item: ResponseItem) -> ResponseItemEnvelope {
+    let generated = match &item {
+        ResponseItem::AdditionalTools { .. } => true,
+        ResponseItem::Message {
+            role,
+            internal_chat_message_metadata_passthrough: Some(data),
+            ..
+        } if role == "developer" => data
+            .content_item_kinds
+            .as_deref()
+            .is_some_and(|kinds| kinds.iter().any(|kind| regenerated_fragment(kind.as_str()))),
+        _ => false,
+    };
+    let mut entry = ResponseItemEnvelope::new(item);
+    if generated {
+        entry.metadata.get_or_insert_default().generated_world_state = true;
+    }
+    entry
+}
+
+// Merge-safety anchor: a client can inject the same item or kind as the runtime. Only
+// strip regenerated parts of a world-state update; preserve its other contributions.
+fn retain_non_regenerated_context(envelope: &mut ResponseItemEnvelope) -> bool {
+    if !envelope
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.generated_world_state)
+    {
+        return true;
+    }
+    match &envelope.item {
+        ResponseItem::AdditionalTools { .. } => return false,
+        ResponseItem::Message { role, .. } if role == "developer" => {}
+        _ => return true,
+    }
+    let Some(mut parts) = to_annotated_content(&mut envelope.item) else {
+        unreachable!("annotated content is available for every message");
+    };
+    parts.retain(|part| !regenerated_fragment(part.kind().as_str()));
+    if parts.is_empty() {
+        return false;
+    }
+    set_annotated_content(&mut envelope.item, parts);
+    true
+}
+
 fn append_live_suffix(
     items: &mut Vec<ResponseItemEnvelope>,
     history: &[ResponseItemEnvelope],
@@ -72,96 +132,36 @@ fn append_live_suffix(
     rebuilt_model_context: bool,
 ) {
     let (prefix, suffix) = history.split_at(start);
-    let calls = crate::tool_batch::missing_suffix_calls(
-        prefix.iter().map(|entry| &entry.item),
-        suffix.iter().map(|entry| &entry.item),
-        items.iter().map(|entry| &entry.item),
-    );
+    let calls = crate::tool_batch::missing_suffix_calls(prefix, suffix, items);
     for (index, source) in suffix.iter().enumerate() {
         // Compaction resets the effort pin. Old-window overrides have no item ID
         // and must not replace the new request's selected baseline.
         if matches!(source.item, ResponseItem::ConfigurationUpdate { .. }) {
             continue;
         }
-        // Complete renders the current model again. Prefix starts from the earlier
-        // snapshot, so its later model changes are still live.
-        if rebuilt_model_context
-            && let ResponseItem::Message {
-                role,
-                internal_chat_message_metadata_passthrough: Some(metadata),
-                ..
-            } = &source.item
-            && role == "developer"
-            && matches!(metadata.content_item_kinds.as_deref(), Some([kind]) if kind.as_str() == ModelSwitchInstructions::KIND)
-        {
-            continue;
-        }
         if let Some(&call) = calls.get(&index) {
             items.push(prefix[call].clone());
         }
         let mut envelope = source.clone();
-        if UserInstructions::retain_other_parts(&mut envelope.item) {
+        // Prefix starts from the earlier snapshot; its later model and catalog changes are still live.
+        if (!rebuilt_model_context || retain_non_regenerated_context(&mut envelope))
+            && UserInstructions::retain_other_parts(&mut envelope.item)
+        {
             items.push(envelope);
         }
     }
 }
 
-// Merge-safety anchor: a queued notify is not part of the recorded suffix yet.
-// A bare call would be invalid if the checkpoint were resumed before the queue drains.
-fn retain_pending_exec_pairs(
+// Merge-safety anchor: queued notifications are live, but their closed source pairs are historical.
+fn insert_historical_pairs(
     items: &mut Vec<ResponseItemEnvelope>,
-    history: &[ResponseItemEnvelope],
-    mut needed: HashMap<String, Option<ResponseItemId>>,
-    prepared_handoff: Option<&PreparedPreCompactHandoff>,
-) -> CodexResult<()> {
-    for item in items.iter() {
-        if let ResponseItem::CustomToolCall { id, call_id, .. } = &item.item
-            && needed
-                .get(call_id)
-                .is_some_and(|source| source.is_none() || source == id)
-        {
-            needed.remove(call_id);
-        }
+    retained: Vec<ResponseItemEnvelope>,
+    first_live_item_id: Option<&ResponseItemId>,
+) -> CodexResult<bool> {
+    if retained.is_empty() {
+        return Ok(false);
     }
-    if needed.is_empty() {
-        return Ok(());
-    }
-
-    let mut calls = HashMap::new();
-    let mut retained = Vec::new();
-    for (index, entry) in history.iter().enumerate() {
-        match &entry.item {
-            ResponseItem::CustomToolCall { id, call_id, .. }
-                if needed
-                    .get(call_id)
-                    .is_some_and(|source| source.is_none() || source == id) =>
-            {
-                calls.insert(call_id, index);
-            }
-            ResponseItem::CustomToolCallOutput { call_id, .. } => {
-                if let Some(call) = calls.remove(call_id) {
-                    retained.extend([call, index]);
-                    needed.remove(call_id);
-                    if needed.is_empty() {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    // An earlier window may have already dropped the call. A late notification
-    // carries its own source and restores it at recording, after the queue drains.
-    if !calls.is_empty() || needed.values().any(Option::is_none) {
-        return Err(CodexErr::Fatal(
-            "queued exec notification has no complete source pair".into(),
-        ));
-    }
-    // Multiple cells can yield in a different order from their original calls.
-    retained.sort_unstable();
-    let live_start = match prepared_handoff
-        .and_then(PreparedPreCompactHandoff::undispatched_input_id)
-    {
+    let live_start = match first_live_item_id {
         Some(id) => compact::undispatched_input_index(items.iter().map(|entry| &entry.item), id)?,
         None => items.len(),
     };
@@ -169,11 +169,9 @@ fn retain_pending_exec_pairs(
         .iter()
         .rposition(|entry| super::post_compact_recovery::is_checkpoint(&entry.item))
         .unwrap_or(live_start);
-    items.splice(
-        before..before,
-        retained.into_iter().map(|index| history[index].clone()),
-    );
-    Ok(())
+    let after_replacement = before == items.len();
+    items.splice(before..before, retained);
+    Ok(after_replacement)
 }
 
 impl Session {
@@ -238,6 +236,16 @@ impl Session {
             return Err(CodexErr::TurnAborted);
         }
         // Merge-safety anchor: finalize a validated Prefix's live suffix and baseline before deriving the recovery boundary or any durable bytes; both modes publish a reserved window only after their shared checkpoint succeeds.
+        let input_goal_ids = match &installation {
+            CompactedHistoryInstallation::Complete {
+                prepared_handoff, ..
+            } => prepared_handoff.as_ref(),
+            CompactedHistoryInstallation::Prefix {
+                prepared_handoff, ..
+            } => Some(prepared_handoff),
+        }
+        .map(|handoff| handoff.source().input_goal_ids())
+        .unwrap_or_default();
         let (metadata, prepared_handoff, started_item) = match installation {
             CompactedHistoryInstallation::Complete {
                 metadata,
@@ -258,10 +266,6 @@ impl Session {
                     );
                 }
                 // Merge-safety anchor: only goals in the frozen handoff source are consumed; host goal updates accepted during preparation must survive ordinary replacement history.
-                let input_goal_ids = prepared_handoff
-                    .as_ref()
-                    .map(|handoff| handoff.source().input_goal_ids())
-                    .unwrap_or_default();
                 // Goal publication holds this permit too, so newly accepted native goal edits cannot cross the final recovery boundary.
                 let replacement_goal_ids = crate::context::UserGoalUpdate::message_ids(
                     items.iter().map(|envelope| &envelope.item),
@@ -290,7 +294,6 @@ impl Session {
                 prefix_context,
                 initial_context,
                 reset_world_state_sections,
-                model_info,
                 compaction_response_id,
                 reviewer_compaction_hash,
                 turn_context,
@@ -349,7 +352,6 @@ impl Session {
                         window_number,
                         window_ids,
                         compaction_response_id: Some(compaction_response_id),
-                        compaction_model_hash: model_info.comp_hash.clone(),
                         reviewer_compaction_hash,
                     },
                     Some(prepared_handoff),
@@ -357,6 +359,20 @@ impl Session {
                 )
             }
         };
+        // Merge-safety anchor: a goal accepted after capture is live even when the handoff has no note.
+        let first_live_item_id = prepared_handoff.as_ref().and_then(|handoff| {
+            handoff.undispatched_input_id().cloned().or_else(|| {
+                items.iter().find_map(|entry| {
+                    crate::context::UserGoalUpdate::message_text(&entry.item)?;
+                    entry
+                        .item
+                        .id()
+                        .filter(|id| !input_goal_ids.contains(*id))
+                        .cloned()
+                })
+            })
+        });
+        let mut after_replacement = false;
         if let Some(turn_id) = reference_context_item.turn_id.as_deref()
             && let Some(state) = self
                 .input_queue
@@ -366,12 +382,13 @@ impl Session {
             let pending = state.lock().await.pending_input.pending_exec_origins();
             if !pending.is_empty() {
                 let session = self.state.lock().await;
-                retain_pending_exec_pairs(
-                    &mut items,
+                let retained = crate::tool_batch::pending_exec_pairs(
+                    &items,
                     session.history.annotated_items(),
                     pending,
-                    prepared_handoff.as_ref(),
                 )?;
+                after_replacement =
+                    insert_historical_pairs(&mut items, retained, first_live_item_id.as_ref())?;
             }
         }
         crate::model_search::SearchOwner::checkpoint(
@@ -410,16 +427,14 @@ impl Session {
                         "compaction replacement history has no stable boundary item".to_string(),
                     )
                 })?;
-            let first_live_item_id = prepared_handoff
-                .as_ref()
-                .and_then(PreparedPreCompactHandoff::undispatched_input_id);
-            if let Some(id) = first_live_item_id {
+            if let Some(id) = first_live_item_id.as_ref() {
                 compact::undispatched_input_index(items.iter().map(|item| &item.item), id)?;
             }
             Some(PostCompactRecoveryIdentity {
                 compaction_window_id: metadata.window_ids.window_id.to_string(),
                 boundary_item_id,
-                first_live_item_id: first_live_item_id.cloned(),
+                first_live_item_id,
+                after_replacement,
             })
         } else {
             None
@@ -447,17 +462,6 @@ impl Session {
             ),
             (Some(_), None) | (None, Some(_)) | (None, None) => None,
         };
-        if let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
-            matches!(
-                envelope.item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        }) {
-            checkpoint
-                .metadata
-                .get_or_insert_default()
-                .compaction_model_hash = metadata.compaction_model_hash;
-        }
         // Merge-safety anchor: the forced MCP checkpoint gives every nonempty replacement a metadata sidecar; materialize its native default slots before cloning so live and persisted envelopes remain identical.
         for envelope in &mut items {
             envelope.metadata.get_or_insert_default();
@@ -483,6 +487,7 @@ impl Session {
                 PostCompactRecoveryMarker {
                     boundary_item_id: identity.boundary_item_id.clone(),
                     first_live_item_id: identity.first_live_item_id.clone(),
+                    after_replacement: identity.after_replacement,
                     handoff_preparation,
                     handoff_text: prepared_handoff
                         .as_ref()
@@ -648,5 +653,153 @@ impl Session {
                 .mark_mcp_attribution_persisted(revision);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::ContextualUserFragment;
+    use crate::context::DeveloperInstructions;
+    use codex_protocol::models::ContentItemMetadata;
+    use pretty_assertions::assert_eq;
+    use std::sync::Arc;
+
+    #[test]
+    fn repeated_provider_id_preserves_each_native_exec_across_rollover() {
+        use crate::context_manager::ContextManager;
+        use crate::tool_batch::pending_exec_origins;
+        use crate::tool_batch::pending_exec_pairs;
+        use codex_utils_output_truncation::TruncationPolicy;
+        use serde_json::json;
+
+        let call = |id: &str| -> ResponseItem {
+            serde_json::from_value(json!({
+                "type":"custom_tool_call", "id":id, "call_id":"reused","name":"exec",
+                "input":format!("await {id}()")
+            }))
+            .unwrap()
+        };
+        let output = |id: &str| {
+            ResponseItemEnvelope::new(serde_json::from_value(json!({
+            "type":"custom_tool_call_output", "id":id, "call_id":"reused", "name":"exec","output":id
+        })).unwrap())
+        };
+        let mut history = ContextManager::new();
+        let mut pending = Vec::new();
+        let policy = TruncationPolicy::Tokens(128);
+        for id in ["first", "second"] {
+            let source = call(id);
+            let mut yielded = output(&format!("{id}_yield"));
+            yielded.metadata.get_or_insert_default().exec_source_item_id = source.id().cloned();
+            history.record_annotated_items(
+                &mut [ResponseItemEnvelope::new(source.clone()), yielded],
+                policy,
+            );
+            let mut notify = output(&format!("{id}_later"));
+            notify
+                .metadata
+                .get_or_insert_default()
+                .exec_notification_origin = Some(Arc::new(source));
+            pending.push(notify);
+        }
+        pending.reverse();
+        let baseline = history.annotated_items().to_vec();
+        assert_eq!(
+            pending_exec_pairs(&[], &baseline, pending_exec_origins(pending.iter())).unwrap(),
+            baseline
+        );
+        for (index, notification) in pending.iter().enumerate() {
+            let start = if index == 0 { 2 } else { 0 };
+            let pair = pending_exec_pairs(
+                &[],
+                &baseline,
+                pending_exec_origins(std::iter::once(notification)),
+            )
+            .unwrap();
+            assert_eq!(pair, baseline[start..start + 2]);
+        }
+        history.record_annotated_items(&mut pending, policy);
+        assert!(pending.iter().all(|item| {
+            item.metadata
+                .as_ref()
+                .unwrap()
+                .exec_notification_origin
+                .is_none()
+        }));
+        let mut installed = Vec::new();
+        append_live_suffix(
+            &mut installed,
+            history.annotated_items(),
+            baseline.len(),
+            true,
+        );
+        assert_eq!(
+            installed,
+            [
+                baseline[2].clone(),
+                pending[0].clone(),
+                baseline[0].clone(),
+                pending[1].clone()
+            ]
+        );
+
+        let orphan = output("unknown");
+        let unresolved = pending_exec_origins(std::iter::once(&orphan));
+        assert!(pending_exec_pairs(&[], &[], unresolved).is_err());
+    }
+
+    #[test]
+    fn complete_rebuilds_only_generated_model_and_catalog_parts_while_prefix_keeps_diffs() {
+        let guidance = DeveloperInstructions::new("other tool guidance")
+            .with_metadata(ContentItemMetadata::tool(None));
+        let namespace = IncrementalToolsHint("namespace guidance".into()).with_metadata(
+            ContentItemMetadata::tool(Some("functions".to_string().into())),
+        );
+        let mixed = codex_context_fragments::message_from_parts(
+            "developer",
+            vec![
+                namespace.render_fragment().into_parts().1,
+                guidance.render_fragment().into_parts().1,
+            ],
+        );
+        let catalog = ResponseItem::AdditionalTools {
+            id: None,
+            role: "developer".into(),
+            tools: Arc::from([serde_json::json!({"name":"lookup","type":"function"})]),
+        };
+        let switch = ContextualUserFragment::into(ModelSwitchInstructions::new("model switch"));
+        let injected = [
+            ResponseItemEnvelope::new(switch.clone()),
+            ResponseItemEnvelope::new(catalog.clone()),
+            ResponseItemEnvelope::new(mixed.clone()),
+        ];
+        let generated = world_state_entry;
+        let mut history = vec![
+            generated(switch),
+            generated(ContextualUserFragment::into(BaseInstructionsFragment(
+                "base".into(),
+            ))),
+            generated(ContextualUserFragment::into(ModelInstructions {
+                model: Some("next".into()),
+                instructions: Some("new instructions".into()),
+            })),
+            generated(catalog),
+            generated(ContextualUserFragment::into(IncrementalToolsHint(
+                "changed entry".into(),
+            ))),
+            generated(ContextualUserFragment::into(RemovedTools::exec(vec![
+                "gone".into(),
+            ]))),
+            generated(mixed),
+        ];
+        history.extend(injected.clone());
+        let mut prefix = Vec::new();
+        append_live_suffix(&mut prefix, &history, 0, false);
+        assert_eq!(prefix, history);
+        let mut complete = Vec::new();
+        append_live_suffix(&mut complete, &history, 0, true);
+        assert_eq!(complete[0].item, ContextualUserFragment::into(guidance));
+        assert_eq!(&complete[1..], &injected);
     }
 }

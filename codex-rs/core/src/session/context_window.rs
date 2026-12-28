@@ -63,7 +63,7 @@ pub(crate) async fn context_window_token_status(
 ) -> ContextWindowTokenStatus {
     // Merge-safety anchor: a skipped attachment attempt still belongs to its
     // selected model, even after the active turn's initial model has changed.
-    let selection = turn_context.attachment_selection();
+    let selection = sess.attachment_selection(turn_context).await;
     let model = selection
         .as_ref()
         .map_or(turn_context.model_info(), |step| &step.settings.model_info);

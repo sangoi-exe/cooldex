@@ -359,6 +359,76 @@ async fn rejected_candidate_clears_progress_without_starting_an_item() {
 }
 
 #[tokio::test]
+async fn prepared_prefix_stamps_only_its_own_checkpoint_before_live_opaque_input() {
+    let (sess, mut turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
+    crate::session::tests::update_turn_settings_for_test(
+        Arc::get_mut(&mut turn).unwrap(),
+        |settings| {
+            Arc::make_mut(&mut settings.model_info).comp_hash = Some("producer".into());
+        },
+    );
+    let step = StepContext::for_test(Arc::clone(&turn));
+    let original: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type":"message","role":"user","content":[{"type":"input_text","text":"original turn"}]
+    }))
+    .unwrap();
+    sess.record_conversation_items(&turn, turn.model_info(), std::slice::from_ref(&original))
+        .await;
+    let candidate = prepared_candidate(&sess, &step, &original).await;
+    let injected = ResponseItem::Compaction {
+        id: None,
+        encrypted_content: "injected".into(),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    sess.record_conversation_items(&turn, turn.model_info(), &[injected])
+        .await;
+    assert!(
+        run_compaction(
+            &sess,
+            &step,
+            &step,
+            None,
+            &WorldState::default(),
+            CompactionTurnMetadata::new(
+                CompactionTrigger::Auto,
+                CompactionReason::ContextLimit,
+                CompactionImplementation::ResponsesCompactionV2,
+                CompactionPhase::PreTurn,
+            ),
+            &mut CompactionAnalyticsDetails::default(),
+            false,
+            &mut CompactionProgress::new(),
+            Some(candidate),
+            CompactionFallback::Skip,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    );
+    let history = sess.clone_history().await;
+    let hashes = history
+        .annotated_items()
+        .iter()
+        .filter_map(|entry| {
+            let ResponseItem::Compaction {
+                encrypted_content, ..
+            } = &entry.item
+            else {
+                return None;
+            };
+            Some((
+                encrypted_content.as_str(),
+                entry.metadata.as_ref()?.compaction_model_hash.as_deref(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hashes,
+        [("stale-summary", Some("producer")), ("injected", None)]
+    );
+}
+
+#[tokio::test]
 async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparation() {
     let (sess, turn) = crate::session::tests::make_session_and_context().await;
     let turn = Arc::new(turn);
@@ -423,7 +493,6 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
                 prefix_context: Vec::new(),
                 initial_context: Vec::new(),
                 reset_world_state_sections: Vec::new(),
-                model_info: &step.settings.model_info,
                 compaction_response_id: "prepared".to_string(),
                 reviewer_compaction_hash: None,
                 turn_context: &turn,

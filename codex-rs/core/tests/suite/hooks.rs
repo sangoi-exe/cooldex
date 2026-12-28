@@ -2548,6 +2548,154 @@ async fn resumed_thread_runs_resume_then_compact_session_start_hooks() -> Result
     Ok(())
 }
 
+// Merge-safety anchor: a resume-only contribution belongs with the unsent photo, not the local summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_photo_keeps_resume_hook_context_across_local_compaction() -> Result<()> {
+    use codex_core::UserMessageAdmission;
+    use codex_core::UserMessageAttachment;
+    use codex_core::UserMessageRouting;
+    use codex_login::CodexAuth;
+    use codex_protocol::config_types::AutoCompactTokenLimitScope;
+    use codex_protocol::models::ImageReference;
+    use codex_protocol::openai_models::ToolMode;
+    use codex_protocol::turn_input::TurnInputMode;
+
+    skip_if_no_network!(Ok(()));
+    const RESUME: &str = "remember the resumed reef";
+    const COMPACT: &str = "remember the compacted reef";
+    const SUMMARY: &str = "Summarize the dispatched prefix.";
+    const PHOTO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    let server = start_mock_server().await;
+    let handoff = responses::mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("note", "Continue after maintenance."),
+            ev_completed("handoff"),
+        ]),
+    )
+    .await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("seed"),
+                ev_assistant_message("previous", "Dispatched answer."),
+                ev_completed_with_tokens("seed", 79_000),
+            ]),
+            sse(vec![
+                ev_assistant_message("summary", "Short summary."),
+                ev_completed("compact"),
+            ]),
+            sse(vec![
+                ev_assistant_message("answer", "Photo received."),
+                ev_completed("answer"),
+            ]),
+        ],
+    )
+    .await;
+    // Leave room for the resume hook and caption, but not the recorded image.
+    let builder = || {
+        test_codex()
+            .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .with_model_info_override("gpt-5.5", |model| {
+                model.use_responses_lite = false;
+                model.tool_mode = Some(ToolMode::Direct);
+                model.context_window = Some(100_000);
+                model.effective_context_window_percent = 80;
+            })
+            .with_config(|config| {
+                config.model_context_window = None;
+                config.model_auto_compact_token_limit = Some(90_000);
+                config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+                config.model_post_turn_compact_threshold_percent = 0;
+                config.token_budget = None;
+                for feature in [
+                    Feature::TokenBudget,
+                    Feature::AsyncCompaction,
+                    Feature::IncrementalTools,
+                    Feature::IncrementalExecTools,
+                ] {
+                    config
+                        .features
+                        .disable(feature)
+                        .expect("foreground direct tools");
+                }
+                config.model_provider.name = "Local compaction test".into();
+                config.compact_prompt = Some(SUMMARY.into());
+                trust_discovered_hooks(config);
+            })
+    };
+    let initial = builder()
+        .with_pre_build_hook(|home| {
+            write_resume_and_compact_session_start_hook_with_context(home, RESUME, COMPACT)
+                .expect("write resume/compact hooks");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    initial.submit_text_turn("seed").await?;
+    assert_eq!(responses.requests().len(), 1);
+    let resumed = builder().restart_with_auto_env(&server, &initial).await?;
+    let photo = TurnInputRequest::user_input(vec![
+        UserInput::Image {
+            image: ImageReference::Inline {
+                image_url: PHOTO.into(),
+            },
+            detail: None,
+        },
+        UserInput::Text {
+            text: "Inspect the reef.".into(),
+            text_elements: Vec::new(),
+        },
+    ]);
+    let UserMessageRouting::Pending(receipt) = resumed
+        .codex
+        .submit_user_input_for_recording(
+            photo,
+            TurnInputMode::StartIfIdle,
+            Some(UserMessageAttachment::Image),
+        )
+        .await
+        .expect("route resumed photo")
+    else {
+        panic!("expected pending photo admission")
+    };
+    assert!(matches!(
+        receipt.await.expect("record resumed photo"),
+        UserMessageAdmission::Started { .. }
+    ));
+    core_test_support::wait_for_successful_turn(&resumed.codex).await;
+
+    let requests = responses.requests();
+    let [_, compact, ordinary] = requests.as_slice() else {
+        panic!("expected seed, local summary and one receiving request")
+    };
+    assert!(compact.body_contains_text(SUMMARY));
+    for maintenance in [&handoff.single_request(), compact] {
+        assert!(!maintenance.body_contains_text(RESUME));
+        assert!(!maintenance.body_contains_text(PHOTO));
+    }
+    assert_eq!(ordinary.message_input_image_urls("user"), [PHOTO]);
+    let developer = ordinary.message_input_texts("developer");
+    for context in [RESUME, COMPACT] {
+        assert_eq!(
+            developer
+                .iter()
+                .filter(|text| text.as_str() == context)
+                .count(),
+            1
+        );
+    }
+    let input = ordinary.input();
+    let position = |needle: &str| {
+        input
+            .iter()
+            .position(|item| item.to_string().contains(needle))
+            .expect("prompt contribution")
+    };
+    assert!(position(RESUME) < position(PHOTO));
+    Ok(())
+}
+
 #[tokio::test]
 async fn stop_hook_spills_large_continuation_prompt() -> Result<()> {
     skip_if_no_network!(Ok(()));

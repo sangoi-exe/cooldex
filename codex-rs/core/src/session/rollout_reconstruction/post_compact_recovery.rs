@@ -10,13 +10,18 @@ use crate::state::PostCompactRecoveryRuntimeState;
 
 #[derive(Debug)]
 pub(super) struct PostCompactRecoveryReplayItem<'a> {
-    item: &'a RolloutItem,
+    pub(super) index: usize,
+    pub(super) item: &'a RolloutItem,
     turn_id: Option<String>,
 }
 
 impl<'a> PostCompactRecoveryReplayItem<'a> {
-    pub(super) fn new(item: &'a RolloutItem, turn_id: Option<String>) -> Self {
-        Self { item, turn_id }
+    pub(super) fn new(index: usize, item: &'a RolloutItem, turn_id: Option<String>) -> Self {
+        Self {
+            index,
+            item,
+            turn_id,
+        }
     }
 }
 
@@ -121,7 +126,7 @@ pub(super) fn reconstruct_post_compact_recovery(
     }
 }
 
-fn identity_from_compaction(
+pub(crate) fn identity_from_compaction(
     compacted: &CompactedItem,
 ) -> Result<PostCompactRecoveryIdentity, PostCompactRecoveryFailureClass> {
     let marker = compacted
@@ -166,7 +171,7 @@ fn identity_from_compaction(
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     }
     if let Some(first_live) = &marker.first_live_item_id {
-        if first_live.is_empty() {
+        if marker.after_replacement || first_live.is_empty() {
             return Err(PostCompactRecoveryFailureClass::MalformedMarker);
         }
         crate::compact::undispatched_input_index(
@@ -180,6 +185,7 @@ fn identity_from_compaction(
         compaction_window_id: compaction_window_id.to_string(),
         boundary_item_id,
         first_live_item_id: marker.first_live_item_id.clone(),
+        after_replacement: marker.after_replacement,
     })
 }
 

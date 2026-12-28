@@ -2532,9 +2532,9 @@ async fn scored_prompt_keeps_its_submission_item_id() {
                 &turn,
                 turn.model_info(),
                 &content,
-                client_id,
-                metadata,
+                (client_id, metadata),
                 codex_thread_store::PersistContext::Standard,
+                crate::session::RecordingIntent::Continuation,
             )
             .await;
     }
