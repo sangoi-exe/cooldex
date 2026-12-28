@@ -16,7 +16,7 @@ fn recovery_rejects_unnamed_output_despite_placement_evidence(checkpoint: bool) 
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: Uuid::now_v7().to_string(),
         boundary_item_id: "result".into(),
-        first_live_item_id: if checkpoint {
+        live_start_item_id: if checkpoint {
             None
         } else {
             first.id().cloned()
@@ -131,7 +131,7 @@ async fn queued_exec_pairs_precede_recovery_in_live_and_cold_budget_windows() {
     for recovery in [live_recovery, replay.post_compact_recovery] {
         let identity = recovery.pending_identity().unwrap().clone();
         assert!(identity.after_replacement);
-        assert_eq!(identity.first_live_item_id, None);
+        assert_eq!(identity.live_start_item_id, None);
         session.state.lock().await.post_compact_recovery = recovery;
         let mut input = live.raw_items().cloned().collect::<Vec<_>>();
         input.push(notification.item.clone());
@@ -176,7 +176,7 @@ async fn queued_exec_pairs_precede_recovery_in_live_and_cold_budget_windows() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: Uuid::now_v7().to_string(),
         boundary_item_id: legacy[1].id().unwrap().to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let packet = crate::context::PostCompactRecoveryContext::new(

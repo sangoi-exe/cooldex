@@ -4525,7 +4525,7 @@ async fn start_new_context_window_with_prepared_handoff_persists_checkpoint_stat
         let identity = recovery.pending_identity().unwrap().clone();
         assert_eq!(identity.boundary_item_id, boundary_id);
         assert_eq!(
-            identity.first_live_item_id.as_ref(),
+            identity.live_start_item_id.as_ref(),
             late_goal.as_ref().and_then(ResponseItem::id)
         );
         session.state.lock().await.post_compact_recovery = recovery;
@@ -6964,7 +6964,7 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
         let identity = state.post_compact_recovery.pending_identity().unwrap();
         assert_eq!(identity.boundary_item_id, boundary_id);
         assert_eq!(
-            identity.first_live_item_id.as_ref(),
+            identity.live_start_item_id.as_ref(),
             live_history[1].item.id()
         );
         let (packet_identity, packet) = state
@@ -13687,7 +13687,7 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: Uuid::now_v7().to_string(),
         boundary_item_id: Uuid::now_v7().to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let packet = crate::context::PostCompactRecoveryContext::new(
@@ -14054,7 +14054,7 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
     )
     .await
     .expect("replacement paused before consuming pending input");
-    {
+    let replacement = {
         let active = session.active_turn.lock().await;
         let replacement = active.as_ref().expect("replacement turn is active");
         let task = replacement.task().expect("replacement task installed");
@@ -14063,25 +14063,22 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
             Arc::as_ptr(&replacement.turn_state) as usize,
             wake_reservation
         );
-    }
+        Arc::clone(&task.turn_context)
+    };
     // The original task signals done only after its completion-triggered wake returns; the replacement remains blocked before consuming pending input.
     lookup.release();
     timeout(Duration::from_secs(10), held_task_done)
         .await
         .expect("original task and its pending-work wake returned");
 
-    // Probe the live queue and current turn, not the now-retired reservation.
+    // The opener has not dispatched. Sampling cannot consume its reserved envelope.
     let pending = session
         .input_queue
-        .get_pending_input(&session.active_turn)
+        .take_for_sampling(&session.active_turn, &replacement)
         .await
+        .expect("replacement is installed")
         .0;
-    let reachable = pending.iter().any(|item| {
-        matches!(item, TurnInput::InterAgentCommunication(mail)
-            if mail.author == communication.author
-                && mail.recipient == communication.recipient
-                && mail.content == communication.content)
-    });
+    let reserved = session.input_queue.loaded_mailbox_messages().await;
     submissions
         .send(Submission {
             id: "shutdown".to_string(),
@@ -14109,9 +14106,11 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
                 && item_recipient == &recipient
                 && matches!(content.as_slice(), [AgentMessageInputContent::InputText { text }] if text == &communication.content))
     });
+    assert!(pending.is_empty());
+    assert!(!recorded);
     assert!(
-        reachable || recorded,
-        "original terminal-error communication was lost (mailbox drained at lookup: {mailbox_was_drained}, unopened reservation empty: {reservation_input_was_empty})"
+        matches!(reserved.as_slice(), [mail] if **mail == communication && mail.terminal_error_wake),
+        "original terminal-error envelope was lost (mailbox drained at lookup: {mailbox_was_drained}, unopened reservation empty: {reservation_input_was_empty})"
     );
 }
 
@@ -14562,8 +14561,9 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
     }
     let pending = session
         .input_queue
-        .get_pending_input(&session.active_turn)
+        .take_for_sampling(&session.active_turn, &replacement)
         .await
+        .expect("replacement is installed")
         .0;
     assert!(
         pending.iter().any(|item| {
@@ -15143,6 +15143,13 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
     timeout(StdDuration::from_secs(/*secs*/ 5), finishing.cancelled())
         .await
         .expect("final recording completes before terminal delivery");
+    assert!(
+        session
+            .input_queue
+            .take_for_sampling(&session.active_turn, &turn_context)
+            .await
+            .is_err()
+    );
     // Merge-safety anchor: recording completion never substitutes for terminal retirement; both late client injection and replacement still wait on the retained task's done notification.
     let mut late_client = Box::pin(session.inject_client_response_items(
         vec![ResponseItem::CustomToolCallOutput {
@@ -15204,11 +15211,7 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
     assert!(session.active_turn.lock().await.is_none());
     assert!(session.input_queue.has_pending_mailbox_items().await);
     assert_eq!(
-        session
-            .input_queue
-            .get_pending_input(&session.active_turn)
-            .await
-            .0,
+        session.input_queue.drain_mailbox_input_items().await.0,
         vec![
             TurnInput::InterAgentCommunication(queued_mail.into()),
             TurnInput::InterAgentCommunication(late_notice.into()),
@@ -15217,7 +15220,7 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
     assert!(
         session
             .input_queue
-            .get_pending_input(&session.active_turn)
+            .drain_mailbox_input_items()
             .await
             .0
             .is_empty()
@@ -15722,6 +15725,91 @@ async fn set_total_token_usage(sess: &Session, total_token_usage: TokenUsage) {
 }
 
 #[tokio::test]
+async fn stale_sampler_cannot_take_mail_from_a_same_id_replacement() {
+    let (session, original, _rx) = make_session_and_context_with_rx().await;
+    start_regular_never_ending_task(&session, &original).await;
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    let mail = InterAgentCommunication::new(
+        AgentPath::root().join("worker").expect("worker path"),
+        AgentPath::root(),
+        Vec::new(),
+        "reserved".to_owned(),
+        /*trigger_turn*/ false,
+    );
+    let queue = &session.input_queue;
+    let active = &session.active_turn;
+    queue
+        .enqueue_mailbox_communication(mail.clone().into(), Default::default())
+        .await;
+    assert!(matches!(
+        queue.take_for_sampling(active, &original).await,
+        Err(err) if matches!(err.details(), CodexErrorDetails::TurnAborted)
+    ));
+
+    let replacement = session
+        .new_turn_with_default_settings(original.sub_id.clone(), NewTurnContextOptions::default())
+        .await
+        .expect("replacement context");
+    assert_eq!(replacement.sub_id, original.sub_id);
+    assert!(
+        session
+            .spawn_task(
+                Arc::clone(&replacement),
+                vec![TurnInput::UserInput {
+                    metadata: Default::default(),
+                    content: vec![UserInput::Text {
+                        text: "fresh opener".to_owned(),
+                        text_elements: Vec::new(),
+                    }],
+                    client_id: None,
+                }],
+                NeverEndingTask {
+                    kind: TaskKind::Regular,
+                    listen_to_cancellation_token: true,
+                },
+            )
+            .await
+    );
+    // Neither acceptance by the old task nor its independent steer can transfer the prefix.
+    queue.accept_start_opener(active, &original).await;
+    queue.claim_start_mail(active, &replacement).await;
+    assert!(
+        queue
+            .claim_start_mail_for_steer(active, &original)
+            .await
+            .is_empty()
+    );
+    queue.accept_start_opener(active, &replacement).await;
+    queue.claim_start_mail(active, &original).await;
+    assert!(queue.has_pending_mailbox_items().await);
+
+    let later = InterAgentCommunication {
+        content: "later".to_owned(),
+        ..mail.clone()
+    };
+    queue
+        .enqueue_mailbox_communication(later.clone().into(), Default::default())
+        .await;
+    queue.claim_start_mail(active, &replacement).await;
+    assert!(matches!(
+        queue.take_for_sampling(active, &original).await,
+        Err(err) if matches!(err.details(), CodexErrorDetails::TurnAborted)
+    ));
+    assert_eq!(
+        queue
+            .take_for_sampling(active, &replacement)
+            .await
+            .expect("replacement owns both inputs")
+            .0,
+        vec![
+            TurnInput::InterAgentCommunication(mail.into()),
+            TurnInput::InterAgentCommunication(later.into()),
+        ]
+    );
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+}
+
+#[tokio::test]
 async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
     let (sess, tc, _rx) = make_session_and_context_with_rx().await;
     let communication = InterAgentCommunication::new(
@@ -15754,8 +15842,9 @@ async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
     );
     assert_eq!(
         sess.input_queue
-            .get_pending_input(&sess.active_turn)
+            .take_for_sampling(&sess.active_turn, &tc)
             .await
+            .expect("installed sampling task")
             .0,
         Vec::new()
     );
@@ -15763,7 +15852,7 @@ async fn queue_only_mailbox_mail_waits_for_next_turn_after_answer_boundary() {
     sess.abort_all_tasks(TurnAbortReason::Replaced).await;
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue.drain_mailbox_input_items().await.0,
         vec![TurnInput::InterAgentCommunication(communication.into())],
     );
 }
@@ -15863,7 +15952,11 @@ async fn active_turn_keeps_first_root_when_mail_coalesces(inherited_root: Option
     }
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue
+            .take_for_sampling(&sess.active_turn, &tc)
+            .await
+            .expect("installed sampling task")
+            .0,
         vec![
             TurnInput::InterAgentCommunication(first.into()),
             TurnInput::InterAgentCommunication(second.into()),
@@ -15916,7 +16009,11 @@ async fn steered_input_reopens_mailbox_delivery_for_current_turn() {
     assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue
+            .take_for_sampling(&sess.active_turn, &tc)
+            .await
+            .expect("installed sampling task")
+            .0,
         vec![
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
@@ -15976,7 +16073,11 @@ async fn stale_defer_mailbox_delivery_does_not_override_steered_input() {
         .await;
 
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue
+            .take_for_sampling(&sess.active_turn, &tc)
+            .await
+            .expect("installed sampling task")
+            .0,
         vec![
             TurnInput::UserInput {
                 metadata: crate::session::UserInputMetadata {
@@ -16048,7 +16149,11 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
     assert!(output.needs_follow_up);
     assert!(output.tool_future.is_some());
     assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
+        sess.input_queue
+            .take_for_sampling(&sess.active_turn, &tc)
+            .await
+            .expect("installed sampling task")
+            .0,
         vec![TurnInput::InterAgentCommunication(communication.into())],
     );
 }

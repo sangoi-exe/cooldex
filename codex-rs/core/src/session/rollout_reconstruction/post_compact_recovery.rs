@@ -170,21 +170,22 @@ pub(crate) fn identity_from_compaction(
     if marker.boundary_item_id != boundary_item_id {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     }
-    if let Some(first_live) = &marker.first_live_item_id {
+    let live_start_item_id = if let Some(first_live) = &marker.first_live_item_id {
         if marker.after_replacement || first_live.is_empty() {
             return Err(PostCompactRecoveryFailureClass::MalformedMarker);
         }
-        crate::compact::undispatched_input_index(
-            replacement_history.iter().map(|entry| &entry.item),
-            first_live,
+        Some(
+            crate::compact::live_start_item_id(replacement_history, first_live)
+                .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?,
         )
-        .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
-    }
+    } else {
+        None
+    };
 
     Ok(PostCompactRecoveryIdentity {
         compaction_window_id: compaction_window_id.to_string(),
         boundary_item_id,
-        first_live_item_id: marker.first_live_item_id.clone(),
+        live_start_item_id,
         after_replacement: marker.after_replacement,
     })
 }

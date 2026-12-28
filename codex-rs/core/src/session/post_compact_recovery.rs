@@ -220,13 +220,13 @@ pub(super) fn insert_post_compact_recovery_packet(
         ToolItemKind::Output => true,
         ToolItemKind::Call | ToolItemKind::UnsupportedCall | ToolItemKind::NonTool => false,
     };
-    if identity.after_replacement && identity.first_live_item_id.is_some() {
+    if identity.after_replacement && identity.live_start_item_id.is_some() {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     }
     // A live injection can itself contain a checkpoint-shaped response item.
     // Only the historical prefix can identify what the operation summarized.
     let live_start = identity
-        .first_live_item_id
+        .live_start_item_id
         .as_ref()
         .map(|id| crate::compact::undispatched_input_index(installed.iter(), id))
         .transpose()
@@ -284,7 +284,7 @@ pub(super) fn insert_post_compact_recovery_packet(
     Ok(())
 }
 
-pub(super) fn is_checkpoint(item: &ResponseItem) -> bool {
+pub(crate) fn is_checkpoint(item: &ResponseItem) -> bool {
     match item {
         ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
         ResponseItem::Message {

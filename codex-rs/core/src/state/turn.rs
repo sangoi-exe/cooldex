@@ -114,6 +114,16 @@ impl ActiveTurn {
         }
     }
 
+    // Merge-safety anchor: recovery can reuse a turn ID, but not the installed execution.
+    pub(crate) fn installed_state_for(
+        &self,
+        context: &Arc<TurnContext>,
+    ) -> Option<&Arc<Mutex<TurnState>>> {
+        self.installed_task()
+            .filter(|task| Arc::ptr_eq(&task.turn_context, context))
+            .map(|_| &self.turn_state)
+    }
+
     pub(crate) fn installed_task_mut(&mut self) -> Option<&mut RunningTask> {
         match &mut self.phase {
             TurnPhase::Installed(task) => Some(task),

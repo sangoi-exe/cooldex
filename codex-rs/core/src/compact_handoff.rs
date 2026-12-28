@@ -8,11 +8,13 @@ use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::compact::CompactionProgress;
 use crate::compact::validate_compaction_request;
+use crate::context::BaseInstructionsFragment;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use codex_async_utils::OrCancelExt;
 use codex_history::HandoffPreparation;
+use codex_history::ResponseItemEnvelope;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
@@ -58,10 +60,27 @@ impl PreCompactHandoffSettings {
     }
 }
 
+/// The marker identifies the actual contribution; synthesis also excludes any calls it depends on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UndispatchedBoundary {
+    first_id: ResponseItemId,
+    start_id: ResponseItemId,
+}
+
+impl UndispatchedBoundary {
+    pub(crate) fn new(
+        items: &[ResponseItemEnvelope],
+        first_id: ResponseItemId,
+    ) -> CodexResult<Self> {
+        let start_id = crate::compact::live_start_item_id(items, &first_id)?;
+        Ok(Self { first_id, start_id })
+    }
+}
+
 /// The exact model-visible source captured after the compaction hook accepts an operation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreCompactHandoffInputSnapshot {
-    pub(crate) undispatched_input_id: Option<ResponseItemId>,
+    pub(crate) undispatched: Option<UndispatchedBoundary>,
     input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
 }
@@ -71,7 +90,7 @@ impl PreCompactHandoffInputSnapshot {
         Self {
             input,
             base_instructions,
-            undispatched_input_id: None,
+            undispatched: None,
         }
     }
 }
@@ -79,7 +98,7 @@ impl PreCompactHandoffInputSnapshot {
 /// Immutable source evidence retained with one operation-local preparation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreCompactHandoffSource {
-    undispatched_input_id: Option<ResponseItemId>,
+    undispatched: Option<UndispatchedBoundary>,
     input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
     settings: PreCompactHandoffSettings,
@@ -96,32 +115,57 @@ impl PreCompactHandoffSource {
     ) -> Self {
         Self {
             input: snapshot.input,
-            undispatched_input_id: snapshot.undispatched_input_id,
+            undispatched: snapshot.undispatched,
             base_instructions: snapshot.base_instructions,
             settings,
         }
     }
 
-    pub(crate) async fn is_current_for(&self, sess: &Session) -> CodexResult<bool> {
+    /// Only appended native goal updates can extend the frozen source. None rejects the installation.
+    pub(crate) async fn current_late_goal_ids(
+        &self,
+        sess: &Session,
+    ) -> CodexResult<Option<Vec<ResponseItemId>>> {
         let current = sess
             .snapshot_pre_compact_handoff_input(&self.settings)
             .await?;
-        // The captured source, including existing goals, must remain an unchanged prefix; only native host-annotated goal updates may have been appended meanwhile.
-        Ok(self.undispatched_input_id == current.undispatched_input_id
-            && self.base_instructions == current.base_instructions
-            && current.input.starts_with(&self.input)
-            && current.input[self.input.len()..]
-                .iter()
-                .all(|item| crate::context::UserGoalUpdate::message_text(item).is_some()))
+        if self.undispatched != current.undispatched
+            || self.base_instructions != current.base_instructions
+        {
+            return Ok(None);
+        }
+        let Some(extension) = current.input.strip_prefix(self.input.as_slice()) else {
+            return Ok(None);
+        };
+        Ok(extension
+            .iter()
+            .map(|item| {
+                crate::context::UserGoalUpdate::message_text(item)?;
+                item.id().cloned()
+            })
+            .collect())
     }
 
     fn synthesis_prompt(&self) -> CodexResult<Prompt> {
         // Merge-safety anchor: compare the entire admitted source, but synthesize only the recovered prefix.
-        let mut input = if let Some(id) = &self.undispatched_input_id {
-            let end = crate::compact::undispatched_input_index(self.input.iter(), id)?;
+        let mut input = if let Some(boundary) = &self.undispatched {
+            let end =
+                crate::compact::undispatched_input_index(self.input.iter(), &boundary.start_id)?;
             self.input[..end].to_vec()
         } else {
             self.input.clone()
+        };
+        // A declaration excluded with the live suffix cannot supply instructions to the maintenance request.
+        let base_instructions = if input
+            .iter()
+            .any(|item| BaseInstructionsFragment::text_from_item(item).is_some())
+        {
+            BaseInstructions {
+                text: String::new(),
+                provenance: None,
+            }
+        } else {
+            self.base_instructions.clone()
         };
         input.push(ResponseItem::Message {
             encrypted_content: None,
@@ -138,7 +182,7 @@ impl PreCompactHandoffSource {
             input,
             tools: Arc::default(),
             parallel_tool_calls: false,
-            base_instructions: self.base_instructions.clone(),
+            base_instructions,
             output_schema: None,
             output_schema_strict: true,
             max_output_tokens: None,
@@ -191,7 +235,10 @@ pub(crate) struct PreparedPreCompactHandoff {
 
 impl PreparedPreCompactHandoff {
     pub(crate) fn undispatched_input_id(&self) -> Option<&ResponseItemId> {
-        self.source.undispatched_input_id.as_ref()
+        self.source
+            .undispatched
+            .as_ref()
+            .map(|boundary| &boundary.first_id)
     }
 
     pub(crate) fn source(&self) -> &PreCompactHandoffSource {

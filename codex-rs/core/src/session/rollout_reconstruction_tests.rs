@@ -654,7 +654,7 @@ async fn record_initial_history_restores_pending_post_compact_recovery() {
         &PostCompactRecoveryIdentity {
             compaction_window_id,
             boundary_item_id: boundary_item_id.to_string(),
-            first_live_item_id: None,
+            live_start_item_id: None,
             after_replacement: false,
         }
     );
@@ -1317,6 +1317,133 @@ async fn reconstruct_history_rollback_skips_non_user_turns_for_history_and_metad
         serde_json::to_value(Some(first_context_item))
             .expect("serialize expected reference context item")
     );
+}
+
+#[tokio::test]
+async fn fork_rollback_projects_only_filtered_mail_effects() {
+    let (session, turn) = make_session_and_context().await;
+    let started = |id: &str| {
+        RolloutItem::EventMsg(EventMsg::TurnStarted(
+            codex_protocol::protocol::TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: id.into(),
+                root_turn_id: None,
+                trace_id: None,
+                started_at: None,
+                model_context_window: None,
+                collaboration_mode_kind: ModeKind::Default,
+            },
+        ))
+    };
+    let rollback = RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+        num_turns: 1,
+    }));
+    let mut checkpoint: CompactedItem = serde_json::from_value(json!({"message":"base"})).unwrap();
+    let predecessor = Uuid::now_v7().to_string();
+    checkpoint.window_number = Some(1);
+    checkpoint.first_window_id = Some(predecessor.clone());
+    checkpoint.previous_window_id = Some(predecessor);
+    checkpoint.window_id = Some(Uuid::now_v7().to_string());
+    checkpoint.replacement_history = Some(annotated(vec![user_message("kept checkpoint")]));
+    let mut items = vec![
+        RolloutItem::Compacted(Box::new(checkpoint)),
+        RolloutItem::WorldState(WorldStateItem::full(object!({"environment": "kept"}))),
+        RolloutItem::TurnContext(turn.to_turn_context_item()),
+        started("ordinary"),
+        RolloutItem::ResponseItem(user_message("ordinary").into()),
+        started("mail"),
+        RolloutItem::WorldState(WorldStateItem::patch(object!({"environment":"discarded"}))),
+        RolloutItem::ResponseItem(user_message("same segment, earlier input").into()),
+        RolloutItem::ResponseItem(
+            user_message("<environment_context><cwd>discarded</cwd></environment_context>").into(),
+        ),
+        RolloutItem::InterAgentCommunication(InterAgentCommunication::new(
+            AgentPath::root().join("worker").unwrap(),
+            AgentPath::root(),
+            Vec::new(),
+            "discarded mail".into(),
+            true,
+        )),
+        RolloutItem::ResponseItem(assistant_message("discarded answer").into()),
+        rollback.clone(),
+        started("later"),
+        RolloutItem::ResponseItem(user_message("surviving input").into()),
+    ];
+    for nested in [false, true] {
+        if nested {
+            // An unnumbered replacement cannot bound the reverse scan. Its segment
+            // must not become the child's active replacement when the marker goes.
+            let mut discarded_checkpoint: CompactedItem =
+                serde_json::from_value(json!({"message": "discarded replacement"})).unwrap();
+            discarded_checkpoint.replacement_history =
+                Some(annotated(vec![user_message("discarded replacement")]));
+            items.insert(
+                items.len() - 3,
+                RolloutItem::Compacted(Box::new(discarded_checkpoint)),
+            );
+            items.insert(items.len() - 2, rollback.clone());
+        }
+        let source = session
+            .reconstruct_history_from_rollout(&turn, &items)
+            .await;
+        let mut discarded = HashSet::new();
+        rollout_reconstruction::fork_recovery(&mut items, false, &mut discarded).unwrap();
+        let projected = items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !discarded.contains(index))
+            .map(|(_, item)| item.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            projected
+                .iter()
+                .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))))
+                .count(),
+            usize::from(nested)
+        );
+        assert_eq!(
+            projected
+                .iter()
+                .filter(|item| matches!(item, RolloutItem::Compacted(_)))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            &projected[..3],
+            [
+                RolloutItem::Compacted(_),
+                RolloutItem::WorldState(_),
+                RolloutItem::TurnContext(_)
+            ]
+        ));
+        let child = session
+            .reconstruct_history_from_rollout(&turn, &projected)
+            .await;
+        assert_eq!(
+            child
+                .history
+                .iter()
+                .map(|entry| &entry.item)
+                .collect::<Vec<_>>(),
+            source
+                .history
+                .iter()
+                .map(|entry| &entry.item)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(child.world_state_baseline, source.world_state_baseline);
+        assert_eq!(
+            child.history.last().unwrap().item,
+            user_message("surviving input")
+        );
+        assert_eq!(
+            child
+                .history
+                .iter()
+                .any(|entry| entry.item == user_message("same segment, earlier input")),
+            !nested
+        );
+    }
 }
 
 #[tokio::test]

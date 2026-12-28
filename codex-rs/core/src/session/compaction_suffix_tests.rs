@@ -15,14 +15,14 @@ fn repeated_provider_id_preserves_each_native_exec_across_rollover() {
 
     let call = |id: &str| -> ResponseItem {
         serde_json::from_value(json!({
-            "type":"custom_tool_call", "id":id, "call_id":"reused","name":"exec",
+            "type":"custom_tool_call", "id":id, "call_id":"reused ","name":"exec",
             "input":format!("await {id}()")
         }))
         .unwrap()
     };
     let output = |id: &str| {
         ResponseItemEnvelope::new(serde_json::from_value(json!({
-        "type":"custom_tool_call_output", "id":id, "call_id":"reused", "name":"exec","output":id
+        "type":"custom_tool_call_output", "id":id, "call_id":"reused ", "name":"exec","output":id
     })).unwrap())
     };
     let mut history = ContextManager::new();
@@ -45,8 +45,17 @@ fn repeated_provider_id_preserves_each_native_exec_across_rollover() {
     }
     pending.reverse();
     let baseline = history.annotated_items().to_vec();
+    let mut other = call("other");
+    let ResponseItem::CustomToolCall { namespace, .. } = &mut other else {
+        unreachable!()
+    };
+    *namespace = Some("other".into());
+    let raw = [ResponseItemEnvelope::new(other), output("raw")];
+    assert!(pending_exec_origins(raw.iter()).is_empty());
+    let needed = pending_exec_origins(raw.iter().chain(&pending));
+    assert_eq!(needed.len(), 2);
     assert_eq!(
-        pending_exec_pairs(&[], &baseline, pending_exec_origins(pending.iter())).unwrap(),
+        pending_exec_pairs(&[], &baseline, needed).unwrap(),
         baseline
     );
     for (index, notification) in pending.iter().enumerate() {
@@ -87,6 +96,23 @@ fn repeated_provider_id_preserves_each_native_exec_across_rollover() {
     let orphan = output("unknown");
     let unresolved = pending_exec_origins(std::iter::once(&orphan));
     assert!(pending_exec_pairs(&[], &[], unresolved).is_err());
+}
+
+#[test]
+fn both_replacements_refresh_only_runtime_project_instructions() {
+    let project = ContextualUserFragment::into(UserInstructions {
+        directory: Some("/project".into()),
+        text: "project guidance".into(),
+    });
+    let mut injected = project.clone();
+    injected.set_id(Some(ResponseItemId::new("injected")));
+    let client = ResponseItemEnvelope::new(injected);
+    let history = [client.clone(), world_state_entry(project)];
+    for rebuilt_model_context in [false, true] {
+        let mut replacement = Vec::new();
+        append_live_suffix(&mut replacement, &history, 0, rebuilt_model_context);
+        assert_eq!(replacement.as_slice(), std::slice::from_ref(&client));
+    }
 }
 
 #[test]

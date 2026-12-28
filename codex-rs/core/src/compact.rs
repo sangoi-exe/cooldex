@@ -70,17 +70,33 @@ pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 
-// Merge-safety anchor: only the prefix before the first undispatched message may be summarized.
+// Merge-safety anchor: close the prefix over tool occurrences while their native source metadata is still available.
+pub(crate) fn compaction_cut(
+    items: &[ResponseItemEnvelope],
+    first_id: &ResponseItemId,
+) -> CodexResult<usize> {
+    let index = undispatched_input_index(items.iter().map(|entry| &entry.item), first_id)?;
+    Ok(crate::tool_batch::dependency_safe_cut(items, index))
+}
+
+/// Normalization and recovery can move the cut. Carry its stable item ID, not a raw offset.
+pub(crate) fn live_start_item_id(
+    items: &[ResponseItemEnvelope],
+    first_id: &ResponseItemId,
+) -> CodexResult<ResponseItemId> {
+    let start = compaction_cut(items, first_id)?;
+    items[start].id().cloned().ok_or_else(|| {
+        CodexErr::Fatal("undispatched input dependency has no stable item ID".into())
+    })
+}
+
 pub(crate) fn undispatched_input_index<'a>(
-    items: impl Iterator<Item = &'a ResponseItem> + Clone,
+    items: impl Iterator<Item = &'a ResponseItem>,
     id: &ResponseItemId,
 ) -> CodexResult<usize> {
-    let mut matches = items
-        .clone()
-        .enumerate()
-        .filter(|(_, item)| item.id() == Some(id));
+    let mut matches = items.enumerate().filter(|(_, item)| item.id() == Some(id));
     match (matches.next(), matches.next()) {
-        (Some((index, _)), None) => Ok(crate::tool_batch::dependency_safe_cut(items, index)),
+        (Some((index, _)), None) => Ok(index),
         _ => Err(CodexErr::Fatal(
             "undispatched input has no unique compaction boundary".into(),
         )),

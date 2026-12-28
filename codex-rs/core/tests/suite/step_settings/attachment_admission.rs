@@ -17,6 +17,8 @@ use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 
+#[path = "attachment_injection.rs"]
+mod injection;
 #[path = "attachment_lite.rs"]
 mod lite;
 #[path = "attachment_resume.rs"]
@@ -351,6 +353,12 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
                 serde_json::from_value(json!({
                     "type":"custom_tool_call_output", "name":"exec", "call_id":"injected", "output":"injected reply"
                 }))?,
+                serde_json::from_value(json!({
+                    "type":"custom_tool_call", "namespace":"other", "name":"exec", "call_id":"other-exec", "input":"text(42)"
+                }))?,
+                serde_json::from_value(json!({
+                    "type":"custom_tool_call_output", "name":"exec", "call_id":"other-exec", "output":"namespaced reply"
+                }))?,
             ]).await?;
         }
         steer_text(thread, &paused.turn_id).await?;
@@ -391,6 +399,10 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         assert!(!request.body_contains_text(ANSWER));
         assert!(!request.body_contains_text("before-photo"));
         assert!(!request.body_contains_text("injected reply"));
+        assert!(!request.body_contains_text("namespaced reply"));
+        for id in ["injected", "other-exec"] {
+            assert!(!request.input().iter().any(|item| item["call_id"] == id));
+        }
     }
     assert_eq!(receiving.body_json()["model"], MODEL_A);
     let note = assert_photo_after_note(
@@ -419,17 +431,40 @@ async fn skipped_photo_survives_compaction_before_first_dispatch(rollover: Rollo
         json!([ANSWER])
     );
     if rollover == Rollover::Local {
-        let injected: Vec<_> = input
-            .iter()
-            .filter(|item| item["call_id"] == "injected")
-            .collect();
-        let [call, result] = injected.as_slice() else {
-            panic!("expected a single injected pair")
-        };
-        assert_eq!(call["type"], "custom_tool_call");
-        assert_eq!(call["input"], "text(23)");
-        assert_eq!(result["type"], "custom_tool_call_output");
-        assert_eq!(result["output"], "injected reply");
+        thread.flush_rollout().await?;
+        let history = thread.load_history(/*include_archived*/ false).await?;
+        for (id, namespace, source, reply) in [
+            ("injected", None, "text(23)", "injected reply"),
+            ("other-exec", Some("other"), "text(42)", "namespaced reply"),
+        ] {
+            let injected: Vec<_> = input.iter().filter(|item| item["call_id"] == id).collect();
+            let [call, result] = injected.as_slice() else {
+                panic!("expected one injected pair for {id}")
+            };
+            assert_eq!(call["type"], "custom_tool_call");
+            assert_eq!(call["name"], "exec");
+            assert_eq!(call["namespace"].as_str(), namespace);
+            assert_eq!(call["input"], source);
+            assert_eq!(result["type"], "custom_tool_call_output");
+            assert_eq!(result["output"], reply);
+            // An executed call would record a generated result in addition to the supplied reply.
+            let outputs: Vec<_> = history
+                .items
+                .iter()
+                .filter_map(|item| {
+                    let RolloutItem::ResponseItem(entry) = item else {
+                        return None;
+                    };
+                    match &entry.item {
+                        ResponseItem::CustomToolCallOutput {
+                            call_id, output, ..
+                        } if call_id == id => Some(output.text_content()),
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert_eq!(outputs, [Some(reply)]);
+        }
     }
     let boundary = input[..note].last().expect("boundary before note");
     assert_eq!(boundary["role"], "developer");

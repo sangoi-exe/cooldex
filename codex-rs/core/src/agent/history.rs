@@ -197,6 +197,7 @@ fn invalid_fork_recovery(failure: PostCompactRecoveryFailureClass) -> CodexErr {
 fn filter_forked_replacements(
     items: &mut Vec<RolloutItem>,
     source: Option<ForkRecovery>,
+    discarded: &HashSet<usize>,
     retain: impl Fn(&mut ResponseItemEnvelope) -> bool,
 ) -> CodexResult<()> {
     let malformed = || invalid_fork_recovery(PostCompactRecoveryFailureClass::MalformedMarker);
@@ -235,33 +236,48 @@ fn filter_forked_replacements(
         }
 
         let terminal = history.last().ok_or_else(malformed)?;
-        marker.boundary_item_id = terminal.id().ok_or_else(malformed)?.to_string();
+        let terminal_kind = classify_tool_item(&terminal.item);
+        let terminal_id = terminal.id().ok_or_else(malformed)?;
+        if marker.boundary_item_id != terminal_id.as_str()
+            && matches!(terminal_kind, ToolItemKind::UnsupportedOutput)
+        {
+            return Err(invalid_fork_recovery(
+                PostCompactRecoveryFailureClass::BoundaryMismatch,
+            ));
+        }
+        marker.boundary_item_id = terminal_id.to_string();
         if let Some(start) = live_start {
             marker.first_live_item_id = history
                 .get(start)
                 .map(|entry| entry.id().cloned().ok_or_else(malformed))
                 .transpose()?;
             marker.after_replacement = marker.first_live_item_id.is_none()
-                && matches!(classify_tool_item(&terminal.item), ToolItemKind::Output);
+                && matches!(terminal_kind, ToolItemKind::Output)
+                && !history
+                    .iter()
+                    .any(|entry| crate::session::is_checkpoint(&entry.item));
         }
         let identity = identity_from_compaction(record).map_err(invalid_fork_recovery)?;
         projected_boundary = Some(identity.boundary_item_id);
     }
 
-    if let (Some(source), Some(boundary)) = (source, projected_boundary) {
-        // A filtered parent turn can cease to count for rollback. Never let that resurrect its discarded proof.
-        let mut applications = source.application_indices.into_iter().peekable();
+    if !discarded.is_empty() || projected_boundary.is_some() {
+        let projection = source.zip(projected_boundary);
         let mut position = 0;
         items.retain_mut(|item| {
             let index = position;
             position += 1;
-            if index > source.checkpoint_index
+            if discarded.contains(&index) {
+                return false;
+            }
+            if let Some((source, boundary)) = &projection
+                && index > source.checkpoint_index
                 && let RolloutItem::PostCompactRecoveryApplied(applied) = item
             {
-                if applications.next_if_eq(&index).is_none() {
+                if source.application_indices.binary_search(&index).is_err() {
                     return false;
                 }
-                applied.boundary_item_id.clone_from(&boundary);
+                applied.boundary_item_id.clone_from(boundary);
             }
             true
         });
@@ -402,7 +418,13 @@ pub(super) async fn prepare_forked_history(
         && config.multi_agent_v2.preserve_fork_prefix
         && preserve_context_baselines;
     // The synthetic interrupted boundary belongs to the child, not to the parent's proof.
-    let source_recovery = fork_recovery(&forked_rollout_items).map_err(invalid_fork_recovery)?;
+    let mut discarded = HashSet::new();
+    let source_recovery = fork_recovery(
+        &mut forked_rollout_items,
+        preserve_fork_prefix,
+        &mut discarded,
+    )
+    .map_err(invalid_fork_recovery)?;
     if preserve_fork_prefix {
         let InitialHistory::Forked(items) = fork_history_from_snapshot(
             ForkSnapshot::Interrupted,
@@ -496,6 +518,7 @@ pub(super) async fn prepare_forked_history(
     filter_forked_replacements(
         &mut forked_rollout_items,
         source_recovery,
+        &discarded,
         &retain_forked_item,
     )?;
     forked_rollout_items.retain_mut(|item| {

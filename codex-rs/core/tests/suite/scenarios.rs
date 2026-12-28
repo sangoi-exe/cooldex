@@ -4313,6 +4313,157 @@ async fn async_compaction_rechecks_pending_input(
     Ok(())
 }
 
+// Merge-safety anchor: a goal accepted during adoption stays live through its immediate foreground fallback, even without a handoff note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_goal_clear_survives_over_budget_adoption_without_a_note() -> Result<()> {
+    use codex_core::context::UserGoalUpdate;
+
+    skip_if_no_network!(Ok(()));
+    let (release, gate) = oneshot::channel();
+    let checkpoint = "A".repeat(36_000);
+    let immediate = |events| vec![compaction_chunk(None, events)];
+    let (streaming, _completions) = start_streaming_sse_server(vec![
+        immediate(vec![
+            ev_assistant_message("seed", "seed"),
+            ev_completed_with_tokens("seed", 2_000),
+        ]),
+        immediate(vec![
+            compaction_output(&checkpoint),
+            ev_completed("background"),
+        ]),
+        vec![compaction_chunk(
+            Some(gate),
+            vec![ev_completed("adoption-handoff")],
+        )],
+        immediate(vec![ev_completed("fallback-handoff")]),
+        immediate(vec![compaction_output("SYNC"), ev_completed("foreground")]),
+        immediate(vec![
+            ev_assistant_message("answer", "Finished."),
+            ev_completed_with_tokens("answer", 100),
+        ]),
+    ])
+    .await;
+    let (_config_server, test) =
+        async_compaction_test(test_codex(), streaming.uri(), vec![], |config| {
+            config.async_compaction_threshold_percent = 1;
+            config.model_auto_compact_token_limit = Some(30_000);
+        })
+        .await?;
+    test.codex.ensure_rollout_materialized().await;
+    test.codex
+        .record_user_goal_update(UserGoalUpdate::Set {
+            objective: Some("captured launch objective".into()),
+            status: None,
+        })
+        .await?;
+    test.submit_text_turn("first").await?;
+    test.codex.wait_for_background_compaction_for_test().await;
+    // The incoming prompt fits beside the seed, but not beside the adopted checkpoint.
+    let follow_up = "word".repeat(27_999);
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![text(&follow_up)]))
+        .await?;
+    tokio::time::timeout(Duration::from_secs(20), streaming.wait_for_request_count(3)).await?;
+    test.codex
+        .record_user_goal_update(UserGoalUpdate::Clear)
+        .await?;
+    release.send(()).expect("release first handoff");
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    test.codex.wait_for_background_compaction_for_test().await;
+    let requests = streaming
+        .requests()
+        .await
+        .iter()
+        .map(|body| serde_json::from_slice::<serde_json::Value>(body))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(requests.len(), 6);
+    assert!(
+        requests[2]["input"]
+            .to_string()
+            .contains("captured launch objective")
+    );
+    for request in &requests[2..4] {
+        let metadata: serde_json::Value = serde_json::from_str(
+            request["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("handoff metadata"),
+        )?;
+        assert_eq!(metadata["request_kind"], "pre_compact_handoff");
+    }
+    for request in &requests[3..5] {
+        let input = &request["input"];
+        assert!(
+            input
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["encrypted_content"] == checkpoint)
+        );
+        assert!(!input.to_string().contains("User cleared the goal."));
+    }
+    let input = requests[5]["input"]
+        .as_array()
+        .expect("ordinary continuation");
+    let summary = input
+        .iter()
+        .position(|item| item["encrypted_content"] == "SYNC")
+        .unwrap();
+    let boundary = input
+        .iter()
+        .position(|item| item.to_string().contains("<post_compact_recovery>"))
+        .unwrap();
+    let clear_index = input
+        .iter()
+        .position(|item| item.to_string().contains("User cleared the goal."))
+        .unwrap();
+    assert_eq!(
+        requests[5]["input"]
+            .to_string()
+            .matches("User cleared the goal.")
+            .count(),
+        1
+    );
+    assert_eq!(input[clear_index]["role"], "user");
+    assert!(summary < boundary && boundary < clear_index);
+    assert!(
+        input[clear_index + 1..]
+            .iter()
+            .any(|item| item.to_string().contains(&follow_up))
+    );
+
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let clear = history.items.iter().find_map(|item| {
+        let RolloutItem::ResponseItem(entry) = item else { return None };
+        let ResponseItem::Message { content, .. } = &entry.item else { return None };
+        matches!(content.as_slice(), [ContentItem::InputText {text}] if text.contains("User cleared the goal.")).then_some(&entry.item)
+    }).expect("original accepted clear");
+    assert!(clear.id().is_some());
+    let checkpoints = history
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::Compacted(checkpoint) => Some(checkpoint),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(checkpoints.len(), 2);
+    for checkpoint in checkpoints {
+        let marker = checkpoint.post_compact_recovery.as_ref().unwrap();
+        assert_eq!(
+            marker.handoff_preparation,
+            codex_history::HandoffPreparation::EmptyOutput
+        );
+        assert_eq!(marker.first_live_item_id.as_ref(), clear.id());
+        let replacement = checkpoint.replacement_history.as_ref().unwrap();
+        assert_eq!(&replacement.last().unwrap().item, clear);
+    }
+    Ok(())
+}
+
 #[derive(PartialEq)]
 enum PendingCompactionOutcome {
     Absent,

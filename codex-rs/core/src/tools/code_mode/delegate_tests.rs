@@ -360,8 +360,9 @@ async fn cancelled_callbacks_preserve_sibling_and_independent_notifications() {
     }
     let (pending, _) = session
         .input_queue
-        .get_pending_input(&session.active_turn)
-        .await;
+        .take_for_sampling(&session.active_turn, &delegate.step_context.turn)
+        .await
+        .expect("installed receiver");
     assert_eq!(pending.len(), 2);
     for (input, expected) in pending.iter().zip(["sibling", "other"]) {
         assert!(matches!(input, TurnInput::ResponseItem(envelope)

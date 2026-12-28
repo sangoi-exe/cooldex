@@ -142,7 +142,7 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let mut input = vec![
@@ -488,7 +488,7 @@ fn checkpoint_keeps_delayed_notification_with_its_completed_call() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: WINDOW_ID.into(),
         boundary_item_id: BOUNDARY_ID.into(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, None).unwrap();
@@ -649,7 +649,7 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: WINDOW_ID.to_string(),
         boundary_item_id: BOUNDARY_ID.to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let standalone_output = ResponseItem::FunctionCallOutput {
@@ -713,7 +713,7 @@ fn marked_compaction_without_application_is_pending() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
-                first_live_item_id: None,
+                live_start_item_id: None,
                 after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
@@ -734,7 +734,7 @@ fn saved_handoff_is_pending_without_constructing_a_packet() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: WINDOW_ID.to_string(),
                 boundary_item_id: BOUNDARY_ID.to_string(),
-                first_live_item_id: None,
+                live_start_item_id: None,
                 after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared {
@@ -840,7 +840,7 @@ fn latest_compaction_owns_recovery_after_multiple_windows() {
             PostCompactRecoveryIdentity {
                 compaction_window_id: OTHER_WINDOW_ID.to_string(),
                 boundary_item_id: latest_boundary_id.to_string(),
-                first_live_item_id: None,
+                live_start_item_id: None,
                 after_replacement: false,
             },
             PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },

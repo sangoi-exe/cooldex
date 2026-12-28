@@ -1,12 +1,15 @@
 use crate::agent::api::AgentControl;
 use crate::agent_communication::PENDING_MAILBOX_MESSAGES;
 use crate::hook_runtime::HookRuntimeOutcome;
+use crate::session::turn_context::TurnContext;
 use crate::state::ActiveTurn;
 use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
 use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::turn_input::TurnStartOptions;
@@ -284,6 +287,16 @@ impl InputQueue {
                 .is_some_and(|(_, _, updates)| *updates.borrow())
     }
 
+    #[cfg(test)]
+    pub(super) async fn loaded_mailbox_messages(&self) -> Vec<crate::PendingAgentMessage> {
+        self.mailbox_pending_mails
+            .lock()
+            .await
+            .iter()
+            .map(|mail| mail.communication.clone())
+            .collect()
+    }
+
     pub(crate) async fn has_loaded_terminal_error_mail(&self) -> bool {
         self.mailbox_pending_mails
             .lock()
@@ -369,12 +382,20 @@ impl InputQueue {
         }
     }
 
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "only the installed opener may change its reservation"
+    )]
     pub(super) async fn accept_start_opener(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
+        context: &Arc<TurnContext>,
     ) {
-        if let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await {
+        let active = active_turn.lock().await;
+        if let Some(state) = active
+            .as_ref()
+            .and_then(|turn| turn.installed_state_for(context))
+        {
             state.lock().await.accept_start_opener();
         }
     }
@@ -382,9 +403,9 @@ impl InputQueue {
     pub(super) async fn claim_start_mail(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
+        context: &Arc<TurnContext>,
     ) {
-        self.take_start_mail(active_turn, sub_id, /*dispatched_opener*/ true)
+        self.take_start_mail(active_turn, context, /*dispatched_opener*/ true)
             .await;
     }
 
@@ -393,9 +414,9 @@ impl InputQueue {
     pub(super) async fn claim_start_mail_for_steer(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
+        context: &Arc<TurnContext>,
     ) -> Vec<TurnInput> {
-        self.take_start_mail(active_turn, sub_id, /*dispatched_opener*/ false)
+        self.take_start_mail(active_turn, context, /*dispatched_opener*/ false)
             .await
     }
 
@@ -406,17 +427,17 @@ impl InputQueue {
     async fn take_start_mail(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-        sub_id: &str,
+        context: &Arc<TurnContext>,
         dispatched_opener: bool,
     ) -> Vec<TurnInput> {
         let active_turn = active_turn.lock().await;
-        let Some(turn) = active_turn.as_ref().filter(|turn| {
-            turn.installed_task()
-                .is_some_and(|task| task.turn_context.sub_id == sub_id)
-        }) else {
+        let Some(state) = active_turn
+            .as_ref()
+            .and_then(|turn| turn.installed_state_for(context))
+        else {
             return Vec::new();
         };
-        let mut state = turn.turn_state.lock().await;
+        let mut state = state.lock().await;
         let mut pending = self.mailbox_pending_mails.lock().await;
         let Some(count) = state.claim_start_mail(dispatched_opener) else {
             return Vec::new();
@@ -568,50 +589,33 @@ impl InputQueue {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub(crate) async fn get_pending_input(
+    pub(crate) async fn take_for_sampling(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
-    ) -> (Vec<TurnInput>, Option<HookRuntimeOutcome>) {
-        let (pending_input, accepts_mailbox_delivery, active_turn_metadata) = {
-            let active_turn = active_turn.lock().await;
-            match active_turn.as_ref() {
-                Some(turn) => {
-                    let active_turn_metadata = turn
-                        .task()
-                        .map(|task| Arc::clone(&task.turn_context.turn_metadata_state));
-                    let mut turn_state = turn.turn_state.lock().await;
-                    let accepts_mailbox_delivery =
-                        turn_state.accepts_mailbox_delivery_for_current_turn();
-                    if accepts_mailbox_delivery {
-                        turn_state.accept_mailbox_delivery_for_current_turn();
-                    }
-                    let pending_input = if turn_state.accepts_turn_input() {
-                        std::mem::take(&mut turn_state.pending_input)
-                    } else {
-                        TurnInputQueue::default()
-                    };
-                    (
-                        pending_input,
-                        accepts_mailbox_delivery,
-                        active_turn_metadata,
-                    )
-                }
-                None => (TurnInputQueue::default(), true, None),
-            }
-        };
-        if !accepts_mailbox_delivery {
-            return pending_input.into_batch();
+        context: &Arc<TurnContext>,
+    ) -> CodexResult<(Vec<TurnInput>, Option<HookRuntimeOutcome>)> {
+        let active = active_turn.lock().await;
+        let state = active
+            .as_ref()
+            .and_then(|turn| turn.installed_state_for(context))
+            .ok_or(CodexErr::TurnAborted)?;
+        let mut state = state.lock().await;
+        if !state.accepts_turn_input() {
+            return Ok((Vec::new(), None));
+        }
+        if !state.accepts_mailbox_delivery_for_current_turn() {
+            return Ok(std::mem::take(&mut state.pending_input).into_batch());
         }
         let (mailbox_items, start_options) = self.drain_mailbox_input_items().await;
-        if let Some(active_turn_metadata) = active_turn_metadata
-            && active_turn_metadata.root_turn_id().is_none()
-            && let Some(root_turn_id) = start_options.root_turn_id.as_ref()
+        state.accept_mailbox_delivery_for_current_turn();
+        if context.turn_metadata_state.root_turn_id().is_none()
+            && let Some(root_turn_id) = start_options.root_turn_id
         {
-            active_turn_metadata.set_root_turn_id(root_turn_id.clone());
+            context.turn_metadata_state.set_root_turn_id(root_turn_id);
         }
-        let (mut items, approved_prompt) = pending_input.into_batch();
+        let (mut items, approved_prompt) = std::mem::take(&mut state.pending_input).into_batch();
         items.extend(mailbox_items);
-        (items, approved_prompt)
+        Ok((items, approved_prompt))
     }
 
     #[expect(

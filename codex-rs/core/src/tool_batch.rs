@@ -56,10 +56,14 @@ fn call_keys(item: &ResponseItem) -> impl Iterator<Item = CallKey<'_>> {
         ClassifiedToolItem::Call(id) => Some(CallKey::Provider(id)),
         _ => None,
     };
-    let exec = crate::tools::code_mode::exec_call_id(item)
-        .zip(item.id())
-        .map(|(call_id, id)| CallKey::Exec(call_id, id));
+    let exec = native_call_key(item);
     provider.into_iter().chain(exec)
+}
+
+fn native_call_key(item: &ResponseItem) -> Option<CallKey<'_>> {
+    let call_id = crate::tools::code_mode::exec_call_id(item)?;
+    let id = item.id()?;
+    (!call_id.is_empty() && !id.is_empty()).then_some(CallKey::Exec(call_id, id))
 }
 
 fn output_key(envelope: &ResponseItemEnvelope) -> Option<CallKey<'_>> {
@@ -138,7 +142,9 @@ pub(crate) fn pending_exec_origins<'a>(
     let mut pending_calls = HashSet::new();
     let mut needed = Vec::new();
     for entry in items {
-        if crate::tools::code_mode::exec_call_id(&entry.item).is_some() {
+        // A raw custom pair can be self-contained in any namespace. Only a native
+        // call contributes the additional exact key for a sourced notification.
+        if matches!(entry.item, ResponseItem::CustomToolCall { .. }) {
             pending_calls.extend(call_keys(entry));
         }
         if let ResponseItem::CustomToolCallOutput {
@@ -173,16 +179,12 @@ pub(crate) fn pending_exec_pairs(
         return Ok(Vec::new());
     }
     let mut calls = HashMap::new();
-    let mut outputs = HashMap::new();
     for (index, entry) in history.iter().enumerate() {
         if crate::tools::code_mode::exec_call_id(&entry.item).is_some() {
             calls.extend(call_keys(entry).map(|key| (key, index)));
-        } else if let Some(key) = output_key(entry)
-            && let Some(&call) = calls.get(&key)
-        {
-            outputs.entry(call).or_insert(index);
         }
     }
+    let outputs: HashMap<_, _> = first_result_pairs(history).into_iter().collect();
     let present: HashSet<_> = retained
         .iter()
         .filter(|entry| crate::tools::code_mode::exec_call_id(&entry.item).is_some())
@@ -212,29 +214,45 @@ pub(crate) fn pending_exec_pairs(
         .collect())
 }
 
-/// A hook can intervene between parallel calls and the first live answer.
-/// Expand the cut across every overlapping first-result interval. A later
-/// notification does not pull an already closed yield back into live input.
-pub(crate) fn dependency_safe_cut<'a>(
-    items: impl Iterator<Item = &'a ResponseItem>,
-    mut cut: usize,
-) -> usize {
-    let mut open = HashMap::new();
+// Merge-safety anchor: provider IDs can overlap. A tagged notification for a
+// closed yield must never consume the next open call in provider order.
+fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {
+    let mut open: HashMap<ToolIdentity<'_>, BTreeSet<usize>> = HashMap::new();
+    let mut native = HashMap::new();
     let mut pairs = Vec::new();
-    for (index, item) in items.enumerate() {
-        match classified_identity(item) {
+    for (index, entry) in items.iter().enumerate() {
+        match classified_identity(&entry.item) {
             ClassifiedToolItem::Call(id) => {
-                open.insert(id, index);
+                open.entry(id).or_default().insert(index);
+                if let Some(key) = native_call_key(&entry.item) {
+                    native.insert(key, index);
+                }
             }
             ClassifiedToolItem::Output(id) => {
-                if let Some(start) = open.remove(&id) {
+                let Some(calls) = open.get_mut(&id) else {
+                    continue;
+                };
+                let start = match output_key(entry) {
+                    Some(key @ CallKey::Exec(..)) => native.remove(&key),
+                    Some(CallKey::Provider(_)) => calls.first().copied(),
+                    None => continue,
+                };
+                if let Some(start) = start
+                    && calls.remove(&start)
+                {
                     pairs.push((start, index));
                 }
             }
             _ => {}
         }
     }
-    for (start, end) in pairs.into_iter().rev() {
+    pairs
+}
+
+/// A hook can intervene between parallel calls and the first live answer.
+/// Expand the cut across every overlapping first-result interval in reverse end order.
+pub(crate) fn dependency_safe_cut(items: &[ResponseItemEnvelope], mut cut: usize) -> usize {
+    for (start, end) in first_result_pairs(items).into_iter().rev() {
         if end < cut {
             break;
         }
@@ -456,9 +474,91 @@ fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
 }
 
 fn identity(call_id: &str, kind: PairKind) -> Option<ToolIdentity<'_>> {
-    let call_id = call_id.trim();
     if call_id.is_empty() {
         return None;
     }
     Some(ToolIdentity { kind, call_id })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    fn exec(id: &str, provider: &str) -> ResponseItemEnvelope {
+        ResponseItemEnvelope::new(serde_json::from_value(json!({
+            "type": "custom_tool_call", "id": id, "call_id": provider, "name": "exec", "input": id
+        })).unwrap())
+    }
+
+    fn result(provider: &str, source: Option<&ResponseItemEnvelope>) -> ResponseItemEnvelope {
+        let mut entry = ResponseItemEnvelope::new(serde_json::from_value(json!({
+            "type": "custom_tool_call_output", "call_id": provider, "name": "exec", "output": "done"
+        })).unwrap());
+        if let Some(call) = source {
+            entry.metadata.get_or_insert_default().exec_source_item_id = call.item.id().cloned();
+        }
+        entry
+    }
+
+    #[test]
+    fn overlapping_exec_occurrences_close_transitively_across_a_human_answer() {
+        let a = exec("a", "x");
+        let b = exec("b", "x");
+        let question = ResponseItemEnvelope::new(serde_json::from_value(json!({
+            "type": "function_call", "call_id": "h", "name": "request_user_input", "arguments": "{}"
+        })).unwrap());
+        let answer = ResponseItemEnvelope::new(
+            serde_json::from_value(json!({
+                "type": "function_call_output", "call_id": "h", "output": "my answer"
+            }))
+            .unwrap(),
+        );
+        let items = [
+            a.clone(),
+            question,
+            b.clone(),
+            result("x", Some(&a)),
+            answer,
+            result("x", Some(&b)),
+        ];
+        assert_eq!(dependency_safe_cut(&items, 4), 0);
+        assert_eq!(dependency_safe_cut(&items, 5), 0);
+        assert_eq!(dependency_safe_cut(&items, 6), 6);
+        let mut reversed = items;
+        reversed.swap(3, 5);
+        assert_eq!(first_result_pairs(&reversed), [(2, 3), (1, 4), (0, 5)]);
+    }
+
+    #[test]
+    fn late_notification_does_not_close_another_open_occurrence() {
+        let a = exec("a", "x");
+        let b = exec("b", "x");
+        let items = [
+            a.clone(),
+            result("x", Some(&a)),
+            b.clone(),
+            result("x", Some(&a)),
+            result("x", Some(&b)),
+        ];
+        assert_eq!(dependency_safe_cut(&items, 4), 2);
+        assert_eq!(dependency_safe_cut(&items, 3), 2);
+        assert_eq!(dependency_safe_cut(&items, 2), 2);
+    }
+
+    #[test]
+    fn untagged_results_consume_open_calls_in_exact_provider_order() {
+        let a = exec("a", "x");
+        let b = exec("b", "x");
+        let items = [
+            a,
+            exec("padded", "x "),
+            b.clone(),
+            result("x", None),
+            result("x ", None),
+            result("x", Some(&b)),
+        ];
+        assert_eq!(first_result_pairs(&items), [(0, 3), (1, 4), (2, 5)]);
+    }
 }

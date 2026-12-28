@@ -340,7 +340,7 @@ async fn delayed_exec_notification_keeps_its_call_across_photo_compaction(
     timing: NotificationTiming,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
-    const CALL: &str = "background-exec";
+    const CALL: &str = "background-exec ";
     const RESULT: &str = "delayed inspection result";
     let server = start_mock_server().await;
     let handoff = mount_suffix_handoff(&server).await;

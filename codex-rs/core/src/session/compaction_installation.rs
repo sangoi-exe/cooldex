@@ -86,10 +86,13 @@ pub(super) fn world_state_entry(item: ResponseItem) -> ResponseItemEnvelope {
             role,
             internal_chat_message_metadata_passthrough: Some(data),
             ..
-        } if role == "developer" => data
-            .content_item_kinds
-            .as_deref()
-            .is_some_and(|kinds| kinds.iter().any(|kind| regenerated_fragment(kind.as_str()))),
+        } => data.content_item_kinds.as_deref().is_some_and(|kinds| {
+            kinds.iter().any(|kind| match role.as_str() {
+                "developer" => regenerated_fragment(kind.as_str()),
+                "user" => kind.as_str() == UserInstructions::KIND,
+                _ => false,
+            })
+        }),
         _ => false,
     };
     let mut entry = ResponseItemEnvelope::new(item);
@@ -101,7 +104,10 @@ pub(super) fn world_state_entry(item: ResponseItem) -> ResponseItemEnvelope {
 
 // Merge-safety anchor: a client can inject the same item or kind as the runtime. Only
 // strip regenerated parts of a world-state update; preserve its other contributions.
-fn retain_non_regenerated_context(envelope: &mut ResponseItemEnvelope) -> bool {
+fn retain_non_regenerated_context(
+    envelope: &mut ResponseItemEnvelope,
+    rebuilt_model_context: bool,
+) -> bool {
     if !envelope
         .metadata
         .as_ref()
@@ -110,8 +116,12 @@ fn retain_non_regenerated_context(envelope: &mut ResponseItemEnvelope) -> bool {
         return true;
     }
     match &envelope.item {
-        ResponseItem::AdditionalTools { .. } => return false,
-        ResponseItem::Message { role, .. } if role == "developer" => {}
+        ResponseItem::Message { role, .. } if role == "user" => {
+            return UserInstructions::retain_other_parts(&mut envelope.item);
+        }
+        // Prefix starts from the earlier snapshot; its later model and catalog changes are still live.
+        ResponseItem::AdditionalTools { .. } => return !rebuilt_model_context,
+        ResponseItem::Message { role, .. } if rebuilt_model_context && role == "developer" => {}
         _ => return true,
     }
     let Some(mut parts) = to_annotated_content(&mut envelope.item) else {
@@ -143,10 +153,7 @@ fn append_live_suffix(
             items.push(prefix[call].clone());
         }
         let mut envelope = source.clone();
-        // Prefix starts from the earlier snapshot; its later model and catalog changes are still live.
-        if (!rebuilt_model_context || retain_non_regenerated_context(&mut envelope))
-            && UserInstructions::retain_other_parts(&mut envelope.item)
-        {
+        if retain_non_regenerated_context(&mut envelope, rebuilt_model_context) {
             items.push(envelope);
         }
     }
@@ -162,7 +169,7 @@ fn insert_historical_pairs(
         return Ok(false);
     }
     let live_start = match first_live_item_id {
-        Some(id) => compact::undispatched_input_index(items.iter().map(|entry| &entry.item), id)?,
+        Some(id) => compact::compaction_cut(items, id)?,
         None => items.len(),
     };
     let before = items[..live_start]
@@ -257,7 +264,7 @@ impl Session {
                     .as_ref()
                     .and_then(PreparedPreCompactHandoff::undispatched_input_id)
                 {
-                    let start = compact::undispatched_input_index(state.history.raw_items(), id)?;
+                    let start = compact::compaction_cut(state.history.annotated_items(), id)?;
                     append_live_suffix(
                         &mut items,
                         state.history.annotated_items(),
@@ -310,10 +317,9 @@ impl Session {
                 }
                 let suffix = &state.history.annotated_items()[prefix.len..];
                 if let Some(id) = prepared_handoff.undispatched_input_id() {
-                    compact::undispatched_input_index(
-                        suffix.iter().map(|envelope| &envelope.item),
-                        id,
-                    )?;
+                    if compact::compaction_cut(state.history.annotated_items(), id)? < prefix.len {
+                        return Ok(false);
+                    }
                 }
                 if suffix.iter().any(|envelope| {
                     crate::compact_retained_tool_outputs::is_retained_tool_output(envelope)
@@ -360,18 +366,19 @@ impl Session {
             }
         };
         // Merge-safety anchor: a goal accepted after capture is live even when the handoff has no note.
-        let first_live_item_id = prepared_handoff.as_ref().and_then(|handoff| {
-            handoff.undispatched_input_id().cloned().or_else(|| {
-                items.iter().find_map(|entry| {
-                    crate::context::UserGoalUpdate::message_text(&entry.item)?;
-                    entry
-                        .item
-                        .id()
-                        .filter(|id| !input_goal_ids.contains(*id))
-                        .cloned()
-                })
-            })
-        });
+        let late_goal_ids = match &prepared_handoff {
+            Some(handoff) => handoff.source().current_late_goal_ids(self).await?.ok_or_else(|| {
+                CodexErr::Fatal(
+                    "prepared pre-compaction handoff source no longer matches live admitted prompt source".into(),
+                )
+            })?,
+            None => Vec::new(),
+        };
+        let first_live_item_id = prepared_handoff
+            .as_ref()
+            .and_then(PreparedPreCompactHandoff::undispatched_input_id)
+            .or_else(|| late_goal_ids.first())
+            .cloned();
         let mut after_replacement = false;
         if let Some(turn_id) = reference_context_item.turn_id.as_deref()
             && let Some(state) = self
@@ -427,26 +434,19 @@ impl Session {
                         "compaction replacement history has no stable boundary item".to_string(),
                     )
                 })?;
-            if let Some(id) = first_live_item_id.as_ref() {
-                compact::undispatched_input_index(items.iter().map(|item| &item.item), id)?;
-            }
+            let live_start_item_id = first_live_item_id
+                .as_ref()
+                .map(|id| compact::live_start_item_id(&items, id))
+                .transpose()?;
             Some(PostCompactRecoveryIdentity {
                 compaction_window_id: metadata.window_ids.window_id.to_string(),
                 boundary_item_id,
-                first_live_item_id,
+                live_start_item_id,
                 after_replacement,
             })
         } else {
             None
         };
-        if let Some(prepared_handoff) = prepared_handoff.as_ref()
-            && !prepared_handoff.source().is_current_for(self).await?
-        {
-            return Err(CodexErr::Fatal(
-                "prepared pre-compaction handoff source no longer matches live admitted prompt source"
-                    .to_string(),
-            ));
-        }
         let recovery_packet = match (recovery_identity.as_ref(), prepared_handoff.as_ref()) {
             (Some(identity), Some(prepared_handoff)) => Some(
                 PostCompactRecoveryContext::new(
@@ -486,7 +486,7 @@ impl Session {
             post_compact_recovery: recovery_identity.as_ref().map(|identity| {
                 PostCompactRecoveryMarker {
                     boundary_item_id: identity.boundary_item_id.clone(),
-                    first_live_item_id: identity.first_live_item_id.clone(),
+                    first_live_item_id,
                     after_replacement: identity.after_replacement,
                     handoff_preparation,
                     handoff_text: prepared_handoff
@@ -537,6 +537,10 @@ impl Session {
             RolloutItem::EventMsg(thread_settings::applied_event(self).await),
         ];
 
+        let replacement = HistoryReplacement::Compaction {
+            reviewer_compaction_hash: metadata.reviewer_compaction_hash,
+            late_goal_ids,
+        };
         let live_recovery = {
             let mut state = self.state.lock().await;
             if let Some(failure) = state.post_compact_recovery.blocked_failure() {
@@ -559,6 +563,7 @@ impl Session {
                     items,
                     reference_context_item,
                     world_state_baseline,
+                    replacement,
                 ))
             } else {
                 if !state.install_auto_compact_window(metadata.window_number, metadata.window_ids) {
@@ -567,13 +572,7 @@ impl Session {
                             .to_string(),
                     ));
                 }
-                state.replace_annotated_history(
-                    items,
-                    Some(reference_context_item),
-                    HistoryReplacement::Compaction {
-                        reviewer_compaction_hash: metadata.reviewer_compaction_hash.clone(),
-                    },
-                );
+                state.replace_annotated_history(items, Some(reference_context_item), replacement);
                 // A writerless installation supersedes any recovery inherited from the previous window.
                 state.post_compact_recovery = PostCompactRecoveryRuntimeState::Absent;
                 state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
@@ -594,6 +593,7 @@ impl Session {
             items,
             reference_context_item,
             world_state_baseline,
+            replacement,
         )) = live_recovery
         else {
             if self.persist_rollout_items(&rollout_items).await.is_ok()
@@ -627,13 +627,7 @@ impl Session {
                     "durable compaction could not be installed into live session state".to_string(),
                 ));
             }
-            state.replace_annotated_history(
-                items,
-                Some(reference_context_item),
-                HistoryReplacement::Compaction {
-                    reviewer_compaction_hash: metadata.reviewer_compaction_hash,
-                },
-            );
+            state.replace_annotated_history(items, Some(reference_context_item), replacement);
             state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
             state.history.set_world_state_baseline(world_state_baseline);
             if let Some(staged) = staged {

@@ -4,6 +4,7 @@ use super::attachment_admission::attachment_test;
 use super::attachment_admission::photo_request;
 use super::*;
 use codex_core::StartIfIdleSubmission;
+use codex_core::SteerSubmission;
 use codex_core::UserMessageAdmission;
 use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageAttachment;
@@ -370,9 +371,8 @@ fn delivery_responses() -> [String; 2] {
 }
 
 fn assert_photo_then_mail(requests: &[ResponsesRequest]) {
-    let [first, second] = requests else {
-        panic!("expected opener then eligible mail generation")
-    };
+    assert_deferred_mail(requests);
+    let first = &requests[0];
     assert_eq!(first.message_input_image_urls("user"), [PHOTO]);
     assert_eq!(
         first
@@ -382,6 +382,12 @@ fn assert_photo_then_mail(requests: &[ResponsesRequest]) {
             .count(),
         1
     );
+}
+
+fn assert_deferred_mail(requests: &[ResponsesRequest]) {
+    let [first, second] = requests else {
+        panic!("expected opener then eligible mail generation")
+    };
     assert!(first.inputs_of_type("agent_message").is_empty());
     let mail = second.inputs_of_type("agent_message");
     assert_eq!(mail.len(), 2);
@@ -518,35 +524,46 @@ fi"#, path = home.join("compact-start.json").display());
     Ok(())
 }
 
+const REFUSED: &str = "blocked concurrent steer";
+
+fn gated_photo_test(interrupt: bool) -> TestCodexBuilder {
+    mail_test()
+        .with_config(trust_discovered_hooks)
+        .with_pre_build_hook(move |home| {
+            let hold = |event: &str| {
+                let command = format!(
+                    r#"input=$(cat)
+if test ! -e '{home}/release-{event}'; then
+    printf '%s\n' "$input" > '{home}/{event}.jsonl'
+    while test ! -e '{home}/release-{event}'; do sleep 0.02; done
+fi"#,
+                    home = home.display()
+                );
+                json!([{"hooks": [{"type": "command", "command": command, "async": false}]}])
+            };
+            let mut hooks = json!({"PreModelRequest": hold("PreModelRequest")});
+            if interrupt {
+                hooks["PostModelRequest"] = hold("PostModelRequest");
+            } else {
+                let block = format!(
+                    r#"case "$(cat)" in
+    *"{REFUSED}"*) printf '%s\n' '{{"decision":"block","reason":"refused steer"}}' ;;
+esac"#
+                );
+                hooks["UserPromptSubmit"] =
+                    json!([{"hooks": [{"type": "command", "command": block}]}]);
+            }
+            std::fs::write(home.join("hooks.json"), json!({"hooks": hooks}).to_string())
+                .expect("install request and steer hooks");
+        })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_steer_before_first_photo_dispatch_does_not_release_mail() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let responses = mount_sse_sequence(&server, delivery_responses().into()).await;
-    const REFUSED: &str = "blocked concurrent steer";
-    let test = mail_test()
-        .with_config(trust_discovered_hooks)
-        .with_pre_build_hook(|home| {
-            let hold = format!(
-                r#"input=$(cat)
-if test ! -e '{home}/release'; then
-    printf '%s\n' "$input" > '{home}/PreModelRequest.jsonl'
-    while test ! -e '{home}/release'; do sleep 0.02; done
-fi"#,
-                home = home.display()
-            );
-            let block = format!(
-                r#"case "$(cat)" in
-    *"{REFUSED}"*) printf '%s\n' '{{"decision":"block","reason":"refused steer"}}' ;;
-esac"#
-            );
-            let hooks = json!({"hooks": {
-                "PreModelRequest": [{"hooks": [{"type": "command", "command": hold}]}],
-                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": block}]}]
-            }});
-            std::fs::write(home.join("hooks.json"), hooks.to_string())
-                .expect("install request and steer hooks");
-        })
+    let test = gated_photo_test(/*interrupt*/ false)
         .build_with_auto_env(&server)
         .await?;
     let thread = &test.codex;
@@ -570,7 +587,7 @@ esac"#
             None,
         )
         .await;
-    std::fs::write(home.join("release"), "")?;
+    std::fs::write(home.join("release-PreModelRequest"), "")?;
     let UserMessageRouting::Pending(receipt) = routing.expect("route steer") else {
         panic!("expected a pending steer")
     };
@@ -587,5 +604,62 @@ esac"#
             .iter()
             .all(|request| !request.body_contains_text(REFUSED))
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_during_skipped_post_request_preserves_start_mail() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(&server, delivery_responses().into()).await;
+    let test = gated_photo_test(/*interrupt*/ true)
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let home = test.codex_home_path();
+    queue_start_mail(thread).await?;
+    open_photo(thread).await;
+    wait_for_hook_inputs(home, "PreModelRequest", /*count*/ 1).await?;
+    let turn_id = thread.installed_turn_id().await.expect("active opener");
+    let steer = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "steer before dispatch".into(),
+        text_elements: Vec::new(),
+    }]);
+    assert_eq!(
+        thread.steer_turn(steer, turn_id.clone()).await?,
+        SteerSubmission::Steered {
+            turn_id: turn_id.clone(),
+        }
+    );
+    std::fs::write(home.join("release-PreModelRequest"), "")?;
+    let post = wait_for_hook_inputs(home, "PostModelRequest", /*count*/ 1).await?;
+    assert_eq!(post[0]["status"], "cancelled");
+    assert!(responses.requests().is_empty());
+    thread.submit(Op::Interrupt).await?;
+    wait_for_event(thread, |event| {
+        matches!(event, EventMsg::TurnAborted(abort) if abort.turn_id.as_ref() == Some(&turn_id))
+    })
+    .await;
+    std::fs::write(home.join("release-PostModelRequest"), "")?;
+    thread.flush_rollout().await?;
+    let history = thread.load_history(/*include_archived*/ false).await?;
+    assert!(!history.items.iter().any(|item| matches!(
+        item,
+        RolloutItem::ResponseItem(response) if matches!(response.item, ResponseItem::AgentMessage { .. })
+    )));
+    assert!(responses.requests().is_empty());
+    let StartIfIdleSubmission::Started { .. } = thread
+        .start_turn_if_idle(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "fresh after interrupt".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?
+    else {
+        panic!("reserved mail started a turn after interruption")
+    };
+    wait_for_successful_turn(thread).await;
+    let requests = responses.requests();
+    assert_deferred_mail(&requests);
+    assert!(requests[0].body_contains_text("fresh after interrupt"));
     Ok(())
 }

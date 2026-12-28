@@ -15,7 +15,7 @@ pub(crate) struct UserInstructions {
 
 impl UserInstructions {
     // Merge-safety anchor: prefix adoption retires only runtime-typed instructions, never matching user text.
-    const KIND: &'static str = "agents_md.instructions";
+    pub(crate) const KIND: &'static str = "agents_md.instructions";
 
     /// Returns false only when removing superseded instructions empties a suffix message.
     pub(crate) fn retain_other_parts(item: &mut ResponseItem) -> bool {

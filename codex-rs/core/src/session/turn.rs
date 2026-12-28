@@ -404,7 +404,7 @@ pub(crate) async fn run_turn(
     }
     if !input.is_empty() {
         sess.input_queue
-            .accept_start_opener(&sess.active_turn, &turn_context.sub_id)
+            .accept_start_opener(&sess.active_turn, &turn_context)
             .await;
     }
 
@@ -476,7 +476,9 @@ pub(crate) async fn run_turn(
         // submitted through the UI while the model was running. Though the UI
         // may support this, the model might not.
         let (pending_input, approved_prompt) = if can_drain_pending_input {
-            sess.input_queue.get_pending_input(&sess.active_turn).await
+            sess.input_queue
+                .take_for_sampling(&sess.active_turn, &turn_context)
+                .await?
         } else {
             (Vec::new(), None)
         };
@@ -615,10 +617,12 @@ pub(crate) async fn run_turn(
             }
             Ok(SamplingOutcome::Finished(sampling_request_output, notify_messages)) => {
                 let SamplingRequestResult {
-                    needs_follow_up: model_needs_follow_up,
+                    continuation,
                     last_agent_message: sampling_request_last_agent_message,
                 } = sampling_request_output;
-                if model_needs_follow_up {
+                let mandatory_follow_up = continuation != SamplingContinuation::InspectPending;
+                let model_needs_follow_up = continuation == SamplingContinuation::Independent;
+                if mandatory_follow_up {
                     sess.input_queue
                         .accept_mailbox_delivery_for_current_turn(
                             &sess.active_turn,
@@ -630,7 +634,7 @@ pub(crate) async fn run_turn(
                 // Process async hooks only after sampling and its tools have finished.
                 drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ false).await;
                 let (has_pending_input, token_status) = async {
-                    let has_pending_input = if model_needs_follow_up {
+                    let has_pending_input = if mandatory_follow_up {
                         sess.input_queue.has_pending_input(&sess.active_turn).await
                     } else {
                         prepare_continuation(&sess, &turn_context).await?
@@ -644,7 +648,7 @@ pub(crate) async fn run_turn(
                 }
                 .instrument(trace_span!("run_turn.collect_post_sampling_state"))
                 .await?;
-                let needs_follow_up = model_needs_follow_up || has_pending_input;
+                let needs_follow_up = mandatory_follow_up || has_pending_input;
                 let token_limit_reached = token_status.token_limit_reached;
 
                 super::async_compaction::maybe_start(
@@ -673,6 +677,7 @@ pub(crate) async fn run_turn(
                     full_context_window_limit_reached = token_status.full_context_window_limit_reached,
                     token_limit_reached,
                     model_needs_follow_up,
+                    ?continuation,
                     has_pending_input,
                     needs_follow_up,
                     "post sampling token usage"
@@ -740,7 +745,8 @@ pub(crate) async fn run_turn(
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
-                            // Merge-safety anchor: queued human input precedes the first ordinary continuation after compaction.
+                            // Merge-safety anchor: only independent work may run ahead of mail.
+                            // A mailbox cutoff needs the queued input on this first ordinary request.
                             can_drain_pending_input = !model_needs_follow_up
                                 || step_context
                                     .preempt
@@ -979,17 +985,22 @@ async fn finish_failed_mid_turn_compaction(
 /// Decide whether pending work supersedes a completed answer. Inspect only up to
 /// the first accepted prompt. The usual drain then records it and its siblings
 /// in order, after any compaction, together with eligible mail.
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "the conditional prompt batch belongs to the installed sampling task"
+)]
 async fn prepare_continuation(sess: &Arc<Session>, turn: &Arc<TurnContext>) -> CodexResult<bool> {
     while sess.input_queue.has_pending_input(&sess.active_turn).await {
-        let Some(state) = sess
-            .input_queue
-            .turn_state_for_sub_id(&sess.active_turn, &turn.sub_id)
-            .await
-        else {
-            return Err(CodexErr::TurnAborted);
-        };
-        let Some(batch) = state.lock().await.pending_input.take_conditional_batch() else {
-            return Ok(true);
+        let (state, batch) = {
+            let active = sess.active_turn.lock().await;
+            let state = active
+                .as_ref()
+                .and_then(|active| active.installed_state_for(turn))
+                .ok_or(CodexErr::TurnAborted)?;
+            let Some(batch) = state.lock().await.pending_input.take_conditional_batch() else {
+                return Ok(true);
+            };
+            (Arc::clone(state), batch)
         };
         let mut retained = Vec::with_capacity(batch.len());
         let mut items = batch.into_iter();
@@ -1170,7 +1181,7 @@ async fn run_hooks_and_record_inputs(
                         // A steer can be the first accepted prompt after a refused opener.
                         for mail in sess
                             .input_queue
-                            .claim_start_mail_for_steer(&sess.active_turn, &turn_context.sub_id)
+                            .claim_start_mail_for_steer(&sess.active_turn, turn_context)
                             .await
                         {
                             record_pending_input(
@@ -2229,7 +2240,7 @@ async fn run_sampling_request(
         if backoff_signal.is_cancelled() || draining_for_mailbox {
             return Ok(SamplingOutcome::Finished(
                 SamplingRequestResult {
-                    needs_follow_up: true,
+                    continuation: SamplingContinuation::Independent,
                     last_agent_message: None,
                 },
                 notify_messages,
@@ -2375,9 +2386,16 @@ pub(crate) async fn built_tools(
     )?))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SamplingContinuation {
+    InspectPending,
+    Independent,
+    MailboxCutoff,
+}
+
 #[derive(Debug)]
 struct SamplingRequestResult {
-    needs_follow_up: bool,
+    continuation: SamplingContinuation,
     last_agent_message: Option<String>,
 }
 
@@ -2626,12 +2644,12 @@ async fn flush_assistant_text_segments_all(
 // stream preemption and on exit, including failures with no mapped events.
 async fn settle_start_mail(
     sess: &Session,
-    turn: &TurnContext,
+    turn: &Arc<TurnContext>,
     dispatch: &mut Option<Arc<std::sync::OnceLock<()>>>,
 ) {
     if dispatch.as_ref().is_some_and(|ack| ack.get().is_some()) {
         sess.input_queue
-            .claim_start_mail(&sess.active_turn, &turn.sub_id)
+            .claim_start_mail(&sess.active_turn, turn)
             .await;
         *dispatch = None;
     }
@@ -2848,8 +2866,11 @@ async fn try_run_sampling_request(
             })
             .await;
         }
+        if cancellation_token.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
         return Ok(SamplingRequestResult {
-            needs_follow_up: true,
+            continuation: SamplingContinuation::Independent,
             last_agent_message: None,
         });
     };
@@ -2971,14 +2992,14 @@ async fn try_run_sampling_request(
 
         if event.is_none() && drain == ResponseDrain::MapperStopped {
             break Ok(SamplingRequestResult {
-                needs_follow_up: true,
+                continuation: SamplingContinuation::Independent,
                 last_agent_message,
             });
         }
         let event = match event {
             Some(MappedResponseEvent::WebsocketClosed(_)) if drain == ResponseDrain::Lite => {
                 break Ok(SamplingRequestResult {
-                    needs_follow_up: true,
+                    continuation: SamplingContinuation::Independent,
                     last_agent_message,
                 });
             }
@@ -3162,7 +3183,11 @@ async fn try_run_sampling_request(
                         continue;
                     }
                     break Ok(SamplingRequestResult {
-                        needs_follow_up: true,
+                        continuation: if needs_follow_up {
+                            SamplingContinuation::Independent
+                        } else {
+                            SamplingContinuation::MailboxCutoff
+                        },
                         last_agent_message,
                     });
                 }
@@ -3319,7 +3344,11 @@ async fn try_run_sampling_request(
                             || started_items.discarded_suffix()
                             || (drain != ResponseDrain::Open && !retained_final)));
                 break Ok(SamplingRequestResult {
-                    needs_follow_up,
+                    continuation: if needs_follow_up {
+                        SamplingContinuation::Independent
+                    } else {
+                        SamplingContinuation::InspectPending
+                    },
                     last_agent_message,
                 });
             }

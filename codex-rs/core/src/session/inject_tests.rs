@@ -149,11 +149,12 @@ async fn compaction_original_observations_preserve_prepared_handoff_source() {
         session.clone_history().await.into_annotated_items(),
         history_before
     );
-    assert!(
+    assert_eq!(
         source
-            .is_current_for(&session)
+            .current_late_goal_ids(&session)
             .await
-            .expect("validate the unchanged admitted source")
+            .expect("validate the unchanged admitted source"),
+        Some(Vec::new())
     );
     let mut raw_items = Vec::new();
     while let Ok(event) = rx_event.try_recv() {

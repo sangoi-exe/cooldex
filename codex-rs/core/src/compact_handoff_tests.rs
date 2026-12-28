@@ -141,13 +141,21 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
                 if text == "unadmitted incoming input")
         }))
     }));
-    assert!(source.is_current_for(&session).await.expect("source match"));
+    assert_eq!(
+        source.current_late_goal_ids(&session).await.unwrap(),
+        Some(Vec::new())
+    );
 
     session
         .record_user_goal_update(crate::context::UserGoalUpdate::Clear)
         .await
         .expect("record appended native goal update");
-    assert!(source.is_current_for(&session).await.unwrap());
+    let history = session.clone_history().await;
+    let late_id = history.raw_items().last().unwrap().id().unwrap().clone();
+    assert_eq!(
+        source.current_late_goal_ids(&session).await.unwrap(),
+        Some(vec![late_id])
+    );
 
     session
         .record_conversation_items(
@@ -156,12 +164,7 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
             &[message(None, "user", "newly admitted input")],
         )
         .await;
-    assert!(
-        !source
-            .is_current_for(&session)
-            .await
-            .expect("changed history must invalidate source")
-    );
+    assert_eq!(source.current_late_goal_ids(&session).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -169,7 +172,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-handoff".to_string(),
         boundary_item_id: "msg-boundary-handoff".to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let input = vec![message(
@@ -228,12 +231,17 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
     );
 }
 
-#[test]
-fn history_owned_base_instructions_are_not_duplicated_in_handoff_prompt() {
-    let declaration = ContextualUserFragment::into(crate::context::BaseInstructionsFragment(
+#[tokio::test]
+async fn history_owned_base_instructions_are_not_duplicated_in_handoff_prompt() {
+    let (_, turn) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let settings = PreCompactHandoffSettings::from_step_context(&step);
+    let mut declaration = ContextualUserFragment::into(crate::context::BaseInstructionsFragment(
         "history-owned base sentinel".to_string(),
     ));
-    let snapshot = pre_compact_handoff_input_snapshot_from_parts(
+    let id = ResponseItemId::new("base");
+    declaration.set_id(Some(id.clone()));
+    let mut snapshot = pre_compact_handoff_input_snapshot_from_parts(
         vec![declaration.clone()],
         BaseInstructions {
             text: "top-level base sentinel".to_string(),
@@ -243,9 +251,18 @@ fn history_owned_base_instructions_are_not_duplicated_in_handoff_prompt() {
     )
     .expect("history-owned declaration should remain model-visible");
 
-    assert_eq!(snapshot.input, vec![declaration]);
-    assert!(snapshot.base_instructions.text.is_empty());
-    assert_eq!(snapshot.base_instructions.provenance, None);
+    let source = PreCompactHandoffSource::from_snapshot(snapshot.clone(), settings.clone());
+    let included = source.synthesis_prompt().unwrap();
+    assert_eq!(included.input[0], declaration);
+    assert!(included.base_instructions.text.is_empty());
+    assert_eq!(included.base_instructions.provenance, None);
+
+    snapshot.undispatched =
+        Some(UndispatchedBoundary::new(&[declaration.clone().into()], id).unwrap());
+    let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
+    let excluded = source.synthesis_prompt().unwrap();
+    assert!(!excluded.input.contains(&declaration));
+    assert_eq!(excluded.base_instructions.text, "top-level base sentinel");
 }
 
 #[tokio::test]
@@ -253,7 +270,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-missing-packet".to_string(),
         boundary_item_id: "msg-boundary-missing-packet".to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let state = PostCompactRecoveryRuntimeState::pending(identity.clone(), None);
@@ -296,7 +313,7 @@ fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied(
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "window-id".to_string(),
         boundary_item_id: "live-steering".to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
     let summary =
@@ -399,7 +416,7 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "budget-window".to_string(),
         boundary_item_id: "later-steer".to_string(),
-        first_live_item_id: Some(unsent.clone()),
+        live_start_item_id: Some(unsent.clone()),
         after_replacement: false,
     };
     let caption = message(Some(unsent.clone()), "user", "unsent caption");
@@ -439,7 +456,13 @@ async fn repeated_budget_rollover_projects_recovery_before_excluding_unsent_inpu
             &snapshot.input[live_start..],
             &[caption.clone(), steer.clone()]
         );
-        snapshot.undispatched_input_id = Some(unsent.clone());
+        snapshot.undispatched = Some(
+            UndispatchedBoundary::new(
+                &[caption.clone().into(), steer.clone().into()],
+                unsent.clone(),
+            )
+            .unwrap(),
+        );
         let source = PreCompactHandoffSource::from_snapshot(snapshot, settings.clone());
         let prompt = source.synthesis_prompt().unwrap();
         assert_eq!(prompt.input.len(), live_start + 1);
@@ -461,10 +484,15 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
     let output: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "custom_tool_call_output", "id": "notification", "call_id": "cell", "output": "delayed"
     })).unwrap();
+    let boundary = UndispatchedBoundary::new(
+        &[call.clone().into(), output.clone().into()],
+        output.id().unwrap().clone(),
+    )
+    .unwrap();
     let identity = PostCompactRecoveryIdentity {
         compaction_window_id: "budget-window".into(),
         boundary_item_id: "notification".into(),
-        first_live_item_id: output.id().cloned(),
+        live_start_item_id: Some(boundary.start_id.clone()),
         after_replacement: false,
     };
     let packet = PostCompactRecoveryContext::new(
@@ -480,13 +508,123 @@ async fn repeated_rollover_excludes_the_restored_call_of_the_first_live_output()
         state.projection_snapshot().unwrap(),
     )
     .unwrap();
-    snapshot.undispatched_input_id = output.id().cloned();
+    snapshot.undispatched = Some(boundary);
     assert_eq!(&snapshot.input[1..], &[call, output]);
     let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
     let prompt = source.synthesis_prompt().unwrap();
     assert_eq!(prompt.input.len(), 2);
     assert_eq!(prompt.input[0], source.input[0]);
     assert!(matches!(&prompt.input[1], ResponseItem::Message {role, ..} if role == "developer"));
+}
+
+#[tokio::test]
+async fn overlapping_execs_and_answer_share_the_cut_through_installation_and_replay() {
+    use crate::rollout::recorder::RolloutRecorder;
+    use crate::session::rollout_reconstruction::identity_from_compaction;
+    use crate::session::tests::attach_thread_persistence;
+    use codex_history::RolloutItem;
+    use serde_json::json;
+
+    let (mut session, turn) = make_session_and_context().await;
+    let path = attach_thread_persistence(&mut session).await;
+    let step = StepContext::for_test(Arc::new(turn));
+    let settings = PreCompactHandoffSettings::from_step_context(&step);
+    let item = |value| ResponseItemEnvelope::new(serde_json::from_value(value).unwrap());
+    let call = |id| {
+        item(json!({
+            "type": "custom_tool_call", "id": id, "call_id": "x", "name": "exec", "input": id
+        }))
+    };
+    let output = |source: &ResponseItemEnvelope, id| {
+        let mut entry = item(json!({
+            "type": "custom_tool_call_output", "id": id, "call_id": "x", "name": "exec", "output": id
+        }));
+        entry.metadata.get_or_insert_default().exec_source_item_id = source.id().cloned();
+        entry
+    };
+    let first = call("first");
+    let second = call("second");
+    let first_result = output(&first, "result-a");
+    let second_result = output(&second, "result-b");
+    let question = item(json!({
+        "type":"function_call", "id":"question", "call_id":"h", "name":"request_user_input", "arguments":"{}"
+    }));
+    let answer = item(json!({
+        "type":"function_call_output", "id":"answer", "call_id":"h", "output":"continue"
+    }));
+    let answer_id = answer.id().unwrap().clone();
+    let model = &step.settings.model_info;
+    session
+        .record_annotated_conversation_items(
+            &step.turn,
+            model,
+            vec![first, question, second, first_result],
+        )
+        .await;
+    session
+        .record_continuation_items(&step.turn, model, vec![answer])
+        .await;
+    session
+        .record_annotated_conversation_items(&step.turn, model, vec![second_result])
+        .await;
+
+    let original = session.clone_history().await;
+    assert!(
+        original
+            .compaction_prefix(Some(&answer_id))
+            .unwrap()
+            .is_empty()
+    );
+    let source = PreCompactHandoffSource::from_snapshot(
+        session
+            .snapshot_pre_compact_handoff_input(&settings)
+            .await
+            .unwrap(),
+        settings.clone(),
+    );
+    assert_eq!(source.synthesis_prompt().unwrap().input.len(), 1);
+    let prepared = PreparedPreCompactHandoff {
+        source,
+        outcome: PreCompactHandoffOutcome::NotAttempted,
+    };
+    let (window_number, window_ids) = session.prepare_auto_compact_window().await;
+    session
+        .replace_compacted_history(
+            Vec::new(),
+            step.to_turn_context_item(),
+            crate::context::world_state::WorldStateSnapshot::default(),
+            CompactedHistoryMetadata {
+                message: String::new(),
+                window_number,
+                window_ids,
+                compaction_response_id: None,
+                reviewer_compaction_hash: None,
+            }
+            .with_prepared_handoff(prepared),
+        )
+        .await
+        .unwrap();
+    let expected = original.raw_items().cloned().collect::<Vec<_>>();
+    let installed = session
+        .snapshot_pre_compact_handoff_input(&settings)
+        .await
+        .unwrap();
+    assert!(installed.input[0].id().unwrap().ends_with("-recovery"));
+    assert_eq!(&installed.input[1..], expected.as_slice());
+
+    session.flush_rollout().await.unwrap();
+    let (records, _, _) = RolloutRecorder::load_rollout_items(&path).await.unwrap();
+    let saved = records
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(record) => Some(record),
+            _ => None,
+        })
+        .unwrap();
+    let marker = saved.post_compact_recovery.as_ref().unwrap();
+    assert_eq!(marker.first_live_item_id.as_ref(), Some(&answer_id));
+    let replay = identity_from_compaction(saved).unwrap();
+    assert_eq!(replay.live_start_item_id.as_ref(), expected[0].id());
 }
 
 #[tokio::test]
@@ -506,8 +644,11 @@ async fn handoff_validates_changes_to_excluded_unsent_input() {
             .unwrap(),
         settings,
     );
-    assert!(source.is_current_for(&session).await.unwrap());
-    assert_eq!(source.undispatched_input_id.as_ref(), Some(&id));
+    assert_eq!(
+        source.current_late_goal_ids(&session).await.unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(source.undispatched.as_ref().unwrap().first_id, id);
     assert!(
         !source
             .synthesis_prompt()
@@ -524,7 +665,7 @@ async fn handoff_validates_changes_to_excluded_unsent_input() {
             vec![message(Some(id), "user", "changed caption").into()],
         )
         .await;
-    assert!(!source.is_current_for(&session).await.unwrap());
+    assert_eq!(source.current_late_goal_ids(&session).await.unwrap(), None);
 }
 
 #[tokio::test]

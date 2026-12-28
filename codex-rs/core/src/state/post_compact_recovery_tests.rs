@@ -7,7 +7,7 @@ fn identity() -> PostCompactRecoveryIdentity {
     PostCompactRecoveryIdentity {
         compaction_window_id: "019b3f6e-7a10-7cc3-8b6e-1d09e2f7a001".to_string(),
         boundary_item_id: "msg_boundary".to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     }
 }
@@ -61,7 +61,7 @@ fn sampling_success_rejects_mismatched_identity_or_empty_turn() {
     let different_identity = PostCompactRecoveryIdentity {
         compaction_window_id: identity.compaction_window_id.clone(),
         boundary_item_id: "different-boundary".to_string(),
-        first_live_item_id: None,
+        live_start_item_id: None,
         after_replacement: false,
     };
 

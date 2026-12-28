@@ -29,8 +29,8 @@ use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreCompactHandoffInputSnapshot;
 use crate::compact_handoff::PreCompactHandoffSettings;
 use crate::compact_handoff::PreparedPreCompactHandoff;
+use crate::compact_handoff::UndispatchedBoundary;
 use crate::config::ManagedFeatures;
-use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::context::DeveloperInstructions;
 use crate::context::GuardianPolicy;
@@ -314,6 +314,7 @@ pub(crate) use self::input_queue::InputQueueActivity;
 pub(crate) use self::input_queue::TurnInput;
 pub(crate) use self::input_queue::TurnInputQueue;
 pub(crate) use self::input_queue::UserInputMetadata;
+pub(crate) use self::post_compact_recovery::is_checkpoint;
 use self::session::AppServerClientMetadata;
 use self::session::Session;
 use self::session::SessionConfiguration;
@@ -1348,18 +1349,6 @@ pub(crate) fn pre_compact_handoff_input_snapshot_from_parts(
     if let Some((identity, packet)) = recovery_packet {
         post_compact_recovery::insert_post_compact_recovery_packet(&mut input, &identity, packet)?;
     }
-    // Merge-safety anchor: hidden handoff synthesis preserves the history-owned base declaration without sending a second top-level copy.
-    let base_instructions = if input
-        .iter()
-        .any(|item| BaseInstructionsFragment::text_from_item(item).is_some())
-    {
-        BaseInstructions {
-            text: String::new(),
-            provenance: None,
-        }
-    } else {
-        base_instructions
-    };
     Ok(PreCompactHandoffInputSnapshot::new(
         input,
         base_instructions,
@@ -1739,6 +1728,9 @@ impl Session {
                 state.undispatched_input.first_id(),
             )
         };
+        let undispatched = undispatched_input_id
+            .map(|id| UndispatchedBoundary::new(history.annotated_items(), id))
+            .transpose()?;
         let input = history
             .for_prompt(
                 &settings.model_info.input_modalities,
@@ -1747,7 +1739,7 @@ impl Session {
             .await;
         pre_compact_handoff_input_snapshot_from_parts(input, base_instructions, recovery_packet)
             .map(|mut snapshot| {
-                snapshot.undispatched_input_id = undispatched_input_id;
+                snapshot.undispatched = undispatched;
                 snapshot
             })
             .map_err(|failure| {

@@ -10,8 +10,8 @@ use crate::context::bounded_reminder;
 pub(crate) struct PostCompactRecoveryIdentity {
     pub(crate) compaction_window_id: String,
     pub(crate) boundary_item_id: String,
-    /// Placement belongs to the installed window, not the sampling attempt that dispatched the input.
-    pub(crate) first_live_item_id: Option<codex_protocol::ResponseItemId>,
+    /// Derived from the marker's first contribution and its installed call dependencies before prompt projection.
+    pub(crate) live_start_item_id: Option<codex_protocol::ResponseItemId>,
     pub(crate) after_replacement: bool,
 }
 

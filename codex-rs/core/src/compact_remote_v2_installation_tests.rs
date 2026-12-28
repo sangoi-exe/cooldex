@@ -461,6 +461,9 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
     .expect("new user message");
     sess.record_conversation_items(&turn, turn.model_info(), &[new_user])
         .await;
+    sess.record_user_goal_update(crate::context::UserGoalUpdate::Clear)
+        .await
+        .expect("accept a goal while the prepared source is stale");
     let before = sess.clone_history().await;
     let window_before = sess.current_window().await;
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
@@ -513,4 +516,9 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
         before.annotated_items()
     );
     assert_eq!(sess.current_window().await, window_before);
+    let next_handoff =
+        prepare_pre_compact_handoff(&sess, &step, &mut CompactionProgress::new(), &cancellation)
+            .await
+            .expect("capture source after rejection");
+    assert_eq!(next_handoff.undispatched_input_id(), None);
 }

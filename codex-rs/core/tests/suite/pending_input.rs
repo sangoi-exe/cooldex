@@ -20,6 +20,7 @@ use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_protocol::AgentPath;
+use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
@@ -33,6 +34,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::openai_models::ToolMode;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -1697,6 +1699,160 @@ async fn queued_inter_agent_mail_triggers_follow_up_after_commentary_message_ite
     assert_two_responses_input_snapshot("pending_input_queued_mail_after_commentary", &requests);
 
     server.shutdown().await;
+}
+
+// Merge-safety anchor: a non-Lite commentary cutoff needs mail after rollover unless a tool independently requires the next request.
+#[test_case(false; "mail_only")]
+#[test_case(true; "independent_tool")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commentary_cutoff_preserves_mail_order_across_compaction(
+    tool: bool,
+) -> anyhow::Result<()> {
+    const OPENING: &str = "reserved before the first prompt";
+    const LATER: &str = "arrived during commentary";
+    const COMPACT: &str = "Summarize the completed commentary.";
+    // 120,000 bytes of commentary alone exceed the 20,000-token threshold. The cutoff has no usage event.
+    let text = "commentary. ".repeat(10_000);
+    let mut commentary = ev_message_item_done("progress", &text);
+    commentary["item"]["phase"] = json!("commentary");
+    let (release, gate) = oneshot::channel();
+    let (hold_open, unfinished) = oneshot::channel();
+    let mut first = vec![chunk(ev_response_created("first"))];
+    if tool {
+        first.push(chunk(ev_function_call(
+            "plan-call",
+            "update_plan",
+            r#"{"plan":[{"step":"Read the updates","status":"in_progress"}]}"#,
+        )));
+    }
+    first.extend([
+        chunk(ev_message_item_added("progress", "")),
+        gated_chunk(gate, vec![ev_output_text_delta(&text), commentary]),
+        gated_chunk(unfinished, Vec::new()),
+    ]);
+    let mut exchanges = vec![
+        first,
+        pre_compact_handoff_chunks(),
+        vec![
+            chunk(ev_message_item_done("summary", "Commentary summarized.")),
+            chunk(ev_completed("compact")),
+        ],
+    ];
+    if tool {
+        exchanges.push(vec![
+            chunk(ev_response_created("tool-continuation")),
+            chunk(ev_reasoning_item("reading", &["Checking progress"], &[])),
+            chunk(ev_completed("tool-continuation")),
+        ]);
+    }
+    exchanges.push(vec![
+        chunk(ev_response_created("delivery")),
+        chunk(ev_message_item_done("answer", "Received both updates.")),
+        chunk(ev_completed("delivery")),
+    ]);
+    let (server, _completions) = start_streaming_sse_server(exchanges).await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| {
+            model.use_responses_lite = false;
+            model.tool_mode = Some(ToolMode::Direct);
+        })
+        .with_config(|config| {
+            config.update_plan_enabled = true;
+            config.model_provider.name = "Local compaction test".into();
+            config.model_provider.supports_websockets = false;
+            config.model_auto_compact_token_limit = Some(20_000);
+            config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.compact_prompt = Some(COMPACT.into());
+            config.token_budget = None;
+            for feature in [
+                Feature::AsyncCompaction,
+                Feature::TokenBudget,
+                Feature::WakeOnAgentMessages,
+                Feature::DeferMailboxPreemption,
+            ] {
+                config.features.disable(feature).unwrap();
+            }
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    let thread = &test.codex;
+    enqueue_queue_only_agent_mail(thread, OPENING).await;
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    submit_user_input(thread, "first prompt").await;
+    wait_for_event(thread, |event| {
+        matches!(event, EventMsg::ItemStarted(started) if matches!(&started.item, TurnItem::AgentMessage(_)))
+    })
+    .await;
+    enqueue_queue_only_agent_mail(thread, LATER).await;
+    thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    release.send(()).expect("finish commentary");
+    wait_for_successful_turn(thread).await;
+    drop(hold_open);
+    let requests = server.requests().await;
+    let bodies = requests
+        .iter()
+        .map(|bytes| from_slice::<Value>(bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [opening, handoff, compact, continuation @ ..] = bodies.as_slice() else {
+        panic!("missing opener, handoff or compact request")
+    };
+    let metadata: Value = serde_json::from_str(
+        handoff["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .expect("handoff metadata"),
+    )?;
+    assert_eq!(metadata["request_kind"], "pre_compact_handoff");
+    assert!(
+        message_input_texts(opening, "user")
+            .iter()
+            .any(|text| text == "first prompt")
+    );
+    assert!(
+        message_input_texts(compact, "user")
+            .iter()
+            .any(|text| text == COMPACT)
+    );
+    for request in [handoff, compact] {
+        assert!(request["input"].to_string().contains(&text));
+        assert_eq!(
+            function_call_output_text(request, "plan-call"),
+            tool.then_some("Plan updated")
+        );
+    }
+    assert_eq!(continuation.len(), 1 + usize::from(tool));
+    assert!(
+        continuation[0]["input"]
+            .to_string()
+            .contains("Commentary summarized.")
+    );
+    let (delivery, earlier) = bodies.split_last().expect("mail delivery");
+    for request in earlier {
+        let input = request["input"].to_string();
+        assert!(!input.contains(OPENING));
+        assert!(!input.contains(LATER));
+    }
+    let mail = delivery["input"]
+        .as_array()
+        .expect("delivery input")
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .collect::<Vec<_>>();
+    assert_eq!(mail.len(), 2);
+    for (item, text) in mail.iter().zip([OPENING, LATER]) {
+        assert_eq!(item["author"], "/root/worker");
+        assert_eq!(
+            item["content"],
+            json!([{"type": "input_text", "text": text}])
+        );
+    }
+    server.shutdown().await;
+    Ok(())
 }
 
 #[test_case("first answer"; "visible_final")]

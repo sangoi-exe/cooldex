@@ -371,8 +371,9 @@ async fn steering_order_wait_allows_retirement_without_rerouting_input(standalon
     assert!(
         session
             .input_queue
-            .get_pending_input(&session.active_turn)
+            .take_for_sampling(&session.active_turn, &replacement)
             .await
+            .expect("installed sampling task")
             .0
             .is_empty()
     );
@@ -415,8 +416,9 @@ async fn steering_order_wait_allows_retirement_without_rerouting_input(standalon
         );
         let mut delivered = session
             .input_queue
-            .get_pending_input(&session.active_turn)
+            .take_for_sampling(&session.active_turn, &replacement)
             .await
+            .expect("installed sampling task")
             .0;
         let delivered_input = match delivered.pop().expect("accepted original body") {
             TurnInput::UserInput {
@@ -571,8 +573,9 @@ async fn start_only_rejects_active_turn_without_injecting() {
         Vec::<TurnInput>::new(),
         session
             .input_queue
-            .get_pending_input(&session.active_turn)
+            .take_for_sampling(&session.active_turn, &turn_context)
             .await
+            .expect("installed sampling task")
             .0
     );
 
@@ -629,8 +632,9 @@ async fn recovery_rejects_active_turn_without_injecting_or_applying_settings() {
     assert_eq!(
         session
             .input_queue
-            .get_pending_input(&session.active_turn)
+            .take_for_sampling(&session.active_turn, &turn_context)
             .await
+            .expect("installed sampling task")
             .0,
         Vec::<TurnInput>::new()
     );
@@ -669,11 +673,7 @@ async fn start_only_rejects_invalid_settings_without_injecting() {
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
         Vec::<TurnInput>::new(),
-        session
-            .input_queue
-            .get_pending_input(&session.active_turn)
-            .await
-            .0
+        session.input_queue.drain_mailbox_input_items().await.0
     );
 }
 
@@ -1210,11 +1210,7 @@ async fn admission_revalidates_constraints_before_committing() {
     assert_eq!(session.thread_settings_snapshot().await, desired_settings);
     assert!(session.active_turn.lock().await.is_none());
     assert_eq!(
-        session
-            .input_queue
-            .get_pending_input(&session.active_turn)
-            .await
-            .0,
+        session.input_queue.drain_mailbox_input_items().await.0,
         Vec::<TurnInput>::new()
     );
 }
@@ -2023,7 +2019,7 @@ async fn unavailable_pending_work_retains_mail_and_releases_reservation() {
 
 #[tokio::test]
 async fn interrupted_error_wake_keeps_automatic_origin_after_drain() {
-    let (mut session, _turn_context) = make_session_and_context().await;
+    let (mut session, turn_context) = make_session_and_context().await;
     session
         .features
         .set_enabled(Feature::WakeOnAgentMessages, false)
@@ -2053,10 +2049,15 @@ async fn interrupted_error_wake_keeps_automatic_origin_after_drain() {
             .await
             .is_some()
     );
-    let (input, _) = session
-        .input_queue
-        .get_pending_input(&session.active_turn)
-        .await;
+    assert!(
+        session
+            .input_queue
+            .take_for_sampling(&session.active_turn, &Arc::new(turn_context))
+            .await
+            .is_err()
+    );
+    // Manually drain the reserved wake to isolate its origin from the envelope.
+    let (input, _) = session.input_queue.drain_mailbox_input_items().await;
     assert!(
         matches!(input.as_slice(), [TurnInput::InterAgentCommunication(mail)] if mail.terminal_error_wake)
     );
@@ -2425,8 +2426,9 @@ async fn steer_preserves_request_origin(
     );
     let pending = session
         .input_queue
-        .get_pending_input(&session.active_turn)
+        .take_for_sampling(&session.active_turn, &turn_context)
         .await
+        .expect("installed sampling task")
         .0;
     assert_eq!(
         pending,
@@ -2516,8 +2518,9 @@ async fn scored_prompt_keeps_its_submission_item_id() {
     }
     let (pending, _) = session
         .input_queue
-        .get_pending_input(&session.active_turn)
-        .await;
+        .take_for_sampling(&session.active_turn, &turn)
+        .await
+        .expect("installed sampling task");
     for input in pending {
         let TurnInput::UserInput {
             content,

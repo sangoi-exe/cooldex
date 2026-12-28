@@ -212,9 +212,15 @@ impl SessionState {
         let invalidate_reviews = match replacement {
             HistoryReplacement::Compaction {
                 reviewer_compaction_hash,
-            } => self
-                .history
-                .replace_compacted(items, reviewer_compaction_hash.as_deref()),
+                late_goal_ids,
+            } => {
+                // Merge-safety anchor: a late goal must survive an immediate second compaction, without waking the turn.
+                for id in late_goal_ids {
+                    self.undispatched_input.record(id, None);
+                }
+                self.history
+                    .replace_compacted(items, reviewer_compaction_hash.as_deref())
+            }
             HistoryReplacement::Reset => {
                 self.turn_attribution = None;
                 self.undispatched_input = Default::default();

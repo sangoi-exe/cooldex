@@ -154,6 +154,7 @@ struct SharedConversationHistory {
 pub(crate) enum HistoryReplacement {
     Compaction {
         reviewer_compaction_hash: Option<String>,
+        late_goal_ids: Vec<codex_protocol::ResponseItemId>,
     },
     Reset,
 }
@@ -721,7 +722,7 @@ impl ContextManager {
         let Some(id) = undispatched_input_id else {
             return Ok(self.annotated_items());
         };
-        let end = crate::compact::undispatched_input_index(self.raw_items(), id)?;
+        let end = crate::compact::compaction_cut(self.annotated_items(), id)?;
         Ok(&self.items[..end])
     }
 
@@ -884,6 +885,15 @@ impl ContextManager {
     /// established the prior baseline, so future turns must fall back to full reinjection instead
     /// of diffing against stale state.
     pub(crate) fn drop_last_n_user_turns(&mut self, num_turns: u32) {
+        self.drop_last_n_user_turns_with_indices(num_turns, None);
+    }
+
+    // Merge-safety anchor: a fork that removes mail must project the same retained occurrences, including pre-turn updates and acceptance-order exclusions.
+    pub(crate) fn drop_last_n_user_turns_with_indices(
+        &mut self,
+        num_turns: u32,
+        mut source_indices: Option<&mut Vec<usize>>,
+    ) {
         if num_turns == 0 {
             return;
         }
@@ -918,42 +928,46 @@ impl ContextManager {
 
         // Apply the same acceptance boundary to the parent model window. The independent
         // transcript owns its rollback provenance even after this window is compacted.
-        let mut retained_items = snapshot[..cut_idx]
-            .iter()
-            .filter(|envelope| {
-                !source.acceptance_order().is_some_and(|boundary| {
-                    (matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "assistant")
-                        || matches!(&envelope.item, ResponseItem::FunctionCall { .. }))
-                        && RetainedInputSource::from(envelope.metadata.as_ref())
-                            .acceptance_order().is_some_and(|order| order >= boundary)
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if cut_idx == first_instruction_turn_idx
-            && let Some(first_turn_id) = snapshot[first_instruction_turn_idx].turn_id()
-        {
-            retained_items.retain_mut(|item| {
-                if item.turn_id() == Some(first_turn_id)
-                    && matches!(&item.item, ResponseItem::Message { role, .. } if role == "developer")
-                {
-                    let Some(mut content) = to_annotated_content(&mut item.item) else {
-                        return false;
-                    };
-                    content.retain(|content| {
-                        // Rebuild these from the next step's model and effort after rollback.
-                        !matches!(
-                            content.content(),
-                            ContentItem::InputText { text }
-                                if ModelSwitchInstructions::matches_text(text)
-                                    || PersistentModeState::matches_text(text)
-                        )
-                    });
-                    !content.is_empty() && set_annotated_content(&mut item.item, content).is_some()
-                } else {
-                    true
+        let mut retained_items = Vec::with_capacity(cut_idx);
+        for (index, envelope) in snapshot[..cut_idx].iter().enumerate() {
+            if source.acceptance_order().is_some_and(|boundary| {
+                (matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "assistant")
+                    || matches!(&envelope.item, ResponseItem::FunctionCall { .. }))
+                    && RetainedInputSource::from(envelope.metadata.as_ref())
+                        .acceptance_order()
+                        .is_some_and(|order| order >= boundary)
+            }) {
+                continue;
+            }
+            let mut item = envelope.clone();
+            if cut_idx == first_instruction_turn_idx
+                && let Some(first_turn_id) = snapshot[first_instruction_turn_idx].turn_id()
+                && item.turn_id() == Some(first_turn_id)
+                && matches!(&item.item, ResponseItem::Message { role, .. } if role == "developer")
+            {
+                let Some(mut content) = to_annotated_content(&mut item.item) else {
+                    continue;
+                };
+                content.retain(|content| {
+                    // Rebuild these from the next step's model and effort after rollback.
+                    !matches!(
+                        content.content(),
+                        ContentItem::InputText { text }
+                            if ModelSwitchInstructions::matches_text(text)
+                                || PersistentModeState::matches_text(text)
+                    )
+                });
+                if content.is_empty() || set_annotated_content(&mut item.item, content).is_none() {
+                    continue;
                 }
-            });
+            }
+            if let Some(indices) = source_indices.as_deref_mut() {
+                indices[retained_items.len()] = indices[index];
+            }
+            retained_items.push(item);
+        }
+        if let Some(indices) = source_indices {
+            indices.truncate(retained_items.len());
         }
 
         let mut retained_context = Arc::clone(&self.retained_context);
