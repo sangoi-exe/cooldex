@@ -7,8 +7,13 @@ use codex_protocol::items::AsyncUserInputQuestion;
 
 impl ChatWidget {
     pub(crate) fn retire_archived_input(&mut self) {
-        // A later dashboard switch can capture the displayed replay-only widget again.
-        if let Some(mut input) = self.capture_thread_input_state() {
+        // Merge-safety anchor: only outstanding work needs recovery. Restoring an idle
+        // replay-only widget would lift its delivery pause without a live attachment.
+        if (self.is_user_turn_pending_or_running()
+            || self.has_queued_follow_up_messages()
+            || !self.input_queue.pending_steers.is_empty())
+            && let Some(mut input) = self.capture_thread_input_state()
+        {
             input.retire_archived_input();
             self.restore_thread_input_state(
                 Some(input),
