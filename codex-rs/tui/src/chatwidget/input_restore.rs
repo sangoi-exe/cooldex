@@ -367,8 +367,7 @@ impl ChatWidget {
 
     pub(super) fn pop_latest_queued_composer_state(&mut self) -> Option<ThreadComposerState> {
         if let Some(user_message) = self.input_queue.queued_user_messages.pop_back() {
-            self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
-                || !self.input_queue.pending_steers.is_empty();
+            self.update_queue_recovery_after_edit();
             let history_record = self
                 .input_queue
                 .queued_user_message_history_records
@@ -391,8 +390,7 @@ impl ChatWidget {
                     .min(self.input_queue.rejected_steers_queue.len());
             }
             self.input_queue.rejected_steer_sources.pop_back();
-            self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
-                || !self.input_queue.pending_steers.is_empty();
+            self.update_queue_recovery_after_edit();
             let history_record = self
                 .input_queue
                 .rejected_steer_history_records
@@ -403,6 +401,17 @@ impl ChatWidget {
                 Vec::new(),
             ))
         }
+    }
+
+    fn update_queue_recovery_after_edit(&mut self) {
+        self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
+            || !self.input_queue.pending_steers.is_empty();
+        self.input_queue.input_interrupted &= !self.input_queue.rejected_steers_queue.is_empty()
+            || self
+                .input_queue
+                .queued_user_messages
+                .iter()
+                .any(|message| message.delivery == MessageDelivery::Unsent);
     }
 
     pub(crate) fn enqueue_rejected_steer(&mut self) -> bool {
@@ -525,11 +534,25 @@ impl ChatWidget {
                     UserMessageSource::Prompt,
                 );
             }
-        } else if let Some(combined) = self.drain_pending_messages_for_restore() {
-            self.restore_composer_state(combined);
+        } else if !self.input_queue.recovered_queue {
+            self.input_queue.input_interrupted = true;
+            self.restore_interrupted_input_if_ready();
         }
         self.refresh_pending_input_preview();
         self.request_redraw();
+    }
+
+    // Merge-safety anchor: an archive can cross multiple visible and parked lifetimes before the last receipt. Only then may its ordinary edits leave the queue.
+    pub(super) fn restore_interrupted_input_if_ready(&mut self) {
+        if self.input_queue.input_interrupted
+            && !self.input_queue.recovered_queue
+            && !self.input_queue.has_unconfirmed_messages()
+        {
+            self.input_queue.input_interrupted = false;
+            if let Some(combined) = self.drain_pending_messages_for_restore() {
+                self.restore_composer_state(combined);
+            }
+        }
     }
 
     /// Merge pending steers, queued drafts, and the current composer state into a single message.
@@ -540,7 +563,10 @@ impl ChatWidget {
     /// state stays aligned with the merged attachment list. Returns `None` when there is nothing to
     /// restore.
     fn drain_pending_messages_for_restore(&mut self) -> Option<ThreadComposerState> {
-        if self.input_queue.pending_steers.is_empty() && !self.has_queued_follow_up_messages() {
+        // A delayed receipt can make archived edits ready while a later turn has its own live steers.
+        let recover_steers =
+            !self.turn_lifecycle.agent_turn_running && !self.input_queue.pending_steers.is_empty();
+        if !recover_steers && !self.has_queued_follow_up_messages() {
             return None;
         }
 
@@ -578,12 +604,13 @@ impl ChatWidget {
             .zip(rejected_history_records.iter())
             .map(|(message, history_record)| user_message_for_restore(message, history_record))
             .collect();
-        to_merge.extend(
-            self.input_queue
-                .pending_steers
-                .drain(..)
-                .map(|steer| user_message_for_restore(steer.user_message, &steer.history_record)),
-        );
+        if recover_steers {
+            to_merge.extend(
+                self.input_queue.pending_steers.drain(..).map(|steer| {
+                    user_message_for_restore(steer.user_message, &steer.history_record)
+                }),
+            );
+        }
         let queued_messages = self
             .input_queue
             .queued_user_messages
@@ -769,8 +796,13 @@ impl ChatWidget {
             } else {
                 None
             },
-            input_interrupted: false,
+            input_interrupted: self.input_queue.input_interrupted,
         })
+    }
+
+    pub(crate) fn restore_running_input_owner(&mut self, turn_id: &str) {
+        self.turn_lifecycle.last_turn_id = Some(turn_id.to_owned());
+        self.turn_lifecycle.restore_running(true, Instant::now());
     }
 
     pub(crate) fn restore_thread_input_state(
@@ -782,12 +814,9 @@ impl ChatWidget {
             .as_ref()
             .and_then(|state| state.provider_error.clone());
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
-        let interrupted = input_state.as_ref().is_some_and(|input| {
-            input.input_interrupted
-                && (!input.reconnect_pending || input.pending_steers.is_empty())
-                && !input.has_unconfirmed_messages()
-                && !input.recovered_queue
-        });
+        let interrupted = input_state
+            .as_ref()
+            .is_some_and(|input| input.input_interrupted);
         let restored_task_running = preserve_in_flight_turn
             && !interrupted
             && input_state.as_ref().is_some_and(|state| state.task_running);
@@ -815,6 +844,7 @@ impl ChatWidget {
                 ]));
             }
             self.input_queue.recovered_queue = input_state.recovered_queue;
+            self.input_queue.input_interrupted = interrupted;
             self.current_collaboration_mode = input_state.current_collaboration_mode;
             self.active_collaboration_mask = input_state.active_collaboration_mask;
             self.restore_status_surface_overrides(input_state.status_surface_overrides);
@@ -879,9 +909,7 @@ impl ChatWidget {
             self.restore_composer_state(Default::default());
         }
         // Merge-safety anchor: consume only the settled parked input. Replaying its notice must not retry steers or finalize a newer turn.
-        if interrupted && let Some(combined) = self.drain_pending_messages_for_restore() {
-            self.restore_composer_state(combined);
-        }
+        self.restore_interrupted_input_if_ready();
         self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
             || !self.input_queue.pending_steers.is_empty();
         let effort = self.effective_reasoning_effort();

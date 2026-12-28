@@ -57,6 +57,8 @@ pub(super) struct InputQueueState {
     pub(super) rate_limit_recovery_pending: bool,
     /// Pause for user recovery (for example an image or permission failure), independent of delivery.
     pub(super) recovered_queue: bool,
+    /// Restore interrupted edits to the composer once uncertain submissions have been reconciled.
+    pub(super) input_interrupted: bool,
 }
 
 impl InputQueueState {
@@ -92,6 +94,7 @@ impl InputQueueState {
         self.startup_submission = None;
         self.clear_pending_start();
         self.recovered_queue = false;
+        self.input_interrupted = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();
         self.rejected_steers_queue.clear();
@@ -184,6 +187,7 @@ mod tests {
             .rejected_steers_queue
             .push_back(UserMessage::from("rejected"));
         state.user_turn_pending_start = true;
+        state.input_interrupted = true;
         state.submit_pending_steers_after_interrupt = true;
 
         state.clear();
@@ -191,6 +195,7 @@ mod tests {
         assert!(state.queued_user_messages.is_empty());
         assert!(state.queued_user_message_history_records.is_empty());
         assert!(!state.user_turn_pending_start);
+        assert!(!state.input_interrupted);
         assert!(state.rejected_steers_queue.is_empty());
         assert!(state.rejected_steer_history_records.is_empty());
         assert!(state.pending_steers.is_empty());

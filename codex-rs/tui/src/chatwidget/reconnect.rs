@@ -138,6 +138,7 @@ impl ChatWidget {
                     .any(|confirmed| confirmed == id)
             },
         );
+        self.restore_interrupted_input_if_ready();
         self.refresh_pending_input_preview();
     }
 

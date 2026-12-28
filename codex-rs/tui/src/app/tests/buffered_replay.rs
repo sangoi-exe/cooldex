@@ -1188,6 +1188,239 @@ async fn historical_replay_holds_accepted_start_until_matching_completion() {
 }
 
 #[tokio::test]
+async fn archived_optimistic_echo_settles_once_without_redelivering_the_queue() {
+    let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    app.chat_widget
+        .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+    app.chat_widget.apply_external_edit("opening prompt".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn {
+        client_user_message_id,
+        items,
+        ..
+    } = next_user_turn_op(&mut ops)
+    else {
+        unreachable!()
+    };
+    app.chat_widget.apply_external_edit("follow-up".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Tab));
+    app.chat_widget.apply_external_edit("draft".into());
+    app.chat_widget.retire_archived_input();
+    let receipt = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+        id.to_string(),
+        "A".into(),
+        ThreadItemPayload::UserMessage {
+            id: "opening".into(),
+            client_id: Some(client_user_message_id),
+            content: items,
+        },
+        None,
+        0,
+    ));
+    app.chat_widget
+        .handle_server_notification(receipt.clone(), None);
+    app.chat_widget.handle_server_notification(receipt, None);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "follow-up\ndraft"
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+}
+
+#[tokio::test]
+async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt() -> Result<()> {
+    for (steer, immediate) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        app.enqueue_primary_thread_session(session.clone(), vec![])
+            .await?;
+        if steer {
+            app.chat_widget
+                .handle_server_notification(turn_started_notification(id, "A"), None);
+        }
+        app.chat_widget.apply_external_edit("sent once".into());
+        app.chat_widget
+            .handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let Op::UserTurn {
+            client_user_message_id,
+            ..
+        } = next_user_turn_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        if !steer {
+            app.chat_widget
+                .bind_accepted_turn(&client_user_message_id, "A");
+        }
+        app.chat_widget.apply_external_edit("follow-up".into());
+        app.chat_widget
+            .handle_key_event(KeyEvent::from(KeyCode::Tab));
+        app.chat_widget.apply_external_edit("draft".into());
+        app.chat_widget.retire_archived_input();
+        app.ensure_thread_channel(id).mark_replay_only();
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            ["sent once", "follow-up"]
+        );
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+        let receipt = |client_id: &str| ThreadItemPayload::UserMessage {
+            id: client_id.into(),
+            client_id: Some(client_id.into()),
+            content: vec![UserInput::Text {
+                text: "sent once".into(),
+                text_elements: vec![],
+            }],
+        };
+        let items = if immediate {
+            vec![receipt(&client_user_message_id)]
+        } else {
+            vec![receipt("another-client")]
+        };
+        let prepared = super::super::resume_preparation::PreparedResume {
+            backend_id: server.backend_id(),
+            config: app.config.clone(),
+            local_settings: app.local_settings.clone(),
+            thread: AppServerStartedThread {
+                session,
+                turns: vec![test_turn("A", TurnStatus::Completed, items)],
+                blocks_direct_input: false,
+                task_tools_available: true,
+            },
+            read_only: false,
+            history_notice: None,
+            provider_error: None,
+            trust: crate::config_update::ProjectTrustObservation::known(
+                vec![],
+                app.config.cwd.to_path_buf(),
+            ),
+        };
+        Box::pin(app.activate_prepared_session(&mut tui, &mut server, prepared)).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(id));
+        if !immediate {
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                ["sent once", "follow-up"]
+            );
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+            assert!(!app.chat_widget.maybe_send_next_queued_input());
+            app.enqueue_thread_notification(
+                id,
+                ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                    id.to_string(),
+                    "A".into(),
+                    receipt(&client_user_message_id),
+                    None,
+                    0,
+                )),
+            )
+            .await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "follow-up\ndraft"
+        );
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                AppEvent::CodexOp(Op::UserTurn { .. }) | AppEvent::ReleasePickerInput { .. }
+            ))
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_replacement_keeps_omitted_running_owner_until_its_terminal() -> Result<()> {
+    for (header, owner, outcome) in [
+        (None, "A", TurnStatus::Completed),
+        (Some(TurnStatus::Completed), "A", TurnStatus::Interrupted),
+        (Some(TurnStatus::InProgress), "B", TurnStatus::Completed),
+    ] {
+        let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let (mut before, _tx, _rx, _submitted) = make_chatwidget_manual_with_sender().await;
+        let id = ThreadId::new();
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        before.handle_thread_session(session.clone());
+        before.handle_server_notification(turn_started_notification(id, "A"), None);
+        before.apply_external_edit("follow-up".into());
+        before.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        before.apply_external_edit("draft".into());
+        app.agents_overview
+            .input_states
+            .insert(id, before.capture_thread_input_state().unwrap());
+        let turns = header
+            .into_iter()
+            .map(|status| test_turn("B", status, vec![]))
+            .collect();
+        app.enqueue_primary_thread_session(session, turns).await?;
+        let parked = app.agents_overview.input_states.remove(&id).unwrap();
+        app.restore_session_draft(id, parked, None).await;
+        let other = if owner == "A" { "B" } else { "A" };
+        app.enqueue_thread_notification(
+            id,
+            turn_completed_notification(id, other, TurnStatus::Completed),
+        )
+        .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        assert_eq!(
+            app.active_turn_id_for_thread(id).await.as_deref(),
+            Some(owner)
+        );
+        assert_eq!(app.chat_widget.last_turn_id(), Some(owner));
+        assert!(app.chat_widget.is_agent_turn_running());
+        assert_eq!(app.chat_widget.queued_user_message_texts(), ["follow-up"]);
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        app.enqueue_thread_notification(
+            id,
+            turn_completed_notification(id, owner, outcome.clone()),
+        )
+        .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        assert_eq!(app.active_turn_id_for_thread(id).await, None);
+        if outcome == TurnStatus::Interrupted {
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "follow-up\ndraft"
+            );
+        } else {
+            let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+                unreachable!()
+            };
+            assert_eq!(
+                items,
+                vec![UserInput::Text {
+                    text: "follow-up".into(),
+                    text_elements: vec![]
+                }]
+            );
+        }
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Result<()> {
     for (receipt, status, archived) in [
         (true, TurnStatus::Completed, false),

@@ -18,6 +18,13 @@ impl App {
             })
             && server.attach_picker_restore(id)
         {
+            // A pending discovery may already have consumed the old archive on this stream.
+            self.agents_overview.removed_threads.remove(&id);
+            if let Some(pending) = self.agents_overview.refresh_notifications.get_mut(&id) {
+                pending.retain(|notification| {
+                    !matches!(notification, ServerNotification::ThreadArchived(_))
+                });
+            }
             self.navigation.replaced_attachment(server.backend_id(), id);
         }
     }

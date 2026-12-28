@@ -951,6 +951,14 @@ impl ThreadInputState {
         self.user_turn_pending_start
     }
 
+    pub(crate) fn running_input_owner(&self) -> Option<&str> {
+        if self.agent_turn_running && !self.user_turn_pending_start {
+            self.input_turn_id.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn retire_archived_input(&mut self) {
         self.questions = None;
         // Merge-safety anchor: disposal is not delivery evidence. Keep uncertain sends identified and return ordinary follow-ups to the editor.
@@ -967,8 +975,11 @@ impl ThreadInputState {
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.retire_turn_ownership();
-        self.input_interrupted |=
-            !self.queued_user_messages.is_empty() || !self.rejected_steers_queue.is_empty();
+        self.input_interrupted |= !self.rejected_steers_queue.is_empty()
+            || self
+                .queued_user_messages
+                .iter()
+                .any(|message| message.delivery == MessageDelivery::Unsent);
         self.reconnect_pending = !self.pending_steers.is_empty() || self.has_unconfirmed_messages();
     }
 
@@ -1035,7 +1046,7 @@ impl ThreadInputState {
                     return;
                 }
             }
-            self.input_interrupted = interrupted;
+            self.input_interrupted |= interrupted && !self.recovered_queue;
             self.retire_turn_ownership();
         }
     }

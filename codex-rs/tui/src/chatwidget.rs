@@ -1314,20 +1314,20 @@ impl ChatWidget {
         }
 
         // Servers may omit media from receipts, so prefer the submission identity.
-        if client_id.is_some() && self.last_rendered_user_message_client_id.as_deref() == client_id
-        {
-            return;
-        }
-
-        if self
-            .input_queue
-            .pending_steers
-            .front()
-            .is_some_and(|pending| match client_id {
-                Some(client_id) => pending.client_id == client_id,
-                // Older app servers do not echo submission IDs.
-                None => pending.compare_key == Self::pending_steer_compare_key_from_items(items),
-            })
+        let duplicate = client_id.is_some()
+            && self.last_rendered_user_message_client_id.as_deref() == client_id;
+        if !duplicate
+            && self
+                .input_queue
+                .pending_steers
+                .front()
+                .is_some_and(|pending| match client_id {
+                    Some(client_id) => pending.client_id == client_id,
+                    // Older app servers do not echo submission IDs.
+                    None => {
+                        pending.compare_key == Self::pending_steer_compare_key_from_items(items)
+                    }
+                })
         {
             if let Some(pending) = self.input_queue.pending_steers.pop_front() {
                 // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
@@ -1351,9 +1351,10 @@ impl ChatWidget {
                 );
                 self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
             }
-        } else if self.last_rendered_user_message_display.as_ref() != Some(&display) {
+        } else if !duplicate && self.last_rendered_user_message_display.as_ref() != Some(&display) {
             self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
         }
+        // Merge-safety anchor: an optimistic display duplicate can still be the first receipt for an uncertain send.
         if let Some(client_id) = client_id
             && self.input_queue.queued_user_messages.iter().any(|message| {
                 matches!(&message.delivery, MessageDelivery::Unconfirmed(Some(id)) if id == client_id)

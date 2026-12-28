@@ -13,6 +13,148 @@ use std::sync::atomic::Ordering;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
+async fn archive_and_receive(
+    app: &mut App,
+    server: &mut AppServerSession,
+    id: ThreadId,
+) -> Result<()> {
+    server.thread_archive(id).await?;
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = server.next_event().await.expect("live connection");
+            if let AppServerEvent::ServerNotification(notification) = &event.event
+                && matches!(notification.as_ref(), ServerNotification::ThreadArchived(archive) if archive.thread_id == id.to_string())
+            {
+                break event;
+            }
+        }
+    }).await?;
+    Box::pin(app.handle_backend_event(server, event)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_cannot_retire_a_fresh_picker_answer_after_back() -> Result<()> {
+    use crate::app::backend_sessions::BackendSessions;
+    use crate::app::view_navigation::Direction;
+
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
+    crate::legacy_core::config::set_project_trust_level(
+        app.config.codex_home.as_path(),
+        app.config.cwd.as_path(),
+        codex_protocol::config_types::TrustLevel::Trusted,
+    )
+    .map_err(std::io::Error::other)?;
+    let saved = ThreadId::from_string(
+        &app_test_support::create_fake_rollout(
+            app.config.codex_home.as_path(),
+            "2025-01-05T12-00-00",
+            "2025-01-05T12:00:00Z",
+            "Restored conversation",
+            Some(&app.config.model_provider_id),
+            None,
+        )
+        .expect("saved conversation"),
+    )?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let first = server.start_thread(&app.config).await?;
+    let first_id = first.session.thread_id;
+    app.agents_overview
+        .blank_sessions
+        .insert(first_id, first.clone());
+    app.enqueue_primary_thread_session(first.session, first.turns)
+        .await?;
+    app.record_conversation(server.backend_id());
+
+    // Hold the actual discovery response until the newly attached editor has been parked.
+    app.refresh_agents_overview_threads(&server);
+    let held = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("discovery response");
+            if let AppEvent::AgentsOverviewThreadsLoaded { request_id, result } = event {
+                assert_eq!(app.agents_overview.request_id, Some(request_id));
+                return (request_id, result.expect("discovery succeeded"));
+            }
+        }
+    })
+    .await?;
+    archive_and_receive(&mut app, &mut server, saved).await?;
+    assert!(app.agents_overview.removed_threads.contains(&saved));
+    let outcome = Box::pin(crate::resume_picker::restore_in_picker(
+        server.request_view(),
+        &app.config,
+        Some(first_id),
+        saved,
+        false,
+    ))
+    .await?;
+    Box::pin(app.apply_resume_picker_outcome(&mut tui, &mut server, outcome)).await?;
+    app.record_conversation(server.backend_id());
+    assert_eq!(app.current_displayed_thread_id(), Some(saved));
+    assert!(!app.agents_overview.removed_threads.contains(&saved));
+
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ItemCompleted(
+            codex_app_server_protocol::ItemCompletedNotification::new(
+                saved.to_string(),
+                "fresh-turn".into(),
+                ThreadItemPayload::AgentMessage {
+                    id: "fresh-question".into(),
+                    text: String::new(),
+                    phase: None,
+                    memory_citation: None,
+                    delivery: None,
+                    questions: Some(vec![codex_protocol::items::AsyncUserInputQuestion {
+                        title: "Which environment?".into(),
+                        options: None,
+                    }]),
+                },
+                None,
+                0,
+            ),
+        ),
+        None,
+    );
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    app.chat_widget.handle_paste("New answer".into());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    let mut backends = BackendSessions::new(server);
+    let slot = backends.displayed;
+    Box::pin(app.navigate_views(&mut tui, &mut backends, Direction::Back)).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(first_id));
+    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+    assert_eq!(app.agents_overview.request_id, Some(held.0));
+    app.apply_agents_overview_thread_refresh(backends.session_at(slot), held.0, Ok(held.1));
+    assert!(!app.agents_overview.removed_threads.contains(&saved));
+    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+    Box::pin(app.navigate_views(&mut tui, &mut backends, Direction::Forward)).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(saved));
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert!(render_bottom_popup(&app.chat_widget, 80).contains("New answer"));
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+    Box::pin(app.navigate_views(&mut tui, &mut backends, Direction::Back)).await?;
+    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+    // Even when a removal still needs replay for row membership, only the live event owns the editor.
+    app.replay_agents_overview_notification(&ServerNotification::ThreadArchived(
+        ThreadArchivedNotification {
+            thread_id: saved.to_string(),
+        },
+    ));
+    assert!(!app.agents_overview.threads.contains_key(&saved));
+    assert!(app.agents_overview.input_states[&saved].questions.is_some());
+    archive_and_receive(&mut app, backends.session_at_mut(slot), saved).await?;
+    assert!(app.agents_overview.removed_threads.contains(&saved));
+    assert!(app.agents_overview.input_states[&saved].questions.is_none());
+    backends.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn overview_show_more_refills_archived_rows_and_retries_without_losing_rows() -> Result<()> {
     check_discovery(/*mixed_sources*/ false).await?;

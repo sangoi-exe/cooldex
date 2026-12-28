@@ -944,24 +944,40 @@ impl App {
         pending_settings: Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     ) {
         // Merge-safety anchor: a same-thread picker draft may bypass the overview map. Reconcile it against the attached page before releasing anything.
-        let (running, confirmed) = if let Some(channel) = self.thread_event_channels.get(&thread_id)
-        {
-            let store = channel.store.lock().await;
-            let confirmed = ThreadEventStore::settle_replay_input(
-                store.turns.iter(),
-                store.buffer.iter(),
-                &mut input,
-            )
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-            (store.active_turn_id().is_some(), confirmed)
-        } else {
-            (false, Vec::new())
-        };
+        let (writable, running, confirmed) =
+            if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+                let writable = channel.attachment() == ThreadEventAttachment::Live
+                    && !self.agent_navigation.is_parent_owned(thread_id)
+                    && !self.chat_widget.is_external_writer_view()
+                    && !self.chat_widget.has_provider_error();
+                let mut store = channel.store.lock().await;
+                let confirmed = ThreadEventStore::settle_replay_input(
+                    store.turns.iter(),
+                    store.buffer.iter(),
+                    &mut input,
+                )
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+                // Merge-safety anchor: a replacement page may omit an already running owner. Restore its identity only after matching terminals and later live starts have had priority.
+                if writable
+                    && store.active_turn_id().is_none()
+                    && let Some(owner) = input.running_input_owner()
+                {
+                    if !self.chat_widget.is_agent_turn_running() {
+                        self.chat_widget.restore_running_input_owner(owner);
+                    }
+                    if let Some(running) = self.chat_widget.last_turn_id() {
+                        store.set_active_turn_id(running.to_owned());
+                    }
+                }
+                (writable, store.active_turn_id().is_some(), confirmed)
+            } else {
+                (false, false, Vec::new())
+            };
         let reconnect = input.reconnect_pending || input.has_unconfirmed_messages();
-        let preserve_in_flight_turn = !self.chat_widget.is_external_writer_view()
-            && ((!reconnect && input.has_pending_start()) || running);
+        let preserve_in_flight_turn =
+            writable && ((!reconnect && input.has_pending_start()) || running);
         if reconnect {
             self.chat_widget
                 .restore_reconnected_input(Some(input), &confirmed);
@@ -981,7 +997,7 @@ impl App {
             self.chat_widget
                 .set_queue_autosend_suppressed(/*suppressed*/ true);
         }
-        if !preserve_in_flight_turn && !self.navigation.intermediate_parent(thread_id) {
+        if writable && !preserve_in_flight_turn && !self.navigation.intermediate_parent(thread_id) {
             self.chat_widget.maybe_send_next_queued_input();
         }
     }

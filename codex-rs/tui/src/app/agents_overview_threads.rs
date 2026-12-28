@@ -56,12 +56,16 @@ fn detail_thread_ids<'a>(threads: impl Iterator<Item = &'a Thread>) -> Vec<Threa
 
 impl App {
     pub(super) fn remove_agents_overview_thread(&mut self, thread_id: ThreadId) {
-        self.prepare_agents_overview_removal(&std::collections::HashSet::from([thread_id]));
-        self.agents_overview.removed_threads.insert(thread_id);
         self.agents_overview.detached_answers.remove(&thread_id);
         if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
             input.questions = None;
         }
+        self.remove_agents_overview_row(thread_id);
+    }
+
+    fn remove_agents_overview_row(&mut self, thread_id: ThreadId) {
+        self.prepare_agents_overview_removal(&std::collections::HashSet::from([thread_id]));
+        self.agents_overview.removed_threads.insert(thread_id);
         self.agents_overview.unread.remove(&thread_id);
         if let Some(Some(thread)) = self.agents_overview.threads.remove(&thread_id)
             && !thread.ephemeral
@@ -168,7 +172,12 @@ impl App {
                 self.agents_overview.activity.remove(&thread_id);
                 self.agents_overview.last_messages.remove(&thread_id);
                 self.agents_overview.usage.remove(&thread_id);
-                self.remove_agents_overview_thread(thread_id);
+                // Merge-safety anchor: replay reconciles row membership, not editors parked since the live removal.
+                if replay {
+                    self.remove_agents_overview_row(thread_id);
+                } else {
+                    self.remove_agents_overview_thread(thread_id);
+                }
                 self.agents_overview.refresh_thread_ids.remove(&thread_id);
             }
             ServerNotification::ThreadUnarchived(_) => {
