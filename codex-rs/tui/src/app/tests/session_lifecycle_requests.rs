@@ -5622,6 +5622,16 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
                 app.config.cli_auth_credentials_store_mode = codex_login::AuthCredentialsStoreMode::File;
                 app.local_settings.user_config_path = codex_home.path().join("config.toml").abs();
+                // Merge-safety anchor: both embedded servers reload the home during a switch.
+                // Neither catalog discovery nor analytics should depend on a live service.
+                let backend = wiremock::MockServer::start().await;
+                let catalog = codex_models_manager::bundled_models_response()?;
+                let catalog_path = codex_home.path().join("models.json");
+                std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
+                app.config.model_catalog = Some(catalog);
+                app.config.model_provider.base_url = Some(format!("{}/v1", backend.uri()));
+                app.config.chatgpt_base_url = format!("{}/backend-api", backend.uri());
+                app.config.analytics_enabled = Some(false);
                 let local_project = tempdir()?;
                 std::fs::create_dir(local_project.path().join(".git"))?;
                 std::fs::write(local_project.path().join(".git/HEAD"), "ref: refs/heads/main\n")?;
@@ -5653,6 +5663,11 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 std::fs::write(
                     &app.local_settings.user_config_path,
                     toml::to_string(&serde_json::json!({
+                        "analytics": { "enabled": false },
+                        "model_catalog_json": catalog_path,
+                        "openai_base_url": app.config.model_provider.base_url,
+                        "chatgpt_base_url": app.config.chatgpt_base_url,
+                        "cli_auth_credentials_store": "file",
                         "projects": { (project_key.clone()): { "trust_level": "trusted" } },
                         "tui": { "default_hosts": expected_defaults },
                     }))?,
