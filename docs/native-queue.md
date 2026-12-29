@@ -13,7 +13,7 @@ ctest --test-dir build/native-queue --output-on-failure --no-tests=error
 build/native-queue/queue_scenarios election
 ```
 
-The other scenarios are `dispatch`, `receipt`, `navigation` and `capacity`. Omit the name to run them all. A mismatch ends the program with a diagnostic and nonzero status, including in Release builds.
+The other scenarios are `dispatch`, `receipt`, `navigation`, `capacity`, `cohort`, `uncertain` and `refusal`. Omit the name to run them all. A mismatch ends the program with a diagnostic and nonzero status, including in Release builds.
 
 ## Use the reducer
 
@@ -21,8 +21,8 @@ Zero-initialize a [Book](../native/queue/queue.h) and use a single ordered calle
 
 - `Focus` sets the visible conversation and its writable flag. Switching does not detach or rebuild a queue. A parked conversation still receives its own terminal events and receipts.
 - `Enter` starts an idle turn, submits a steer on a running turn or queues behind an outstanding start. Bind the returned start attempt to a nonzero, unique turn with `Started`. `Tab` only queues. A full 64-row conversation rejects an additional row without changing the book.
-- `Receipt`, `Reject` and `Uncertain` identify a steer by attempt, never by text. An uncertain transmission blocks automatic release until its receipt. It does not block deliberate input. Normal completion does not prove delivery of a pending steer.
-- `Esc` elects the current pending steers and requests an interrupt. Only the matching `Interrupted` terminal enables retry. A matching `Completed` wins the race instead. A late receipt before the first retry can still cancel it. If the last election disappears, queued and rejected edits from that interruption return to their editors, not to the model. A later edit does not belong to that decision.
+- `Receipt`, `Reject` and `Uncertain` identify an outstanding steer by attempt, never by text. An uncertain transmission blocks automatic release until its exact receipt or refusal, even when the uncertainty arrives after an interruption. It does not block deliberate input. Normal completion does not prove delivery. A later refusal makes that steer eligible as a definite rejection. Further events for a settled attempt have no effect.
+- `Esc` elects pending steers whose delivery is not already uncertain. Only the matching `Interrupted` terminal enables retry. A matching `Completed` wins the race instead. Each interruption protects its own queued and rejected edits until its first retry starts. If receipts or refusals eliminate every selected retry before that start, those edits return to their editors instead. A later edit or a retry from another interruption does not change that decision.
 - Apply the whole delivery batch before `Poll`. Poll a writable foreground slot to collect at most one effect per call. Restore edits first, then start surviving retries, definite rejections and ordinary queued prompts, in that priority order and FIFO within each class. An answer stays separate and carries its source on both start and restoration. Deliver the returned effect before polling again.
 
 This slice assumes successful handoff of start and interrupt requests. It models explicit events, not a transport, renderer, persisted replay, account or real-time concurrency. The fixed book has no allocator or global mutable state.
