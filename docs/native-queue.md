@@ -2,6 +2,8 @@
 
 This standalone Linux x86-64 module runs **without a Codex session**. It does not send messages to a model. The C++20 [trace program](../native/queue/scenarios.cpp) supplies events and prints actual effects. The [assembly reducer](../native/queue/queue.S) decides which occurrence, if any, to dispatch, retry or return to an editor.
 
+The [native chat window](../native/prototype/TRY.md) links this same reducer to the app-server. It uses one active text turn, explicit release after a refused start and no automatic follow-up. The standalone scenarios below also cover steering, queueing and reconnection policies that the window does not expose.
+
 ## Build and run
 
 From the repository root, use CMake 3.20 or later and GCC or Clang with a compatible assembler:

@@ -477,6 +477,8 @@ Codex supports running connected app-server and exec-server on different operati
 
 ## Cooldex Root Atlas
 
+- [Native chat](native/prototype/TRY.md) — `native/prototype/` builds the WSLg client. `transport.cpp` starts the private stdio app-server and browser launcher. `desk.cpp` handles the session and login; `turn.cpp` binds server events to the assembly reducer. `main.cpp` connects the embedded Tcl/Tk view to the session. `desk_test.cpp` exercises the protocol boundary without a real account.
+
 - [Native input queue](docs/native-queue.md) — independent Linux x86-64 CMake target in `native/queue/`. `queue.S` owns delivery decisions; `queue.h` defines the shared layout and `scenarios.cpp` drives and checks the observable effects. This module is not linked to the Rust application.
 
 - `/home/lucas/work/codex/AGENTS.md` — durable workspace policy, exact upstream core,
