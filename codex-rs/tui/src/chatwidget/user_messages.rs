@@ -1035,6 +1035,33 @@ impl QueueRecovery<'_> {
         self.history.push_front(steer.history_record);
     }
 
+    // A receipt can cancel the last retry before writable dequeue. Never substitute an unrelated edit.
+    pub(super) fn confirm(self, idle: bool, confirmed: impl Fn(&str) -> bool) {
+        self.pending
+            .retain(|pending| !confirmed(&pending.client_id));
+        let mut removed_retry = false;
+        let mut index = 0;
+        self.queue.retain(|message| {
+            if message.delivery.receipt_id().is_some_and(&confirmed) {
+                removed_retry |= matches!(message.delivery, MessageDelivery::Retry(_));
+                self.history.remove(index);
+                false
+            } else {
+                index += 1;
+                true
+            }
+        });
+        if idle
+            && removed_retry
+            && !self
+                .queue
+                .iter()
+                .any(|message| matches!(message.delivery, MessageDelivery::Retry(_)))
+        {
+            self.mark(MessageDelivery::Interrupted);
+        }
+    }
+
     fn mark(self, ordinary: fn(Option<String>) -> MessageDelivery) {
         let disposition = |source, id| {
             if source == UserMessageSource::QuestionAnswer {
@@ -1078,23 +1105,6 @@ impl QueueRecovery<'_> {
             self.history.push_front(record);
         }
     }
-}
-
-pub(super) fn remove_confirmed_messages(
-    queue: &mut VecDeque<QueuedUserMessage>,
-    history: &mut VecDeque<UserMessageHistoryRecord>,
-    confirmed: impl Fn(&str) -> bool,
-) {
-    let mut index = 0;
-    queue.retain(|message| {
-        if message.delivery.receipt_id().is_some_and(&confirmed) {
-            history.remove(index);
-            false
-        } else {
-            index += 1;
-            true
-        }
-    });
 }
 
 impl ThreadInputState {
@@ -1209,28 +1219,9 @@ impl ThreadInputState {
             }
         }
         if !confirmed.is_empty() {
-            let idle_retry = !self.user_turn_pending_start
-                && !self.agent_turn_running
-                && self
-                    .queued_user_messages
-                    .iter()
-                    .any(|message| matches!(message.delivery, MessageDelivery::Retry(_)));
-            self.pending_steers
-                .retain(|pending| !confirmed.contains(pending.client_id.as_str()));
-            remove_confirmed_messages(
-                &mut self.queued_user_messages,
-                &mut self.queued_user_message_history_records,
-                |id| confirmed.contains(id),
-            );
-            // A parked retry can be acknowledged after the interruption but before its first writable dequeue. Do not substitute an unrelated queued or rejected edit.
-            if idle_retry
-                && !self
-                    .queued_user_messages
-                    .iter()
-                    .any(|message| matches!(message.delivery, MessageDelivery::Retry(_)))
-            {
-                self.queue_recovery().mark(MessageDelivery::Interrupted);
-            }
+            let idle = !self.user_turn_pending_start && !self.agent_turn_running;
+            self.queue_recovery()
+                .confirm(idle, |id| confirmed.contains(id));
         }
         if let Some(status) = terminal {
             let interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;

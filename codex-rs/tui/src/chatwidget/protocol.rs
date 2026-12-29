@@ -501,9 +501,6 @@ impl ChatWidget {
                     ..
                 } = item
                 {
-                    self.input_queue
-                        .pending_steers
-                        .retain(|steer| steer.client_id != *id);
                     self.reconcile_recovered_messages(std::slice::from_ref(id));
                 }
             }

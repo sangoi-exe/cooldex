@@ -759,6 +759,12 @@ impl ChatWidget {
         let restored_task_running =
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
         if let Some(input_state) = input_state {
+            let needs_receipts =
+                input_state.reconnect_pending || input_state.has_unconfirmed_messages();
+            // Merge-safety anchor: older uncertain input does not disconnect the running owner's elected steers.
+            let continued_election = needs_receipts
+                && !input_state.reconnect_pending
+                && input_state.running_input_owner().is_some();
             self.restore_question_state(input_state.questions);
             // Merge-safety anchor: primary attachment replays before restoring the draft; a matching start has already become the running owner.
             let already_running = self.turn_lifecycle.agent_turn_running
@@ -791,7 +797,7 @@ impl ChatWidget {
                     && (self.turn_lifecycle.agent_turn_running || input_state.agent_turn_running),
                 Instant::now(),
             );
-            self.input_queue.retry_steer_ids = if preserve_in_flight_turn {
+            self.input_queue.retry_steer_ids = if preserve_in_flight_turn || continued_election {
                 input_state.retry_steer_ids
             } else {
                 Vec::new()
@@ -808,9 +814,19 @@ impl ChatWidget {
             } else {
                 self.input_queue.pending_steers.clear();
                 for pending in pending_steers.into_iter().rev() {
+                    if continued_election
+                        && pending.eligible_for_retry()
+                        && self
+                            .input_queue
+                            .retry_steer_ids
+                            .contains(&pending.client_id)
+                    {
+                        self.input_queue.pending_steers.push_front(pending);
+                        continue;
+                    }
                     queued_user_messages.push_front(QueuedUserMessage {
                         source: pending.source,
-                        delivery: if input_state.reconnect_pending {
+                        delivery: if needs_receipts {
                             MessageDelivery::Unconfirmed(Some(pending.client_id))
                         } else if pending.manual_hold {
                             MessageDelivery::Held(Some(pending.client_id))

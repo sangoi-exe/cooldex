@@ -602,9 +602,24 @@ async fn evicted_voice_marker_survives_widget_snapshot_for_late_reasoning() {
 // Merge-safety anchor: parking can occur on either side of the interruption; an exact receipt still cancels that retry.
 #[tokio::test]
 async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -> Result<()> {
-    for (interrupted_away, confirmed) in
-        [(false, false), (false, true), (true, false), (true, true)]
-    {
+    enum EarlierInput {
+        None,
+        ArchivedOpener,
+        ArchivedOpenerAndLatePeer,
+    }
+    use EarlierInput::ArchivedOpener;
+    use EarlierInput::ArchivedOpenerAndLatePeer;
+    for (interrupted_away, confirmed, earlier) in [
+        (false, false, EarlierInput::None),
+        (false, true, EarlierInput::None),
+        (true, false, EarlierInput::None),
+        (true, true, EarlierInput::None),
+        (false, false, ArchivedOpener),
+        (false, true, ArchivedOpener),
+        (true, false, ArchivedOpener),
+        (true, true, ArchivedOpener),
+        (false, false, ArchivedOpenerAndLatePeer),
+    ] {
         let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let id = super::external_writer_fork_tests::saved_conversation(&app)?;
@@ -634,6 +649,40 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
             ],
         )
         .await?;
+        let receipt_for = |turn: &str, item: &str, op: Op| {
+            let Op::UserTurn {
+                client_user_message_id,
+                items,
+                ..
+            } = op
+            else {
+                unreachable!()
+            };
+            ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                id.to_string(),
+                turn.into(),
+                ThreadItemPayload::UserMessage {
+                    id: item.into(),
+                    client_id: Some(client_user_message_id),
+                    content: items,
+                },
+                None,
+                0,
+            ))
+        };
+        let older = (!matches!(earlier, EarlierInput::None)).then(|| {
+            app.chat_widget.apply_external_edit("older opener".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let receipt = receipt_for("older", "opening", next_user_turn_op(&mut ops));
+            app.chat_widget.retire_archived_input();
+            assert!(
+                app.chat_widget
+                    .capture_thread_input_state()
+                    .unwrap()
+                    .has_unconfirmed_messages()
+            );
+            receipt
+        });
         app.enqueue_thread_notification(id, turn_started_notification(id, "A"))
             .await?;
         app.drain_active_thread_events(&mut tui).await?;
@@ -661,6 +710,12 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
         );
         app.chat_widget.handle_key_event(KeyCode::Esc.into());
         assert!(std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::Interrupt)));
+        // A steer submitted after Esc is not part of the election and still needs its own receipt on return.
+        let peer = matches!(earlier, ArchivedOpenerAndLatePeer).then(|| {
+            app.chat_widget.apply_external_edit("unelected peer".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            receipt_for("A", "peer", next_user_turn_op(&mut ops))
+        });
         let side = ThreadId::new();
         app.thread_event_channels.insert(
             side,
@@ -716,6 +771,17 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
         assert!(submissions().is_empty());
         Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
         assert_eq!(app.active_thread_id, Some(id));
+        if let Some(receipt) = older {
+            assert!(submissions().is_empty());
+            assert!(
+                app.chat_widget
+                    .capture_thread_input_state()
+                    .unwrap()
+                    .has_unconfirmed_messages()
+            );
+            app.enqueue_thread_notification(id, receipt).await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
         if !interrupted_away {
             assert!(submissions().is_empty());
             assert_eq!(
@@ -725,6 +791,23 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
             app.enqueue_thread_notification(id, terminal).await?;
             app.drain_active_thread_events(&mut tui).await?;
         }
+        if let Some(receipt) = peer {
+            assert!(submissions().is_empty());
+            assert!(
+                app.chat_widget
+                    .capture_thread_input_state()
+                    .unwrap()
+                    .has_unconfirmed_messages()
+            );
+            app.enqueue_thread_notification(id, receipt).await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
+        assert!(
+            !app.chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .has_unconfirmed_messages()
+        );
         let expected = if confirmed { vec![] } else { vec![items] };
         assert_eq!(submissions(), expected);
         assert!(

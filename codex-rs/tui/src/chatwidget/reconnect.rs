@@ -65,9 +65,13 @@ impl ChatWidget {
     ) {
         let running = self.turn_lifecycle.agent_turn_running;
         let reconnect_pending = input.as_ref().is_some_and(|input| input.reconnect_pending);
+        let idle = input.as_ref().map_or_else(
+            || !self.input_queue.user_turn_pending_start && !running,
+            |input| !input.user_turn_pending_start && !input.agent_turn_running,
+        );
         if let Some(mut input) = input {
             // Navigation can continue an unresolved recovery while new steers are in flight.
-            input.reconnect_pending |= input.has_unconfirmed_messages();
+            let needs_receipts = reconnect_pending || input.has_unconfirmed_messages();
             // Pending operations without a user message have no receipt to reconcile.
             if input.user_turn_pending_start
                 && input.pending_user_message_client_id.is_none()
@@ -82,7 +86,7 @@ impl ChatWidget {
             {
                 input.queued_user_messages.push_front(QueuedUserMessage {
                     source: input.safety_buffering_source,
-                    delivery: if input.reconnect_pending {
+                    delivery: if needs_receipts {
                         MessageDelivery::Unconfirmed(input.pending_user_message_client_id.take())
                     } else {
                         MessageDelivery::Unsent
@@ -92,7 +96,7 @@ impl ChatWidget {
                 input
                     .queued_user_message_history_records
                     .push_front(UserMessageHistoryRecord::UserMessageText);
-                if !input.reconnect_pending {
+                if !needs_receipts {
                     input.hold_queued_input();
                 }
             }
@@ -110,7 +114,7 @@ impl ChatWidget {
             );
         }
         if !confirmed_message_ids.is_empty() {
-            self.reconcile_recovered_messages(confirmed_message_ids);
+            self.apply_receipts(confirmed_message_ids, idle);
         }
         if reconnect_pending
             && let Some(message) = self
@@ -134,15 +138,17 @@ impl ChatWidget {
     }
 
     pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
-        super::user_messages::remove_confirmed_messages(
-            &mut self.input_queue.queued_user_messages,
-            &mut self.input_queue.queued_user_message_history_records,
-            |id| {
-                confirmed_message_ids
-                    .iter()
-                    .any(|confirmed| confirmed == id)
-            },
-        );
+        let idle =
+            !self.input_queue.user_turn_pending_start && !self.turn_lifecycle.agent_turn_running;
+        self.apply_receipts(confirmed_message_ids, idle);
+    }
+
+    fn apply_receipts(&mut self, confirmed_message_ids: &[String], idle: bool) {
+        self.input_queue.queue_recovery().confirm(idle, |id| {
+            confirmed_message_ids
+                .iter()
+                .any(|confirmed| confirmed == id)
+        });
         self.restore_interrupted_input_if_ready();
         self.refresh_pending_input_preview();
     }

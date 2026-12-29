@@ -491,6 +491,114 @@ fn acknowledge_steer(app: &mut App, id: ThreadId, op: Op) {
     );
 }
 
+#[tokio::test]
+async fn permissions_dismissal_never_substitutes_edits_for_a_confirmed_retry() -> Result<()> {
+    for (early, survivor) in [(true, false), (false, false), (false, true)] {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let id = ThreadId::new();
+        app.chat_widget
+            .handle_thread_session_quiet(test_thread_session(id, app.config.cwd.to_path_buf()));
+        app.chat_widget
+            .handle_server_notification(turn_started_notification(id, "turn"), None);
+        app.chat_widget.apply_external_edit("queued".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        app.chat_widget.apply_external_edit("rejected".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let _ = next_user_turn_op(&mut ops);
+        assert!(app.chat_widget.enqueue_rejected_steer(None));
+        app.chat_widget.apply_external_edit("confirmed".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let confirmed = next_user_turn_op(&mut ops);
+        if survivor {
+            app.chat_widget.apply_external_edit("survivor".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let _ = next_user_turn_op(&mut ops);
+        }
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        assert!(std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::Interrupt)));
+        app.chat_widget.apply_external_edit("/permissions".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let mut opened = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppEvent::OpenPermissionsPopup => {
+                    Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+                    opened = true;
+                }
+                AppEvent::CodexOp(Op::UserTurn { .. })
+                | AppEvent::SubmitThreadOp {
+                    op: Op::UserTurn { .. },
+                    ..
+                } => panic!("unexpected submission before interruption"),
+                _ => {}
+            }
+        }
+        assert!(opened && !app.chat_widget.no_modal_or_popup_active());
+        app.chat_widget.apply_external_edit("draft".into());
+        let terminal = turn_completed_notification(id, "turn", TurnStatus::Interrupted);
+        if early {
+            acknowledge_steer(&mut app, id, confirmed);
+            app.chat_widget.handle_server_notification(terminal, None);
+        } else {
+            app.chat_widget.handle_server_notification(terminal, None);
+            acknowledge_steer(&mut app, id, confirmed);
+        }
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        let mut closed = false;
+        let mut settled = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                AppEvent::SettingsSelectionClosed => closed = true,
+                AppEvent::SettingsSelectionSettled => {
+                    assert!(closed);
+                    settled = true;
+                }
+                AppEvent::CodexOp(Op::UserTurn { .. })
+                | AppEvent::SubmitThreadOp {
+                    op: Op::UserTurn { .. },
+                    ..
+                } => panic!("unexpected posted submission"),
+                _ => continue,
+            }
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+        assert!(settled && app.chat_widget.no_modal_or_popup_active());
+        if survivor {
+            let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+                unreachable!()
+            };
+            assert_eq!(
+                items,
+                [UserInput::Text {
+                    text: "survivor".into(),
+                    text_elements: vec![]
+                }]
+            );
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                ["rejected", "queued"]
+            );
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+        } else {
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "rejected\nqueued\ndraft"
+            );
+        }
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
 // Merge-safety anchor: typed rejection identifies a specific steer even when an earlier receipt is outstanding.
 #[tokio::test]
 async fn typed_steer_rejection_recovers_only_the_rejected_submission() -> Result<()> {
