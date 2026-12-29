@@ -2939,6 +2939,7 @@ async fn try_run_sampling_request(
     let mut in_flight: FuturesOrdered<InFlightFuture<'static>> = FuturesOrdered::new();
     let mut started_items = StartedItems::new(human_input);
     let mut drain = ResponseDrain::Open;
+    let mut scheduled_drain = false;
     let mut should_emit_turn_diff = false;
     let mut should_emit_token_count = false;
     const MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE: usize = 256;
@@ -3007,13 +3008,13 @@ async fn try_run_sampling_request(
         let event = match event {
             Ok(Ok(event)) => event,
             Ok(Err(_)) => {
-                cause.independent = true;
                 if stream.interrupt.is_none() {
                     drain.stop_mapper(&stream);
                 } else if step_context.settings.model_info.use_responses_lite {
                     drain.request_lite(&mut stream);
                 }
                 // A full WebSocket drains normally before reusing its connection and history.
+                scheduled_drain = drain != ResponseDrain::Open;
                 continue;
             }
             Err(_) => break Err(SamplingFailure::Request(CodexErr::TurnAborted)),
@@ -3027,6 +3028,7 @@ async fn try_run_sampling_request(
         }
 
         if event.is_none() && drain == ResponseDrain::MapperStopped {
+            cause.independent |= scheduled_drain;
             break Ok(AttemptExit::Cutoff);
         }
         let event = match event {
@@ -3314,7 +3316,6 @@ async fn try_run_sampling_request(
                 end_turn,
                 interrupted,
             } => {
-                started_items.response_completed();
                 response_completed = true;
                 request_token_usage = token_usage.clone();
                 sess.services
@@ -3359,10 +3360,11 @@ async fn try_run_sampling_request(
                 // admitted final. Conditional input still has to survive its hook.
                 // The mapper also sets end_turn=false for an interrupted terminal.
                 if interrupted {
+                    cause.independent |= scheduled_drain;
                     break Ok(AttemptExit::Cutoff);
                 }
                 cause.independent |= end_turn == Some(false)
-                    || (human_input.is_cancelled()
+                    || ((human_input.is_cancelled() || scheduled_drain)
                         && drain != ResponseDrain::Open
                         && !cause.draining_for_mailbox
                         && !cause.retained_final);
@@ -3495,10 +3497,16 @@ async fn try_run_sampling_request(
         }
     }
     drop(stream);
-    cause.independent |= started_items.discarded_suffix();
-    if (drain != ResponseDrain::Open && human_input.is_cancelled())
-        || started_items.discarded_suffix()
-    {
+    // Merge-safety anchor: a retryable failure can lose an admitted item before
+    // a steer reaches the retry wait. A mailbox-only cutoff still defers to mail.
+    let early_exit = !matches!(outcome, Ok(AttemptExit::Completed));
+    let discarded_suffix = started_items.discarded_suffix()
+        || (!started_items.is_empty()
+            && (human_input.is_cancelled()
+                || scheduled_drain
+                || (early_exit && !cause.draining_for_mailbox)));
+    cause.independent |= discarded_suffix;
+    if (drain != ResponseDrain::Open && human_input.is_cancelled()) || discarded_suffix {
         // Merge-safety anchor: a locally excluded suffix must not become a WebSocket continuation prefix.
         client_session.discard_response_continuation();
     }

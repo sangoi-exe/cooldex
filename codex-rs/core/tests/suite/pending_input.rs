@@ -83,6 +83,8 @@ use wiremock::Request;
 use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
 
+mod continuation;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_response_items_include_pending_mailbox_in_first_request() -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;

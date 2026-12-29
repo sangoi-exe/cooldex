@@ -117,12 +117,6 @@ impl StartedItems {
         self.discarded_suffix
     }
 
-    pub(super) fn response_completed(&mut self) {
-        if self.human_input.is_cancelled() && !self.is_empty() {
-            self.discarded_suffix = true;
-        }
-    }
-
     fn reject_new_action(&mut self) -> bool {
         if !self.human_input.is_cancelled() {
             return false;
