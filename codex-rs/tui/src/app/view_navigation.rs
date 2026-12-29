@@ -4,6 +4,8 @@ use super::backend_sessions::BackendSessions;
 use super::*;
 use crate::activation_key_guard::ActivationKeyGuard;
 use crate::backend_id::BackendId;
+use crate::chatwidget::PickerInputKind;
+use crate::chatwidget::PickerInputOrigin;
 
 const MAX_VISITS: usize = 100;
 
@@ -25,13 +27,21 @@ pub(super) enum Direction {
     Forward,
 }
 
+struct ForegroundSwitch {
+    source: Destination,
+    event: AppEvent,
+    initial_release: Option<PickerInputOrigin>,
+    queued_release: Option<PickerInputOrigin>,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     visits: Vec<Visit>,
     cursor: usize,
     detached: bool,
     pub(super) pending: Option<Direction>,
-    overview: Option<Box<(Destination, AppEvent)>>,
+    switch: Option<Box<ForegroundSwitch>>,
+    checkout: Option<Box<PendingWorktree>>,
     opening: Option<Destination>,
     activation: Option<ActivationKeyGuard>,
 }
@@ -141,7 +151,7 @@ impl Navigation {
     }
 
     pub(super) fn switch_pending(&self) -> bool {
-        self.pending.is_some() || self.overview.is_some()
+        self.pending.is_some() || self.switch.is_some() || self.checkout.is_some()
     }
 
     pub(super) fn reopening_root(&self, id: ThreadId) -> bool {
@@ -207,45 +217,119 @@ impl App {
                 .is_some_and(|rx| !rx.is_empty())
     }
 
-    pub(super) fn admit_overview_switch(
+    pub(super) fn admit_foreground_switch(
         &mut self,
         backend: BackendId,
         event: AppEvent,
         events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     ) -> Option<AppEvent> {
-        if matches!(
+        if self.reconnect.offline {
+            return Some(event);
+        }
+        let Some(source) = self.displayed_conversation(backend) else {
+            return Some(event);
+        };
+        if let AppEvent::ReleasePickerInput { origin, kind } = event {
+            // A selection ahead of a model confirmation must park that input. Unlike CodexOp,
+            // this event has not taken the prompt and still checks its origin at dispatch.
+            if let Some(pending) = self.navigation.switch.as_mut()
+                && pending.source == source
+                && origin.backend_id == backend
+                && origin.thread_id == source.focused
+                && self.chat_widget.picker_input_matches(&origin)
+            {
+                match kind {
+                    PickerInputKind::Initial => pending.initial_release = Some(origin),
+                    PickerInputKind::Queued => pending.queued_release = Some(origin),
+                }
+                return None;
+            }
+            return Some(AppEvent::ReleasePickerInput { origin, kind });
+        }
+        if !matches!(
             event,
             AppEvent::SelectAgentsOverviewThread { .. }
                 | AppEvent::NewAgentsOverviewSession { .. }
                 | AppEvent::AgentsOverviewWorktreeCreated(Ok(_))
-        ) && !self.reconnect.offline
-            && let Some(source) = self.displayed_conversation(backend)
-            && self.foreground_busy(events)
-        {
-            self.navigation.overview = Some(Box::new((source, event)));
-            return None;
+                | AppEvent::OpenResumePicker
+                | AppEvent::NewSessionInCurrentWorktree { .. }
+                | AppEvent::SelectAgentThread(_)
+                | AppEvent::SwitchSideConversation { .. }
+                | AppEvent::StartSide { .. }
+        ) {
+            return Some(event);
         }
-        Some(event)
+        if self.navigation.switch.is_none() && !self.switch_busy(&event, events) {
+            return Some(event);
+        }
+        if let AppEvent::AgentsOverviewWorktreeCreated(Ok(checkout)) = event {
+            // The single in-flight checkout owns cleanup even if the user left the dashboard.
+            self.navigation.checkout = Some(Box::new(checkout));
+        } else if self.navigation.switch.is_none() {
+            self.navigation.switch = Some(Box::new(ForegroundSwitch {
+                source,
+                event,
+                initial_release: None,
+                queued_release: None,
+            }));
+        } else if let AppEvent::StartSide { user_message, .. } = event {
+            self.restore_side_user_message(user_message);
+        }
+        None
     }
 
-    pub(super) fn take_ready_overview_switch(
+    fn switch_busy(
+        &self,
+        event: &AppEvent,
+        events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> bool {
+        if matches!(event, AppEvent::SwitchSideConversation { close: true, .. }) {
+            // Finish posted operations, but do not release another prompt from the closing side.
+            return !events.is_empty();
+        }
+        self.foreground_busy(events)
+    }
+
+    pub(super) fn take_ready_foreground_switch(
         &mut self,
         backend: BackendId,
         events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     ) -> Option<AppEvent> {
-        let (source, event) = self.navigation.overview.as_deref()?;
-        // Unlike a key-bound visit, a selection is made with the dashboard still open.
-        // A completed checkout must reach its owner even after disconnect, for retention and reporting.
-        if !matches!(event, AppEvent::AgentsOverviewWorktreeCreated(_))
-            && (self.reconnect.offline || self.displayed_conversation(backend) != Some(*source))
-        {
-            self.navigation.overview = None;
-            return None;
+        if let Some(pending) = self.navigation.switch.as_ref() {
+            let same_source = self.displayed_conversation(backend) == Some(pending.source);
+            if same_source && !self.reconnect.offline && self.switch_busy(&pending.event, events) {
+                return None;
+            }
+            let pending = self
+                .navigation
+                .switch
+                .take()
+                .expect("pending foreground switch");
+            if same_source && !self.reconnect.offline {
+                // Recheck only the held triggers after this action. A cancelled departure still
+                // has its original widget; a new destination cannot consume the old release.
+                for (kind, origin) in [
+                    (PickerInputKind::Initial, pending.initial_release),
+                    (PickerInputKind::Queued, pending.queued_release),
+                ] {
+                    if let Some(origin) = origin {
+                        self.app_event_tx
+                            .send(AppEvent::ReleasePickerInput { origin, kind });
+                    }
+                }
+                return Some(pending.event);
+            }
+            if same_source && let AppEvent::StartSide { user_message, .. } = pending.event {
+                self.restore_side_user_message(user_message);
+            }
         }
         if !self.reconnect.offline && self.foreground_busy(events) {
             return None;
         }
-        self.navigation.overview.take().map(|pending| pending.1)
+        self.navigation
+            .checkout
+            .take()
+            .map(|checkout| AppEvent::AgentsOverviewWorktreeCreated(Ok(*checkout)))
     }
 
     // Embedded input can run ahead of foreground actions that still belong to this widget.

@@ -2801,6 +2801,22 @@ impl App {
                 self.select_agent_thread(tui, app_server, thread_id)
                     .await?;
             }
+            AppEvent::SwitchSideConversation { origin, close } => {
+                if self.current_displayed_thread_id() != Some(origin) {
+                    return Ok(AppRunControl::Continue);
+                }
+                let result = if close {
+                    let Some(parent) = self.active_side_parent_thread_id() else {
+                        return Ok(AppRunControl::Continue);
+                    };
+                    self.select_agent_thread_and_discard_side(tui, app_server, parent).await
+                } else {
+                    self.toggle_side_conversation(tui, app_server).await
+                };
+                if let Err(err) = result {
+                    self.chat_widget.add_error_message(format!("Failed to switch side conversation: {err}"));
+                }
+            }
             AppEvent::StartSide {
                 parent_thread_id,
                 user_message,

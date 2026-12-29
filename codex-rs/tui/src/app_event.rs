@@ -442,6 +442,12 @@ pub(crate) enum AppEvent {
     /// Switch the active thread to the selected agent.
     SelectAgentThread(ThreadId),
 
+    /// Merge-safety anchor: settle the origin's posted operations before toggling or closing a side.
+    SwitchSideConversation {
+        origin: ThreadId,
+        close: bool,
+    },
+
     /// Fork the current thread into a transient side conversation.
     StartSide {
         parent_thread_id: ThreadId,

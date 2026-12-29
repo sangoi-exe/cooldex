@@ -13,6 +13,7 @@ pub(super) async fn navigate_with_key(
     key: KeyEvent,
 ) -> Result<()> {
     let slot = backends.displayed;
+    let source = app.current_displayed_thread_id();
     app.handle_tui_event(tui, backends.session_at_mut(slot), TuiEvent::Key(key))
         .await?;
     loop {
@@ -30,9 +31,16 @@ pub(super) async fn navigate_with_key(
             }
         } else if let Ok(event) = events.try_recv() {
             if let Some(event) =
-                app.admit_overview_switch(backends.displayed_owner(), event, events)
+                app.admit_foreground_switch(backends.displayed_owner(), event, events)
             {
-                Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+                let control =
+                    Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+                assert!(matches!(control, AppRunControl::Continue));
+                // A ready switch can finish in direct event dispatch without a continuation.
+                if !app.navigation.switch_pending() && app.current_displayed_thread_id() != source {
+                    app.record_conversation(backends.displayed_owner());
+                    return Ok(());
+                }
             }
         } else {
             let event = app
@@ -111,15 +119,44 @@ async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> R
 
 #[tokio::test]
 async fn back_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() -> Result<()> {
-    buffered_completion_before_switch(/*dashboard*/ false).await
+    buffered_completion_before_switch(FocusSwitch::Back).await
 }
 
 #[tokio::test]
 async fn dashboard_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() -> Result<()> {
-    buffered_completion_before_switch(/*dashboard*/ true).await
+    buffered_completion_before_switch(FocusSwitch::Dashboard).await
 }
 
-async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
+#[tokio::test]
+async fn dashboard_resume_settles_the_source_before_opening_the_picker() -> Result<()> {
+    buffered_completion_before_switch(FocusSwitch::Resume).await
+}
+
+#[tokio::test]
+async fn side_toggle_finishes_buffered_and_posted_follow_ups_on_their_source() -> Result<()> {
+    for switch in [FocusSwitch::Toggle, FocusSwitch::ToggleAfterCompletion] {
+        buffered_completion_before_switch(switch).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn side_command_sends_only_its_literal_input_on_the_retained_side() -> Result<()> {
+    buffered_completion_before_switch(FocusSwitch::SideCommand).await
+}
+
+// Merge-safety anchor: prove the same source operation at the server, not just an empty composer on arrival.
+#[derive(Clone, Copy)]
+enum FocusSwitch {
+    Back,
+    Dashboard,
+    Resume,
+    Toggle,
+    ToggleAfterCompletion,
+    SideCommand,
+}
+
+async fn buffered_completion_before_switch(switch: FocusSwitch) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (mut server, requests, proxy) =
@@ -131,6 +168,26 @@ async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
         &mut events,
     ))
     .await?;
+    let destination = match switch {
+        FocusSwitch::Back | FocusSwitch::Dashboard => older,
+        FocusSwitch::Resume => source,
+        FocusSwitch::Toggle | FocusSwitch::ToggleAfterCompletion | FocusSwitch::SideCommand => {
+            let side = Box::pin(server.start_thread(&app.config)).await?;
+            let id = side.session.thread_id;
+            assert_ne!(id, source);
+            app.thread_event_channels.insert(
+                id,
+                ThreadEventChannel::new_with_session(
+                    THREAD_EVENT_CHANNEL_CAPACITY,
+                    side.session,
+                    side.turns,
+                ),
+            );
+            app.side_threads.insert(id, SideThreadState::new(source));
+            app.sync_side_thread_ui();
+            id
+        }
+    };
     app.enqueue_thread_notification(source, turn_started_notification(source, "running"))
         .await?;
     let started = app
@@ -160,24 +217,49 @@ async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
             .expect("source receiver")
             .is_empty()
     );
+    if matches!(switch, FocusSwitch::ToggleAfterCompletion) {
+        // Embedded can poll the key after rendering completion but before dispatching its operation.
+        Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(
+            app.chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .has_pending_start()
+        );
+        assert!(!events.is_empty());
+        assert!(recorded_params(&requests, "turn/start").is_empty());
+    }
     let mut backends = BackendSessions::new(server);
     let slot = backends.displayed;
     let back = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
     let forward = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
-    let keys = if dashboard {
-        let row = crate::app::agents_overview::tests::overview_thread(
-            older,
-            None,
-            "Other task",
-            codex_app_server_protocol::ThreadStatus::Idle,
-        );
-        let overview = app.agents_overview_view(vec![row], Some(older));
-        app.chat_widget.show_bottom_pane_view(Box::new(overview));
-        [KeyEvent::from(KeyCode::Right), back]
-    } else {
-        [back, forward]
+    let toggle = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
+    let keys = match switch {
+        FocusSwitch::Dashboard | FocusSwitch::Resume => {
+            let row = crate::app::agents_overview::tests::overview_thread(
+                older,
+                None,
+                "Other task",
+                codex_app_server_protocol::ThreadStatus::Idle,
+            );
+            let overview = app.agents_overview_view(vec![row], Some(older));
+            app.chat_widget.show_bottom_pane_view(Box::new(overview));
+            if matches!(switch, FocusSwitch::Resume) {
+                vec![KeyEvent::from(KeyCode::Char('o'))]
+            } else {
+                vec![KeyEvent::from(KeyCode::Right), back]
+            }
+        }
+        FocusSwitch::Back => vec![back, forward],
+        FocusSwitch::Toggle | FocusSwitch::ToggleAfterCompletion => vec![toggle, toggle],
+        FocusSwitch::SideCommand => {
+            app.chat_widget
+                .apply_external_edit("/side !literal S".into());
+            vec![KeyCode::Enter.into(), toggle]
+        }
     };
-    for (key, displayed) in keys.into_iter().zip([older, source]) {
+    for (key, displayed) in keys.into_iter().zip([destination, source]) {
         Box::pin(navigate_with_key(
             &mut app,
             &mut tui,
@@ -187,6 +269,22 @@ async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
         ))
         .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(displayed));
+        // The source operation must reach the server before we dispatch the destination's events.
+        let submitted = recorded_params(&requests, "turn/start");
+        let first = submitted.first().expect("source follow-up before switch");
+        assert_eq!(first["threadId"], source.to_string());
+        assert_eq!(first["input"][0]["text"], "only on source");
+        assert_eq!(first["input"].as_array().unwrap().len(), 1);
+        if matches!(switch, FocusSwitch::Resume) {
+            assert!(std::mem::take(&mut app.pending_open_resume_picker));
+            Box::pin(app.apply_resume_picker_selection(
+                &mut tui,
+                backends.session_at_mut(slot),
+                SessionSelection::Exit,
+            ))
+            .await?;
+            assert_eq!(app.current_displayed_thread_id(), Some(source));
+        }
         drain_app_events(
             &mut app,
             &mut tui,
@@ -196,9 +294,13 @@ async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
         .await?;
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
         let turns = recorded_params(&requests, "turn/start");
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0]["threadId"], source.to_string());
-        assert_eq!(turns[0]["input"][0]["text"], "only on source");
+        let inline = matches!(switch, FocusSwitch::SideCommand);
+        assert_eq!(turns.len(), if inline { 2 } else { 1 });
+        if inline {
+            assert_eq!(turns[1]["threadId"], destination.to_string());
+            assert_eq!(turns[1]["input"].as_array().unwrap().len(), 1);
+            assert_eq!(turns[1]["input"][0]["text"], "!literal S");
+        }
         assert!(recorded_params(&requests, "turn/steer").is_empty());
     }
     backends.shutdown().await?;

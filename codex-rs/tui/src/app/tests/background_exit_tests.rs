@@ -581,6 +581,14 @@ async fn exit_interrupts_before_requesting_shutdown() -> Result<()> {
 
 #[tokio::test]
 async fn daemon_ctrl_c_closes_running_side_thread_and_returns_to_parent() -> Result<()> {
+    for completion_waiting in [false, true] {
+        close_active_side(completion_waiting).await?;
+    }
+    Ok(())
+}
+
+// Merge-safety anchor: a completion waiting at explicit disposal must not release a side prompt on the parent.
+async fn close_active_side(completion_waiting: bool) -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let side_thread_id = prepare_running_local_daemon(&mut app)?;
     let (mut app_server, mut tui) =
@@ -599,7 +607,36 @@ async fn daemon_ctrl_c_closes_running_side_thread_and_returns_to_parent() -> Res
         ),
     );
 
+    if completion_waiting {
+        let mut side = ThreadEventChannel::new_with_session(
+            THREAD_EVENT_CHANNEL_CAPACITY,
+            test_thread_session(side_thread_id, test_path_buf("/tmp/project")),
+            vec![test_turn("turn-1", TurnStatus::InProgress, Vec::new())],
+        );
+        app.active_thread_rx = side.receiver.take();
+        app.thread_event_channels.insert(side_thread_id, side);
+        app.set_thread_active(side_thread_id, true).await;
+        app.chat_widget
+            .apply_external_edit("only on the side".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            ["only on the side"]
+        );
+        app.enqueue_thread_notification(
+            side_thread_id,
+            turn_completed_notification(side_thread_id, "turn-1", TurnStatus::Completed),
+        )
+        .await?;
+        assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
+        drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
+    }
     open_running_task_exit_menu(&mut app, &mut tui, &mut app_server).await;
+    let event = app_event_rx.try_recv()?;
+    let event = app
+        .admit_foreground_switch(app_server.backend_id(), event, &app_event_rx)
+        .expect("close before draining a discarded side");
+    Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
 
     assert!(app.chat_widget.no_modal_or_popup_active());
     assert_eq!(app.active_thread_id, Some(parent_thread_id));

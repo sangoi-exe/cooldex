@@ -90,8 +90,14 @@ async fn async_answer_source_reaches_steer_and_fallback_start() -> Result<()> {
     Ok(())
 }
 
-// Exercise real app-event dispatch with navigation queued ahead of the confirmed release.
-async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Result<()> {
+enum PickerSelection {
+    LeaveBeforeRelease,
+    ConfirmOffscreen,
+    StayOnOrigin,
+}
+
+// Merge-safety anchor: a selection ahead of picker release must not dispatch a held edit before departure.
+async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<()> {
     let queued_text = "queued for the origin";
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     set_test_initial_prompt(&mut app, String::new());
@@ -160,7 +166,7 @@ async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Resul
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
 
     let mut exercised_other_backend = false;
-    if !offscreen_confirmation {
+    if matches!(selection, PickerSelection::LeaveBeforeRelease) {
         app.app_event_tx.send(AppEvent::SelectAgentThread(other));
         drive_picker_events(
             &mut app,
@@ -191,8 +197,13 @@ async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Resul
         );
         assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     }
-    app.app_event_tx.send(AppEvent::SelectAgentThread(other));
-    if offscreen_confirmation {
+    let destination = match selection {
+        PickerSelection::StayOnOrigin => thread_id,
+        PickerSelection::LeaveBeforeRelease | PickerSelection::ConfirmOffscreen => other,
+    };
+    app.app_event_tx
+        .send(AppEvent::SelectAgentThread(destination));
+    if matches!(selection, PickerSelection::ConfirmOffscreen) {
         drive_picker_events(
             &mut app,
             &mut events,
@@ -220,7 +231,7 @@ async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Resul
     )
     .await?;
     assert!(app.pending_model_default_selection.is_none());
-    drive_picker_events(
+    let deferred_release = drive_picker_events(
         &mut app,
         &mut events,
         &mut tui,
@@ -230,29 +241,37 @@ async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Resul
         &mut exercised_other_backend,
     )
     .await?;
-    assert_eq!(app.active_thread_id, Some(other));
-    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
-    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
-    assert!(app.transcript_cells.iter().all(|cell| {
-        !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(queued_text)
-    }));
+    if !matches!(selection, PickerSelection::ConfirmOffscreen) {
+        assert!(
+            deferred_release,
+            "selection must precede the confirmed release"
+        );
+    }
+    assert_eq!(app.active_thread_id, Some(destination));
+    if destination != thread_id {
+        assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
+        assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
+        assert!(app.transcript_cells.iter().all(|cell| {
+            !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(queued_text)
+        }));
 
-    app.app_event_tx
-        .send(AppEvent::SelectAgentThread(thread_id));
-    drive_picker_events(
-        &mut app,
-        &mut events,
-        &mut tui,
-        &mut server,
-        &mut other_backend,
-        thread_id,
-        &mut exercised_other_backend,
-    )
-    .await?;
+        app.app_event_tx
+            .send(AppEvent::SelectAgentThread(thread_id));
+        drive_picker_events(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            &mut other_backend,
+            thread_id,
+            &mut exercised_other_backend,
+        )
+        .await?;
+    }
     assert_eq!(app.active_thread_id, Some(thread_id));
     assert!(
         exercised_other_backend,
-        "the actual replay release was checked against the other backend"
+        "the actual origin release was checked against the other backend"
     );
     assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/start").is_empty());
     assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/steer").is_empty());
@@ -301,11 +320,34 @@ async fn drive_picker_events(
     other_backend: &mut AppServerSession,
     origin_thread: ThreadId,
     exercised_other_backend: &mut bool,
-) -> Result<()> {
+) -> Result<bool> {
     let mut handled = 0;
-    while let Ok(event) = events.try_recv() {
+    let mut deferred_release = false;
+    loop {
         handled += 1;
         assert!(handled < 256, "picker event queue did not settle");
+        let event = if let Some(event) =
+            app.take_ready_foreground_switch(server.backend_id(), events)
+        {
+            event
+        } else if let Ok(event) = events.try_recv() {
+            let release = matches!(&event, AppEvent::ReleasePickerInput { origin, .. } if origin.thread_id == origin_thread);
+            let Some(event) = app.admit_foreground_switch(server.backend_id(), event, events)
+            else {
+                deferred_release |= release;
+                continue;
+            };
+            event
+        } else if let Some(delivery) = app
+            .active_thread_rx
+            .as_mut()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            Box::pin(app.handle_active_thread_event(tui, server, delivery.event)).await?;
+            continue;
+        } else {
+            break;
+        };
         if let AppEvent::ReleasePickerInput { origin, kind } = &event
             && app.active_thread_id == Some(origin_thread)
             && !*exercised_other_backend
@@ -323,17 +365,22 @@ async fn drive_picker_events(
         }
         Box::pin(app.handle_event(tui, server, event)).await?;
     }
-    Ok(())
+    Ok(deferred_release)
 }
 
 #[tokio::test]
 async fn combined_picker_keeps_restored_queue_until_live_confirmation() -> Result<()> {
-    picker_release_stays_with_origin(/*offscreen_confirmation*/ false).await
+    picker_release_stays_with_origin(PickerSelection::LeaveBeforeRelease).await
 }
 
 #[tokio::test]
 async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Result<()> {
-    picker_release_stays_with_origin(/*offscreen_confirmation*/ true).await
+    picker_release_stays_with_origin(PickerSelection::ConfirmOffscreen).await
+}
+
+#[tokio::test]
+async fn same_thread_selection_reissues_confirmed_picker_release() -> Result<()> {
+    picker_release_stays_with_origin(PickerSelection::StayOnOrigin).await
 }
 
 #[tokio::test]

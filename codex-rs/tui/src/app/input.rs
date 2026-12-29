@@ -487,7 +487,8 @@ impl App {
                 .adjacent_thread_id_with_backfill(app_server, AgentNavigationDirection::Previous)
                 .await
             {
-                let _ = self.select_agent_thread(tui, app_server, thread_id).await;
+                self.app_event_tx
+                    .send(AppEvent::SelectAgentThread(thread_id));
             }
             return;
         }
@@ -502,7 +503,8 @@ impl App {
                 .adjacent_thread_id_with_backfill(app_server, AgentNavigationDirection::Next)
                 .await
             {
-                let _ = self.select_agent_thread(tui, app_server, thread_id).await;
+                self.app_event_tx
+                    .send(AppEvent::SelectAgentThread(thread_id));
             }
             return;
         }
@@ -579,9 +581,7 @@ impl App {
             }
         }
 
-        if side_return_shortcut_matches(key_event)
-            && self.maybe_return_from_side(tui, app_server).await
-        {
+        if side_return_shortcut_matches(key_event) && self.request_side_return() {
             return;
         }
 
@@ -726,9 +726,11 @@ impl App {
             || side_toggle_bindings.contains(&crate::key_hint::ctrl(KeyCode::Char('/')))
                 && crate::key_hint::ctrl(KeyCode::Char('7')).is_press(key_event)
         {
-            if let Err(err) = self.toggle_side_conversation(tui, app_server).await {
-                self.chat_widget
-                    .add_error_message(format!("Failed to switch side conversation: {err}"));
+            if let Some(origin) = self.current_displayed_thread_id() {
+                self.app_event_tx.send(AppEvent::SwitchSideConversation {
+                    origin,
+                    close: false,
+                });
             }
             return true;
         }

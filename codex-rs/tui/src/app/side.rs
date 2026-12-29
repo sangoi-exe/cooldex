@@ -374,27 +374,20 @@ impl App {
         }
     }
 
-    pub(super) async fn maybe_return_from_side(
-        &mut self,
-        tui: &mut tui::Tui,
-        app_server: &mut AppServerSession,
-    ) -> bool {
+    pub(super) fn request_side_return(&self) -> bool {
         if self.overlay.is_none()
             && self.chat_widget.no_modal_or_popup_active()
             && self.chat_widget.composer_is_empty()
-            && let Some(parent_thread_id) = self.active_side_parent_thread_id()
+            && let Some(origin) = self.current_displayed_thread_id()
+            && self.side_threads.contains_key(&origin)
         {
-            if self
-                .select_agent_thread_and_discard_side(tui, app_server, parent_thread_id)
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            self.active_side_parent_thread_id().is_none()
-        } else {
-            false
+            self.app_event_tx.send(AppEvent::SwitchSideConversation {
+                origin,
+                close: true,
+            });
+            return true;
         }
+        false
     }
 
     pub(super) fn side_thread_to_discard_after_switch(
@@ -707,7 +700,14 @@ impl App {
         thread_id: ThreadId,
     ) -> Result<()> {
         let side_thread_to_discard = self.side_thread_to_discard_after_switch(thread_id);
-        self.select_agent_thread(tui, app_server, thread_id).await?;
+        // Merge-safety anchor: closing a side must not render a queued completion into a widget
+        // that is about to be discarded. Keep its receiver intact if the parent cannot open.
+        let receiver = self.active_thread_rx.take();
+        let result = self.select_agent_thread(tui, app_server, thread_id).await;
+        if self.active_thread_id == side_thread_to_discard {
+            self.active_thread_rx = receiver;
+        }
+        result?;
         if self.active_thread_id == Some(thread_id)
             && let Some(side_thread_id) = side_thread_to_discard
         {

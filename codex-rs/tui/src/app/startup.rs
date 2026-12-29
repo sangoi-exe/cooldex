@@ -371,7 +371,7 @@ impl App {
             Box::pin(self.finish_managed_worktree(*created)).await;
             return Ok(Some(AppRunControl::Continue));
         }
-        if let Some(event) = self.take_ready_overview_switch(backends.displayed_owner(), events) {
+        if let Some(event) = self.take_ready_foreground_switch(backends.displayed_owner(), events) {
             return match Box::pin(self.handle_event(
                 tui,
                 backends.session_at_mut(displayed_session),
@@ -1595,7 +1595,7 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     Some(event) = app_event_rx.recv() => {
-                        let Some(event) = app.admit_overview_switch(displayed_owner, event, &app_event_rx) else {
+                        let Some(event) = app.admit_foreground_switch(displayed_owner, event, &app_event_rx) else {
                             continue;
                         };
                         let switch_backend = match &event {
