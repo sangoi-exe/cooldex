@@ -1,0 +1,104 @@
+#pragma once
+
+// Shared by GNU .S and C++20. All fields are naturally aligned 64-bit words.
+#define QUEUE_THREADS 8
+#define QUEUE_ROWS 64
+
+#define Q_FOCUS 1
+#define Q_ENTER 2
+#define Q_TAB 3
+#define Q_STARTED 4
+#define Q_RECEIPT 5
+#define Q_REJECT 6
+#define Q_UNCERTAIN 7
+#define Q_ESC 8
+#define Q_INTERRUPTED 9
+#define Q_COMPLETED 10
+#define Q_POLL 11
+
+#define Q_PROMPT 0
+#define Q_ANSWER 1
+
+#define Q_NONE 0
+#define Q_START 1
+#define Q_STEER 2
+#define Q_INTERRUPT 3
+#define Q_RESTORE 4
+#define Q_OK 0
+#define Q_INVALID 1
+#define Q_FULL 2
+#define Q_NOT_WRITABLE 3
+
+#define BOOK_SELECTED 0
+#define BOOK_WRITABLE 8
+#define BOOK_SEQUENCE 16
+#define BOOK_THREADS 24
+#define THREAD_RUNNING 0
+#define THREAD_START 8
+#define THREAD_COUNT 16
+#define THREAD_ROWS 24
+#define ROW_ID 0
+#define ROW_ATTEMPT 8
+#define ROW_SOURCE 16
+#define ROW_PHASE 24
+#define ROW_SIZE 32
+#define THREAD_SIZE (THREAD_ROWS + QUEUE_ROWS * ROW_SIZE)
+
+#define EVENT_KIND 0
+#define EVENT_THREAD 8
+#define EVENT_VALUE 16
+#define EVENT_DETAIL 24
+#define EFFECT_KIND 0
+#define EFFECT_THREAD 8
+#define EFFECT_TURN 16
+#define EFFECT_ATTEMPT 24
+#define EFFECT_SOURCE 32
+#define EFFECT_ID 40
+
+#ifndef __ASSEMBLER__
+#include <cstddef>
+#include <cstdint>
+
+namespace cooldex {
+using Word = std::uint64_t;
+
+struct Row {
+    Word id, attempt, source, phase;
+};
+struct Thread {
+    Word running, starting, count;
+    Row rows[QUEUE_ROWS];
+};
+struct Book {
+    Word selected, writable, sequence;
+    Thread threads[QUEUE_THREADS];
+};
+
+// Thread slots are 1-based. Enter/Tab carry (occurrence, source), Started carries
+// (start attempt, turn), Focus carries writable (0/1), terminals carry turn,
+// and Receipt/Reject/Uncertain carry the exact steer attempt. Other fields are zero.
+struct Event {
+    Word kind, thread, value = 0, detail = 0;
+};
+struct Effect {
+    Word kind, thread, turn, attempt, source, id;
+};
+
+// Initialize the book to zero once. Deliver in order, then poll after the batch.
+// One effect carries at most one occurrence. Text stays with the caller.
+extern "C" unsigned cooldex_queue_step(Book*, const Event*, Effect*) noexcept;
+
+static_assert(offsetof(Book, threads) == BOOK_THREADS && offsetof(Book, sequence) == BOOK_SEQUENCE
+              && offsetof(Book, selected) == BOOK_SELECTED && offsetof(Book, writable) == BOOK_WRITABLE);
+static_assert(sizeof(Thread) == THREAD_SIZE && offsetof(Thread, rows) == THREAD_ROWS
+              && offsetof(Thread, running) == THREAD_RUNNING && offsetof(Thread, starting) == THREAD_START
+              && offsetof(Thread, count) == THREAD_COUNT);
+static_assert(sizeof(Row) == ROW_SIZE && offsetof(Row, id) == ROW_ID && offsetof(Row, attempt) == ROW_ATTEMPT
+              && offsetof(Row, source) == ROW_SOURCE && offsetof(Row, phase) == ROW_PHASE);
+static_assert(offsetof(Event, kind) == EVENT_KIND && offsetof(Event, thread) == EVENT_THREAD
+              && offsetof(Event, value) == EVENT_VALUE && offsetof(Event, detail) == EVENT_DETAIL);
+static_assert(offsetof(Effect, kind) == EFFECT_KIND && offsetof(Effect, thread) == EFFECT_THREAD
+              && offsetof(Effect, turn) == EFFECT_TURN && offsetof(Effect, attempt) == EFFECT_ATTEMPT
+              && offsetof(Effect, source) == EFFECT_SOURCE && offsetof(Effect, id) == EFFECT_ID);
+} // namespace cooldex
+#endif
