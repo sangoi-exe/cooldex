@@ -599,6 +599,7 @@ async fn evicted_voice_marker_survives_widget_snapshot_for_late_reasoning() {
     }
 }
 
+// Merge-safety anchor: parking can occur on either side of the interruption; an exact receipt still cancels that retry.
 #[tokio::test]
 async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -> Result<()> {
     for (interrupted_away, confirmed) in

@@ -44,7 +44,7 @@ pub(super) struct InputQueueState {
     /// A user turn has been submitted to core, but `TurnStarted` has not arrived yet.
     pub(super) user_turn_pending_start: bool,
     pub(super) pending_user_message_client_id: Option<String>,
-    /// User messages that tried to steer a non-regular turn and must be retried first.
+    /// A rejected steer precedes ordinary queued input, but not a retry the user selected with Esc.
     pub(super) rejected_steers_queue: VecDeque<UserMessage>,
     /// The origin of each rejected steer, kept in lockstep with its message.
     pub(super) rejected_steer_sources: VecDeque<UserMessageSource>,

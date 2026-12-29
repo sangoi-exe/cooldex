@@ -1323,6 +1323,7 @@ fn keep_except_mail(record: &RolloutItem, _: &ResponseItem) -> bool {
     !matches!(record, RolloutItem::InterAgentCommunication(_))
 }
 
+// Merge-safety anchor: an omitted item can change the pre-turn trim without changing the user-turn count.
 #[test_case(true, false, true; "separator removed near context")]
 #[test_case(false, false, false; "separator retained")]
 #[test_case(true, true, false; "another stop remains")]
@@ -1399,6 +1400,7 @@ fn fork_rollback_preserves_parent_trim_when_developer_sanitation_spares_a_bundle
     assert_eq!(discarded, HashSet::from([1, 2, 3]));
 }
 
+// Merge-safety anchor: preserving the start of a live batch does not preserve every call inside it.
 #[test_case(true, true; "interior call removed")]
 #[test_case(true, false; "markerless orphan")]
 #[test_case(false, true; "unrelated assistant removed")]

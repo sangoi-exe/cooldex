@@ -200,6 +200,11 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
+        // Merge-safety anchor: requeueing a model prompt before configuration must not turn a literal bang into a shell command.
+        let queued_action = match shell_escape_policy {
+            ShellEscapePolicy::Allow => QueuedInputAction::Plain,
+            ShellEscapePolicy::Disallow => QueuedInputAction::Literal,
+        };
         if self.input_queue.rate_limit_recovery_pending
             || self.pending_image_submission.is_some()
             || self.safety_recourse.is_some()
@@ -222,13 +227,7 @@ impl ChatWidget {
                     source,
                     prepared_images,
                     picker_held: ready.is_some(),
-                    ..QueuedUserMessage::new(
-                        user_message,
-                        match shell_escape_policy {
-                            ShellEscapePolicy::Allow => QueuedInputAction::Plain,
-                            ShellEscapePolicy::Disallow => QueuedInputAction::Literal,
-                        },
-                    )
+                    ..QueuedUserMessage::new(user_message, queued_action)
                 },
             );
             self.input_queue
@@ -253,13 +252,7 @@ impl ChatWidget {
                 .push_front(QueuedUserMessage {
                     source,
                     picker_held: ready.is_some(),
-                    ..QueuedUserMessage::new(
-                        user_message,
-                        match shell_escape_policy {
-                            ShellEscapePolicy::Allow => QueuedInputAction::Plain,
-                            ShellEscapePolicy::Disallow => QueuedInputAction::Literal,
-                        },
-                    )
+                    ..QueuedUserMessage::new(user_message, queued_action)
                 });
             self.input_queue
                 .queued_user_message_history_records

@@ -209,8 +209,8 @@ impl ChatWidget {
         self.refresh_backend_banner_visibility();
     }
 
-    /// A composer submission can already be in the app queue when a Reserve switch fails.
-    /// Reuse the retained prompt/steer rather than sending it on the blocked model.
+    /// Merge-safety anchor: a Reserve switch can fail with several submissions in flight.
+    /// Defer only the matching prompt or steer, preserving literal input on the blocked model.
     pub(crate) fn defer_pending_turn_for_luna_reserve(&mut self, client_id: &str) -> bool {
         if !self.waiting_for_luna_reserve() {
             return false;

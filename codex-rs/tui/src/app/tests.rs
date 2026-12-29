@@ -2769,6 +2769,7 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
 
     expected_entry.is_running = true;
     assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
+    // Merge-safety anchor: the feed must stop on the matching terminal error, before the separate completion arrives.
     let error = |owner: &str, will_retry, info| {
         ServerNotification::Error(codex_app_server_protocol::ErrorNotification {
             thread_id: thread_id.to_string(),
