@@ -28,6 +28,10 @@ use serde_json::json;
 use test_case::test_case;
 use tokio::sync::oneshot;
 
+// Merge-safety anchor: an admitted Lite final survives mail-only exits and provisional joined steers until genuine work supersedes it.
+#[path = "scenarios_mailbox_retained_final_tests.rs"]
+mod retained_final;
+
 #[derive(Clone, Copy)]
 enum Boundary {
     Reasoning,

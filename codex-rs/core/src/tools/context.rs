@@ -280,6 +280,16 @@ pub struct ToolSearchOutput {
     pub tools: Vec<LoadableToolSpec>,
 }
 
+// Merge-safety anchor: failed searches use the same typed result as successful searches, with an empty tool list.
+pub(crate) fn tool_search_response(call_id: String, tools: Vec<JsonValue>) -> ResponseInputItem {
+    ResponseInputItem::ToolSearchOutput {
+        call_id,
+        status: "completed".to_string(),
+        execution: "client".to_string(),
+        tools,
+    }
+}
+
 impl ToolOutput for ToolSearchOutput {
     fn log_output(&self) -> String {
         let tools = self
@@ -299,20 +309,16 @@ impl ToolOutput for ToolSearchOutput {
     }
 
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        ResponseInputItem::ToolSearchOutput {
-            call_id: call_id.to_string(),
-            status: "completed".to_string(),
-            execution: "client".to_string(),
-            tools: self
-                .tools
-                .iter()
-                .map(|tool| {
-                    serde_json::to_value(tool).unwrap_or_else(|err| {
-                        JsonValue::String(format!("failed to serialize tool_search output: {err}"))
-                    })
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| {
+                serde_json::to_value(tool).unwrap_or_else(|err| {
+                    JsonValue::String(format!("failed to serialize tool_search output: {err}"))
                 })
-                .collect(),
-        }
+            })
+            .collect();
+        tool_search_response(call_id.to_string(), tools)
     }
 }
 
@@ -431,12 +437,7 @@ impl ToolOutput for AbortedToolOutput {
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         match payload {
-            ToolPayload::ToolSearch { .. } => ResponseInputItem::ToolSearchOutput {
-                call_id: call_id.to_string(),
-                status: "completed".to_string(),
-                execution: "client".to_string(),
-                tools: Vec::new(),
-            },
+            ToolPayload::ToolSearch { .. } => tool_search_response(call_id.to_string(), Vec::new()),
             _ => function_tool_response(
                 call_id,
                 payload,

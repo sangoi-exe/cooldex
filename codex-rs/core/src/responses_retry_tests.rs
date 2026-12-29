@@ -282,7 +282,7 @@ async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
     human_input.cancel();
 
     let started = Instant::now();
-    handle_sampling_stream_error(
+    let retry = handle_sampling_stream_error(
         &mut retry_state,
         2,
         CodexErr::new(CodexErrorDetails::ContentFilter),
@@ -294,6 +294,7 @@ async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
     .await
     .expect("retry should yield to human input");
 
+    assert!(retry.guidance_recorded);
     assert_eq!(Instant::now(), started, "local backoff should yield");
     let history = session.clone_history().await;
     assert!(history.raw_items().any(|item| {
@@ -313,7 +314,7 @@ async fn human_input_does_not_cut_server_advised_retry_wait() {
     let human_input = CancellationToken::new();
     human_input.cancel();
     // Merge-safety anchor: let Tokio reach the actual wakeup so an early retry on human input cannot hide behind a manual clock advance.
-    handle_sampling_stream_error(
+    let retry = handle_sampling_stream_error(
         &mut retry_state,
         2,
         CodexErr::ServerOverloaded.with_retry_after(advice),
@@ -325,6 +326,7 @@ async fn human_input_does_not_cut_server_advised_retry_wait() {
     .await
     .expect("retry should complete");
 
+    assert!(!retry.guidance_recorded);
     let resumed_at = Instant::now();
     assert!(
         (advice.deadline()..=advice.deadline() + Duration::from_millis(1)).contains(&resumed_at),

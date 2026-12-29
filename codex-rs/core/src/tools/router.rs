@@ -93,6 +93,14 @@ pub(crate) fn tool_log_payload<'a>(
     payload.log_payload()
 }
 
+// Merge-safety anchor: even an unparseable client search needs a result keyed to the original call.
+#[derive(Debug, thiserror::Error)]
+#[error("failed to parse tool_search arguments: {source}")]
+pub(crate) struct InvalidToolSearchArguments {
+    pub(crate) call_id: String,
+    source: serde_json::Error,
+}
+
 /// One finalized tool plan: its advertised surfaces and matching executable runtimes.
 pub struct ToolRouter {
     registry: ToolRegistry,
@@ -273,10 +281,10 @@ impl ToolRouter {
     }
 
     #[instrument(level = "trace", skip_all, err)]
-    pub fn build_tool_call(
+    pub(crate) fn build_tool_call(
         &self,
         item: ResponseItem,
-    ) -> Result<Option<ToolCall>, FunctionCallError> {
+    ) -> Result<Option<ToolCall>, InvalidToolSearchArguments> {
         match item {
             ResponseItem::FunctionCall {
                 name,
@@ -297,12 +305,10 @@ impl ToolRouter {
                 arguments,
                 ..
             } if execution == "client" => {
-                let arguments: SearchToolCallParams =
-                    serde_json::from_value(arguments).map_err(|err| {
-                        FunctionCallError::RespondToModel(format!(
-                            "failed to parse tool_search arguments: {err}"
-                        ))
-                    })?;
+                let arguments: SearchToolCallParams = match serde_json::from_value(arguments) {
+                    Ok(arguments) => arguments,
+                    Err(source) => return Err(InvalidToolSearchArguments { call_id, source }),
+                };
                 Ok(Some(ToolCall {
                     tool_name: ToolName::plain("tool_search"),
                     call_id,

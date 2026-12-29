@@ -10,6 +10,7 @@ use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ToolContributor;
 use codex_features::Feature;
+use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
@@ -19,6 +20,7 @@ use codex_protocol::dynamic_tools::DynamicToolResponse;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::McpInvocation;
@@ -995,6 +997,99 @@ impl<'call> ToolExecutor<ToolCall<'call>> for DeferredCustomTool {
             }))) as Box<dyn ToolOutput>)
         })
     }
+}
+
+// Merge-safety anchor: normalization can synthesize a missing search result, so inspect the persisted pair too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fractional_search_limit_records_one_matching_result_before_follow_up() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let arguments = json!({ "query": "custom payload", "limit": 1.5 });
+    let mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_tool_search_call("search-1", &arguments),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-1", "done"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_contributor(Arc::new(DeferredCustomTool));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(configure_search_capable_model)
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("Find the custom echo tool").await?;
+
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let saved = history
+        .items
+        .iter()
+        .filter_map(|item| {
+            let RolloutItem::ResponseItem(envelope) = item else {
+                return None;
+            };
+            match &envelope.item {
+                ResponseItem::ToolSearchCall { .. }
+                | ResponseItem::ToolSearchOutput { .. }
+                | ResponseItem::FunctionCallOutput { .. } => Some(&envelope.item),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let [
+        ResponseItem::ToolSearchCall {
+            call_id,
+            arguments: saved_arguments,
+            ..
+        },
+        ResponseItem::ToolSearchOutput {
+            call_id: result_id,
+            status,
+            execution,
+            tools,
+            ..
+        },
+    ] = saved.as_slice()
+    else {
+        panic!("expected only the search and its result, got {saved:?}");
+    };
+    assert_eq!(call_id.as_deref(), Some("search-1"));
+    assert_eq!(saved_arguments, &arguments);
+    assert_eq!(result_id, call_id);
+    assert_eq!(status, "completed");
+    assert_eq!(execution, "client");
+    assert!(tools.is_empty());
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    let calls = requests[1].inputs_of_type("tool_search_call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call_id"], "search-1");
+    let results = requests[1].inputs_of_type("tool_search_output");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["call_id"], "search-1");
+    assert_eq!(results[0]["status"], "completed");
+    assert_eq!(results[0]["execution"], "client");
+    assert_eq!(results[0]["tools"], json!([]));
+    assert!(
+        requests[1]
+            .inputs_of_type("function_call_output")
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -326,9 +326,7 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
     let mut ctx = output_context(Arc::new(session), Arc::new(turn_context)).await;
     let item = assistant_output_text("original assistant text");
 
-    let output = handle_output_item_done(&mut ctx, item, /*previously_active_item*/ None)
-        .await
-        .expect("assistant message should complete");
+    let output = handle_output_item_done(&mut ctx, item, /*previously_active_item*/ None).await;
 
     assert_eq!(
         output.last_agent_message.as_deref(),
@@ -350,7 +348,6 @@ async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
     };
     let first = handle_output_item_done(&mut ctx, exec("text('first')"), None)
         .await
-        .unwrap()
         .tool_future
         .unwrap();
     let middle = exec("text('middle')");
@@ -363,7 +360,6 @@ async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
     let source = record_direct_call(&ctx, &call, middle).await;
     let last = handle_output_item_done(&mut ctx, exec("text('last')"), None)
         .await
-        .unwrap()
         .tool_future
         .unwrap();
     let history = ctx.sess.clone_history().await;
@@ -418,9 +414,7 @@ async fn mailbox_aborted_exec_keeps_its_source_without_independent_work() {
         "type": "custom_tool_call", "name": "exec", "call_id": "buffered", "input": "text('unread')",
     }))
     .expect("exec call");
-    let result = handle_output_item_done(&mut ctx, call, None)
-        .await
-        .expect("record buffered call");
+    let result = handle_output_item_done(&mut ctx, call, None).await;
     assert!(!result.needs_follow_up);
     let output = result.tool_future.expect("paired output").await.unwrap();
     assert!(!output.human_answer);
@@ -470,7 +464,6 @@ async fn direct_user_input_marks_only_successful_answers() {
     };
     let failed = handle_output_item_done(&mut ctx, request("invalid", json!({})), None)
         .await
-        .unwrap()
         .tool_future
         .unwrap()
         .await
@@ -488,7 +481,6 @@ async fn direct_user_input_marks_only_successful_answers() {
     ] {
         let pending = handle_output_item_done(&mut ctx, request(call_id, args.clone()), None)
             .await
-            .unwrap()
             .tool_future
             .unwrap();
         let answer = async {
@@ -545,7 +537,6 @@ async fn dynamic_request_user_input_success_is_not_a_human_answer() {
     .unwrap();
     let pending = handle_output_item_done(&mut ctx, call, None)
         .await
-        .unwrap()
         .tool_future
         .unwrap();
     let respond = async {
@@ -601,9 +592,7 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
             "arguments": arguments.to_string(),
         }))
         .expect("direct input");
-        let result = handle_output_item_done(&mut ctx, call, /*previously_active_item*/ None)
-            .await
-            .expect("direct call should be handled");
+        let result = handle_output_item_done(&mut ctx, call, /*previously_active_item*/ None).await;
         assert!(result.needs_follow_up);
         pending.push((
             arguments,
@@ -664,7 +653,6 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
         pending.push(
             handle_output_item_done(&mut ctx, call, /*previously_active_item*/ None)
                 .await
-                .expect("direct call should be handled")
                 .tool_future
                 .expect("dispatched direct call"),
         );

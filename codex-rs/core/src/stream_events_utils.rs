@@ -8,7 +8,6 @@ use codex_protocol::items::TurnItem;
 use codex_utils_stream_parser::strip_citations;
 use tokio_util::sync::CancellationToken;
 
-use crate::function_tool::FunctionCallError;
 use crate::parse_turn_item;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -18,17 +17,14 @@ use crate::tools::code_mode::is_exec_tool_name;
 use crate::tools::context::RecordedExec;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolPayload;
+use crate::tools::context::tool_search_response;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::router::ToolCall;
 use codex_memories_read::citations::parse_memory_citation;
 use codex_memories_read::citations::thread_ids_from_memory_citation;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::memory_citation::MemoryCitation;
-use codex_protocol::models::FunctionCallOutputBody;
-use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::MessagePhase;
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_rollout::state_db;
 use futures::Future;
@@ -347,7 +343,7 @@ pub(crate) async fn handle_output_item_done(
     ctx: &mut HandleOutputCtx,
     item: ResponseItem,
     previously_active_item: Option<TurnItem>,
-) -> Result<OutputItemResult> {
+) -> OutputItemResult {
     let mut output = OutputItemResult::default();
     match ctx.step_context.tool_router.build_tool_call(item.clone()) {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
@@ -469,40 +465,25 @@ pub(crate) async fn handle_output_item_done(
                 output.last_agent_message = facts.last_agent_message;
             }
         }
-        // The tool request should be answered directly (or was denied); push that response into the transcript.
-        Err(FunctionCallError::RespondToModel(message)) => {
+        // Merge-safety anchor: invalid search arguments need model feedback even during a mailbox drain.
+        Err(error) => {
             ctx.sess
                 .services
                 .executed_tool_calls
                 .observe_non_dispatched_call(&item);
-            let response = ResponseInputItem::FunctionCallOutput {
-                call_id: String::new(),
-                output: FunctionCallOutputPayload {
-                    body: FunctionCallOutputBody::Text(message),
-                    ..Default::default()
-                },
-            };
-            record_completed_response_item(ctx.sess.as_ref(), ctx.step_context.as_ref(), &item)
+            record_completed_response_item(&ctx.sess, &ctx.step_context, &item).await;
+            ctx.sess
+                .record_conversation_items(
+                    &ctx.step_context.turn,
+                    &ctx.step_context.settings.model_info,
+                    &[tool_search_response(error.call_id, Vec::new()).into()],
+                )
                 .await;
-            if let Some(response_item) = response_input_to_response_item(&response) {
-                ctx.sess
-                    .record_conversation_items(
-                        &ctx.step_context.turn,
-                        &ctx.step_context.settings.model_info,
-                        std::slice::from_ref(&response_item),
-                    )
-                    .await;
-            }
-
             output.needs_follow_up = true;
-        }
-        // A fatal error occurred; surface it back into history.
-        Err(FunctionCallError::Fatal(message)) => {
-            return Err(CodexErr::Fatal(message));
         }
     }
 
-    Ok(output)
+    output
 }
 
 pub(crate) async fn handle_non_tool_response_item(
@@ -594,57 +575,6 @@ fn assistant_message_defers_mailbox_delivery(
         Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => false,
         // Without an explicit phase, keep treating visible assistant text as a final answer.
         None => has_visible_text(),
-    }
-}
-
-pub(crate) fn response_input_to_response_item(input: &ResponseInputItem) -> Option<ResponseItem> {
-    match input {
-        ResponseInputItem::FunctionCallOutput { call_id, output } => {
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: Some(call_id.clone()),
-                name: None,
-                namespace: None,
-                output: output.clone(),
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::CustomToolCallOutput {
-            call_id,
-            name,
-            output,
-        } => Some(ResponseItem::CustomToolCallOutput {
-            id: None,
-            call_id: call_id.clone(),
-            name: name.clone(),
-            output: output.clone(),
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        ResponseInputItem::McpToolCallOutput { call_id, output } => {
-            let output = output.as_function_call_output_payload();
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: Some(call_id.clone()),
-                name: None,
-                namespace: None,
-                output,
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::ToolSearchOutput {
-            call_id,
-            status,
-            execution,
-            tools,
-        } => Some(ResponseItem::ToolSearchOutput {
-            id: None,
-            call_id: Some(call_id.clone()),
-            status: status.clone(),
-            execution: execution.clone(),
-            tools: tools.clone(),
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        _ => None,
     }
 }
 

@@ -72,6 +72,11 @@ pub(crate) async fn handle_response_stream_error(
         None,
     )
     .await
+    .map(|_| ())
+}
+
+pub(crate) struct SamplingRetry {
+    pub(crate) guidance_recorded: bool,
 }
 
 /// The caller checks for queued input after the retry decision, including after a mandatory wait.
@@ -83,7 +88,7 @@ pub(crate) async fn handle_sampling_stream_error(
     sess: &Session,
     step_context: &StepContext,
     backoff_signal: &CancellationToken,
-) -> Result<(), CodexErr> {
+) -> Result<SamplingRetry, CodexErr> {
     handle_response_stream_error_inner(
         retry_state,
         max_retries,
@@ -109,9 +114,11 @@ async fn handle_response_stream_error_inner(
     step_context: &StepContext,
     request: ResponsesStreamRequest,
     backoff_signal: Option<&CancellationToken>,
-) -> Result<(), CodexErr> {
+) -> Result<SamplingRetry, CodexErr> {
     let turn_context = &step_context.turn;
-    if matches!(request, ResponsesStreamRequest::Sampling)
+    // Merge-safety anchor: a reconnect notice is not new model input. Only an actual
+    // guidance insertion requires another request despite a retained final.
+    let guidance_recorded = if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {
         let model_info = &step_context.settings.model_info;
@@ -126,7 +133,10 @@ async fn handle_response_stream_error_inner(
             &[ContextualUserFragment::into(guidance)],
         )
         .await;
-    }
+        true
+    } else {
+        false
+    };
     let operation = match request {
         ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
@@ -165,7 +175,7 @@ async fn handle_response_stream_error_inner(
                 .saturating_mul(2)
                 .min(MAX_CONNECTION_RETRY_DELAY);
         }
-        return Ok(());
+        return Ok(SamplingRetry { guidance_recorded });
     }
 
     if retry_state.retries >= max_retries
@@ -186,7 +196,7 @@ async fn handle_response_stream_error_inner(
         )
         .await;
         retry_state.retries = 0;
-        return Ok(());
+        return Ok(SamplingRetry { guidance_recorded });
     }
 
     if retry_state.retries < max_retries {
@@ -223,7 +233,7 @@ async fn handle_response_stream_error_inner(
         let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
         wait_for_retry(retry_at, local_wakeup).await;
-        return Ok(());
+        return Ok(SamplingRetry { guidance_recorded });
     }
 
     Err(err)
