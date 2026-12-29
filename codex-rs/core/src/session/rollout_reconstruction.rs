@@ -277,6 +277,7 @@ struct SurvivingReplay<'a> {
 pub(crate) struct ForkRecovery {
     pub(crate) checkpoint_index: usize,
     pub(crate) application_indices: Vec<usize>,
+    pub(crate) rollback_projected: bool,
 }
 
 /// Identify the original application records, not just their IDs: a rollback can discard one occurrence.
@@ -285,10 +286,10 @@ pub(crate) fn fork_recovery(
     keep: impl Fn(&RolloutItem, &ResponseItem) -> bool,
     discarded: &mut HashSet<usize>,
 ) -> Result<Option<ForkRecovery>, crate::state::PostCompactRecoveryFailureClass> {
-    let needs_projection = items.iter().any(|item| {
+    let last_rollback = items.iter().rposition(|item| {
         matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) if rollback.num_turns > 0)
     });
-    if !needs_projection
+    if last_rollback.is_none()
         && !items.iter().any(|item| {
             matches!(item, RolloutItem::Compacted(record) if record.post_compact_recovery.is_some())
                 || matches!(item, RolloutItem::PostCompactRecoveryApplied(_))
@@ -296,14 +297,15 @@ pub(crate) fn fork_recovery(
     {
         return Ok(None);
     }
-    let mut trace = needs_projection.then(|| ForkRollbacks::new(&keep));
+    let mut trace = last_rollback.map(|index| ForkRollbacks::new(&keep, index));
     let surviving = ContextManager::surviving_replay(items, trace.as_mut());
     let replay = surviving.post_compact_recovery_replay;
-    let source = replay
+    let mut source = replay
         .iter()
         .find(|entry| matches!(entry.item, RolloutItem::Compacted(_)))
         .map(|checkpoint| ForkRecovery {
             checkpoint_index: checkpoint.index,
+            rollback_projected: false,
             application_indices: replay
                 .iter()
                 .rev()
@@ -321,7 +323,13 @@ pub(crate) fn fork_recovery(
             TruncationPolicy::Bytes(usize::MAX),
             Some(&mut trace),
         );
-        *discarded = trace.project(items, source.as_ref())?;
+        // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
+        if trace.affected {
+            *discarded = trace.project(items, source.as_ref())?;
+            if let Some(source) = &mut source {
+                source.rollback_projected = true;
+            }
+        }
     }
     Ok(source)
 }
@@ -587,10 +595,17 @@ impl ContextManager {
                 RolloutItem::ResponseItem(response_item) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    active_segment.counts_as_user_turn |=
-                        is_user_turn_boundary(&response_item.item);
+                    if is_user_turn_boundary(&response_item.item) {
+                        active_segment.counts_as_user_turn = true;
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.boundary(offset + index, item, &response_item.item);
+                        }
+                    }
                 }
-                RolloutItem::InterAgentCommunication(_) => {
+                RolloutItem::InterAgentCommunication(communication) => {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.boundary(offset + index, item, &communication.to_model_input_item());
+                    }
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
                     active_segment.counts_as_user_turn = true;

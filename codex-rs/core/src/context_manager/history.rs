@@ -889,13 +889,14 @@ impl ContextManager {
     }
 
     // Merge-safety anchor: a fork that removes mail must project the same retained occurrences, including pre-turn updates and acceptance-order exclusions.
+    // Return whether the cut also excluded entries before the context-trimmed suffix.
     pub(crate) fn drop_last_n_user_turns_with_indices(
         &mut self,
         num_turns: u32,
         mut source_indices: Option<&mut Vec<usize>>,
-    ) {
+    ) -> bool {
         if num_turns == 0 {
-            return;
+            return false;
         }
 
         let snapshot = self.items.clone();
@@ -904,7 +905,7 @@ impl ContextManager {
             let retained_context = Arc::clone(&self.retained_context);
             self.replace_annotated(Arc::unwrap_or_clone(snapshot));
             self.retained_context = retained_context;
-            return;
+            return false;
         };
 
         let n_from_end = usize::try_from(num_turns).unwrap_or(usize::MAX);
@@ -1004,6 +1005,7 @@ impl ContextManager {
         self.replace_annotated(retained_items);
         self.retained_context = retained_context;
         self.review_history = review_history;
+        self.items.len() < cut_idx
     }
 
     pub(crate) fn update_token_info(

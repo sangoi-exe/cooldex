@@ -1323,8 +1323,10 @@ fn keep_except_mail(record: &RolloutItem, _: &ResponseItem) -> bool {
     !matches!(record, RolloutItem::InterAgentCommunication(_))
 }
 
+#[test_case(&[2]; "combined")]
+#[test_case(&[1, 1]; "split")]
 #[tokio::test]
-async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut() {
+async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut(cuts: &[u32]) {
     let (session, turn) = make_session_and_context().await;
     let mut items = Vec::new();
     for id in ["first", "second"] {
@@ -1359,9 +1361,11 @@ async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut() {
             RolloutItem::ResponseItem(assistant_message("discarded reply").into()),
         ],
     ));
-    items.push(RolloutItem::EventMsg(EventMsg::ThreadRolledBack(
-        ThreadRolledBackEvent { num_turns: 2 },
-    )));
+    items.extend(cuts.iter().map(|&num_turns| {
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns,
+        }))
+    }));
     let mut context = turn.to_turn_context_item();
     context.turn_id = Some("last".into());
     items.extend(completed_user_turn_rollout(
@@ -1384,6 +1388,13 @@ async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut() {
     );
     assert!(
         matches!(&projected[preimage.len()], RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) if rollback.num_turns == 1)
+    );
+    assert_eq!(
+        projected
+            .iter()
+            .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))))
+            .count(),
+        1
     );
     let child = session
         .reconstruct_history_from_rollout(&turn, &projected)
@@ -1457,6 +1468,90 @@ fn fork_rollback_cannot_move_a_recovery_terminal() {
         rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut HashSet::new()),
         Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch)
     ));
+}
+
+#[test_case(false, false; "filtered mail removes live identity")]
+#[test_case(false, true; "preserved mail removes live identity")]
+#[test_case(true, true; "surviving part of live bundle")]
+fn fork_rollback_revalidates_nonterminal_live_identity(keep_part: bool, preserve: bool) {
+    let live_id = ResponseItemId::from_server("live".into());
+    let mut developer = ContextualUserFragment::into(crate::context::ModelSwitchInstructions::new(
+        "changed model",
+    ));
+    developer.set_id(Some(live_id.clone()));
+    developer.set_turn_id_if_missing("rolled-back");
+    if keep_part && let ResponseItem::Message { content, .. } = &mut developer {
+        content.push(ContentItem::InputText {
+            text: "persistent".into(),
+        });
+    }
+    let mut terminal = assistant_message("stable terminal");
+    terminal.set_id(Some(ResponseItemId::from_server("terminal".into())));
+    let mut checkpoint: CompactedItem = serde_json::from_value(json!({"message":"base"})).unwrap();
+    checkpoint.window_number = Some(1);
+    checkpoint.window_id = Some(Uuid::now_v7().to_string());
+    checkpoint.replacement_history = Some(annotated(vec![developer, terminal.clone()]));
+    checkpoint.post_compact_recovery = Some(PostCompactRecoveryMarker {
+        boundary_item_id: "terminal".into(),
+        first_live_item_id: Some(live_id.clone()),
+        after_replacement: false,
+        handoff_preparation: HandoffPreparation::Available,
+        handoff_text: None,
+    });
+    rollout_reconstruction::identity_from_compaction(&checkpoint)
+        .expect("valid original live identity");
+    let mut mail = InterAgentCommunication::new(
+        AgentPath::root().join("worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        "mail".into(),
+        true,
+    )
+    .to_model_input_item();
+    mail.set_turn_id_if_missing("rolled-back");
+    let mut items = vec![
+        RolloutItem::Compacted(Box::new(checkpoint)),
+        RolloutItem::ResponseItem(mail.into()),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns: 1,
+        })),
+    ];
+    let mut discarded = HashSet::new();
+    // With preserved mail, the developer edit alone must select projection.
+    let result = rollout_reconstruction::fork_recovery(
+        &mut items,
+        |_, item| preserve || !matches!(item, ResponseItem::AgentMessage { .. }),
+        &mut discarded,
+    );
+    if !keep_part {
+        assert!(matches!(
+            result,
+            Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch)
+        ));
+        return;
+    }
+    result.expect("unrelated developer content still carries the original live identity");
+    assert_eq!(discarded, HashSet::from([1, 2]));
+    let RolloutItem::Compacted(record) = &items[0] else {
+        unreachable!()
+    };
+    let history = record.replacement_history.as_ref().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id(), Some(&live_id));
+    assert!(
+        matches!(&history[0].item, ResponseItem::Message { content, .. }
+        if matches!(content.as_slice(), [ContentItem::InputText { text }] if text == "persistent"))
+    );
+    assert_eq!(history[1].item, terminal);
+    assert_eq!(
+        record
+            .post_compact_recovery
+            .as_ref()
+            .unwrap()
+            .first_live_item_id
+            .as_ref(),
+        Some(&live_id)
+    );
 }
 
 #[tokio::test]
@@ -1540,7 +1635,7 @@ async fn fork_rollback_projects_only_filtered_mail_effects() {
                 .iter()
                 .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))))
                 .count(),
-            usize::from(nested)
+            0
         );
         assert_eq!(
             projected

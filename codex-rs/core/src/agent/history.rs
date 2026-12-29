@@ -268,8 +268,13 @@ fn filter_forked_replacements(
         projected_boundary = Some(identity.boundary_item_id);
     }
 
-    if !discarded.is_empty() || projected_boundary.is_some() {
-        let projection = source.zip(projected_boundary);
+    // Merge-safety anchor: parent application ownership survives a projected cut even when the child keeps the same terminal.
+    if !discarded.is_empty()
+        || projected_boundary.is_some()
+        || source
+            .as_ref()
+            .is_some_and(|source| source.rollback_projected)
+    {
         let mut position = 0;
         items.retain_mut(|item| {
             let index = position;
@@ -277,14 +282,16 @@ fn filter_forked_replacements(
             if discarded.contains(&index) {
                 return false;
             }
-            if let Some((source, boundary)) = &projection
+            if let Some(source) = &source
                 && index > source.checkpoint_index
                 && let RolloutItem::PostCompactRecoveryApplied(applied) = item
             {
                 if source.application_indices.binary_search(&index).is_err() {
                     return false;
                 }
-                applied.boundary_item_id.clone_from(boundary);
+                if let Some(boundary) = &projected_boundary {
+                    applied.boundary_item_id.clone_from(boundary);
+                }
             }
             true
         });
