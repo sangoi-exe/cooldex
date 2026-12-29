@@ -10,6 +10,10 @@
 .equ PENDING,  5
 .equ ELECTED,  6
 .equ ENDED,    7
+.equ STARTING, 8
+.equ RECORDED, 9  // Receipt arrived before the turn binding.
+.equ ADMITTED, 10 // Turn bound, still waiting for the recording receipt.
+.equ REFUSED,  11 // Return this failed start before accepting its release.
 
 .text
 .globl cooldex_queue_step
@@ -38,6 +42,12 @@ cooldex_queue_step:
     mov rcx, [rsi + EVENT_VALUE]
     cmp rax, Q_FOCUS
     je .Lfocus
+    cmp rax, Q_DISCONNECT
+    je .Ldisconnect
+    cmp rax, Q_RECONNECT
+    je .Lreconnect
+    cmp rax, Q_INTERRUPT_REFUSED
+    je .Linterrupt_refused
     cmp rax, Q_STARTED
     je .Lstarted
     cmp rax, Q_RECEIPT
@@ -58,8 +68,12 @@ cooldex_queue_step:
     jne .Lread_only
     cmp qword ptr [rdi + BOOK_WRITABLE], 0
     je .Lread_only
+    cmp qword ptr [r8 + THREAD_OFFLINE], 0
+    jne .Lread_only
     cmp rax, Q_POLL
     je .Lpoll
+    cmp rax, Q_RELEASE
+    je .Lrelease
     cmp rax, Q_ESC
     je .Lesc
     cmp rax, Q_ENTER
@@ -77,12 +91,12 @@ cooldex_queue_step:
     je .Lenqueue
     cmp qword ptr [r8 + THREAD_START], 0
     jne .Lenqueue
+    cmp qword ptr [r8 + THREAD_HOLD], 0
+    jne .Lenqueue
     cmp qword ptr [r8 + THREAD_RUNNING], 0
     jne .Lsteer
-    mov [rdx + EFFECT_ID], rcx
-    mov rcx, [rsi + EVENT_DETAIL]
-    mov [rdx + EFFECT_SOURCE], rcx
-    jmp .Lstart
+    mov eax, STARTING
+    jmp .Lappend
 
 .Lenqueue:
     mov eax, QUEUED
@@ -101,15 +115,26 @@ cooldex_queue_step:
     mov [r10 + ROW_SOURCE], rcx
     cmp eax, QUEUED
     je .Lok
-    mov [rdx + EFFECT_SOURCE], rcx
-    mov rcx, [r10 + ROW_ID]
-    mov [rdx + EFFECT_ID], rcx
+    mov r11, r10
+.Ldispatch:
     inc qword ptr [rdi + BOOK_SEQUENCE]
     mov rcx, [rdi + BOOK_SEQUENCE]
-    mov [r10 + ROW_ATTEMPT], rcx
+    mov [r11 + ROW_ATTEMPT], rcx
     mov [rdx + EFFECT_ATTEMPT], rcx
+    mov rcx, [r11 + ROW_SOURCE]
+    mov [rdx + EFFECT_SOURCE], rcx
+    mov rcx, [r11 + ROW_ID]
+    mov [rdx + EFFECT_ID], rcx
+    cmp qword ptr [r11 + ROW_PHASE], PENDING
+    jne .Lstart
     mov eax, Q_STEER
     jmp .Ltarget_running
+.Lstart:
+    mov qword ptr [r11 + ROW_PHASE], STARTING
+    mov rcx, [r11 + ROW_ATTEMPT]
+    mov [r8 + THREAD_START], rcx
+    mov eax, Q_START
+    jmp .Lemit
 
 .Lfocus:
     cmp rcx, 1
@@ -119,21 +144,92 @@ cooldex_queue_step:
     mov [rdi + BOOK_SELECTED], rcx
     jmp .Lok
 
+.Ldisconnect:
+    mov qword ptr [r8 + THREAD_OFFLINE], 1
+.Lmark_lost:
+    cmp r11, r10
+    je .Lok
+    cmp qword ptr [r11 + ROW_ATTEMPT], 0
+    je .Lmark_next
+    cmp qword ptr [r11 + ROW_PHASE], RECORDED
+    je .Lmark_next
+    mov qword ptr [r11 + ROW_UNCERTAIN], 1
+.Lmark_next:
+    add r11, ROW_SIZE
+    jmp .Lmark_lost
+.Lreconnect:
+    // Replay the missing turn events first. A new socket cannot replace a turn.
+    cmp [r8 + THREAD_RUNNING], rcx
+    jne .Linvalid
+    mov qword ptr [r8 + THREAD_OFFLINE], 0
+    jmp .Lok
+.Lrelease:
+    mov rcx, [rsi + EVENT_VALUE]
+    test rcx, rcx
+    jz .Linvalid
+    cmp [r8 + THREAD_HOLD], rcx
+    jne .Lok
+    mov qword ptr [r8 + THREAD_HOLD], 0
+    jmp .Lok
+
 .Lstarted:
     test rcx, rcx
     jz .Linvalid
-    mov rax, [rsi + EVENT_DETAIL]
-    test rax, rax
+    cmp qword ptr [rsi + EVENT_DETAIL], 0
     jz .Linvalid
     cmp [r8 + THREAD_START], rcx
     jne .Lok
+    jmp .Lseek_attempt
+.Ladmit:
     mov qword ptr [r8 + THREAD_START], 0
+    mov rax, [rsi + EVENT_DETAIL]
     mov [r8 + THREAD_RUNNING], rax
+    // Only admission of the first retry ends protection. While it was in
+    // flight, peer receipts could still compact the rows or cancel siblings.
+    mov rcx, [r11 + ROW_COHORT]
+    test rcx, rcx
+    jz .Lbound
+    mov rax, r9
+.Lunprotect:
+    cmp rax, r10
+    je .Lbound
+    cmp [rax + ROW_COHORT], rcx
+    jne .Lunprotect_next
+    mov qword ptr [rax + ROW_COHORT], 0
+.Lunprotect_next:
+    add rax, ROW_SIZE
+    jmp .Lunprotect
+.Lbound:
+    cmp qword ptr [r11 + ROW_PHASE], RECORDED
+    je .Lremove
+    mov qword ptr [r11 + ROW_PHASE], ADMITTED
     jmp .Lok
+
+.Linterrupt_refused:
+    test rcx, rcx
+    jz .Linvalid
+    cmp [r8 + THREAD_INTERRUPT], rcx
+    jne .Lok
+    mov qword ptr [r8 + THREAD_INTERRUPT], 0
+.Lwithdraw:
+    cmp r11, r10
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], ELECTED
+    jne .Lwithdraw_next
+    mov qword ptr [r11 + ROW_PHASE], PENDING
+.Lwithdraw_next:
+    add r11, ROW_SIZE
+    jmp .Lwithdraw
 
 .Lesc:
     cmp qword ptr [r8 + THREAD_RUNNING], 0
     je .Lok
+    cmp qword ptr [r8 + THREAD_INTERRUPT], 0
+    jne .Lok
+    inc qword ptr [rdi + BOOK_INTERRUPT_SEQUENCE]
+    mov rcx, [rdi + BOOK_INTERRUPT_SEQUENCE]
+    mov [r8 + THREAD_INTERRUPT], rcx
+    mov [rdx + EFFECT_ATTEMPT], rcx
 .Lelect:
     cmp r11, r10
     je .Linterrupt
@@ -163,20 +259,40 @@ cooldex_queue_step:
     add r11, ROW_SIZE
     jmp .Lseek_attempt
 .Lfound:
+    cmp rax, Q_STARTED
+    je .Ladmit
+    cmp qword ptr [r11 + ROW_PHASE], RECORDED
+    je .Lok
     cmp rax, Q_RECEIPT
-    je .Lremove
+    jne .Lnot_recorded
+    cmp qword ptr [r11 + ROW_PHASE], STARTING
+    jne .Lremove
+    // Keep the binding barrier even when recording is observed first.
+    mov qword ptr [r11 + ROW_PHASE], RECORDED
+    mov qword ptr [r11 + ROW_UNCERTAIN], 0
+    jmp .Lok
+.Lnot_recorded:
     cmp rax, Q_REJECT
     je .Lrejected
     // Uncertainty blocks delivery without deciding which interruption owns the edit.
     mov qword ptr [r11 + ROW_UNCERTAIN], 1
     jmp .Lok
 .Lrejected:
+    cmp qword ptr [r11 + ROW_PHASE], ADMITTED
+    je .Lok
     mov qword ptr [r11 + ROW_ATTEMPT], 0
     mov qword ptr [r11 + ROW_UNCERTAIN], 0
+    cmp qword ptr [r11 + ROW_PHASE], STARTING
+    je .Lrefused_start
     cmp qword ptr [r11 + ROW_PHASE], RESTORE
     je .Lok
     mov qword ptr [r11 + ROW_PHASE], REJECTED
     mov rcx, [r11 + ROW_COHORT]
+    jmp .Lcheck_retries
+.Lrefused_start:
+    mov qword ptr [r11 + ROW_PHASE], REFUSED
+    mov rcx, [r11 + ROW_COHORT]
+    mov qword ptr [r11 + ROW_COHORT], 0
     jmp .Lcheck_retries
 
 .Lterminal:
@@ -185,6 +301,7 @@ cooldex_queue_step:
     cmp [r8 + THREAD_RUNNING], rcx
     jne .Lok
     mov qword ptr [r8 + THREAD_RUNNING], 0
+    mov qword ptr [r8 + THREAD_INTERRUPT], 0
     cmp rax, Q_COMPLETED
     je .Lnormal
 .Linterrupted:
@@ -236,7 +353,22 @@ cooldex_queue_step:
     cmp qword ptr [r8 + THREAD_RUNNING], 0
     jne .Lok
     cmp qword ptr [r8 + THREAD_START], 0
-    jne .Lok
+    je .Lselect
+    // Until the rejected input reaches the editor, its release token isn't live.
+.Lfind_refusal:
+    cmp r11, r10
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], REFUSED
+    je .Lreturn_start
+    add r11, ROW_SIZE
+    jmp .Lfind_refusal
+.Lreturn_start:
+    mov rcx, [r8 + THREAD_START]
+    mov [r8 + THREAD_HOLD], rcx
+    mov [rdx + EFFECT_ATTEMPT], rcx
+    mov qword ptr [r8 + THREAD_START], 0
+    jmp .Lreturn_edit
+.Lselect:
     xor ecx, ecx
     mov eax, QUEUED + 1
 .Lchoose:
@@ -244,6 +376,8 @@ cooldex_queue_step:
     je .Lchosen
     cmp qword ptr [r11 + ROW_UNCERTAIN], 0
     jne .Lok
+    cmp qword ptr [r11 + ROW_PHASE], ADMITTED
+    je .Lok
     cmp [r11 + ROW_PHASE], rax
     jae .Lchoose_next
     mov rcx, r11
@@ -255,13 +389,18 @@ cooldex_queue_step:
     test rcx, rcx
     jz .Lok
     mov r11, rcx
+    cmp rax, RESTORE
+    je .Lreturn_edit
+    cmp qword ptr [r8 + THREAD_HOLD], 0
+    jne .Lok
+    jmp .Ldispatch
+.Lreturn_edit:
     mov rcx, [r11 + ROW_ID]
     mov [rdx + EFFECT_ID], rcx
     mov rcx, [r11 + ROW_SOURCE]
     mov [rdx + EFFECT_SOURCE], rcx
 
-// Delete exactly one row. A receipt and a poll share the same stable removal;
-// the phase and event, not message text, determine which effect follows.
+// Compact only after recording plus admission, a steer receipt or restoration.
 .Lremove:
     mov rax, [r11 + ROW_PHASE]
     mov rcx, [r11 + ROW_COHORT]
@@ -279,8 +418,8 @@ cooldex_queue_step:
     add r11, ROW_SIZE
     jmp .Lshift
 .Lremoved:
-    cmp qword ptr [rsi + EVENT_KIND], Q_RECEIPT
-    jne .Lrelease
+    cmp qword ptr [rsi + EVENT_KIND], Q_POLL
+    je .Lrestore
     cmp rax, RETRY
     jne .Lok
 .Lcheck_retries:
@@ -295,6 +434,10 @@ cooldex_queue_step:
     cmp [r11 + ROW_COHORT], rcx
     jne .Lcheck_skip
     cmp qword ptr [r11 + ROW_PHASE], RETRY
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], STARTING
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], RECORDED
     je .Lok
 .Lcheck_skip:
     add r11, ROW_SIZE
@@ -312,34 +455,8 @@ cooldex_queue_step:
     add r11, ROW_SIZE
     jmp .Lrestore_next
 
-.Lrelease:
-    cmp rax, RESTORE
-    je .Lrestore
-    cmp rax, RETRY
-    jne .Lstart
-    // The first actual retry ends protection of its older follow-ups. A late
-    // receipt for a different occurrence cannot retroactively cancel this start.
-    test rcx, rcx
-    jz .Lstart
-    mov r11, r9
-.Lunprotect:
-    cmp r11, r10
-    je .Lstart
-    cmp [r11 + ROW_COHORT], rcx
-    jne .Lunprotect_next
-    mov qword ptr [r11 + ROW_COHORT], 0
-.Lunprotect_next:
-    add r11, ROW_SIZE
-    jmp .Lunprotect
 .Lrestore:
     mov eax, Q_RESTORE
-    jmp .Lemit
-.Lstart:
-    inc qword ptr [rdi + BOOK_SEQUENCE]
-    mov rcx, [rdi + BOOK_SEQUENCE]
-    mov [r8 + THREAD_START], rcx
-    mov [rdx + EFFECT_ATTEMPT], rcx
-    mov eax, Q_START
 .Lemit:
     mov [rdx + EFFECT_KIND], rax
     mov rcx, [rsi + EVENT_THREAD]

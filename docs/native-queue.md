@@ -13,19 +13,41 @@ ctest --test-dir build/native-queue --output-on-failure --no-tests=error
 build/native-queue/queue_scenarios election
 ```
 
-The other scenarios are `dispatch`, `receipt`, `navigation`, `capacity`, `cohort`, `uncertain` and `refusal`. Omit the name to run them all. A mismatch ends the program with a diagnostic and nonzero status, including in Release builds.
+Omit the name to run all scenarios. The program checks every effect field, including those that must be zero. A mismatch ends the program with a diagnostic and nonzero status, including in Release builds.
+
+| Run | What to look for |
+|---|---|
+| `dispatch`, `receipt`, `navigation`, `election`, `cohort` | Order, selection at Esc, late receipts and independent interrupted turns |
+| `uncertain`, `refusal` | A steer with unknown delivery versus one the recipient refused |
+| `refused-start`, `late-start`, `retry-start` | Explicit release, recording before or after turn binding, and a first retry that may fail |
+| `interrupt`, `disconnect` | Refused and repeated stop requests, read-only evidence and reconnection without replay |
+| `capacity`, `full-start` | Full queues, including a start in flight; reuse after recovery |
 
 ## Use the reducer
 
-Zero-initialize a [Book](../native/queue/queue.h) and use a single ordered caller. Pass separate valid book, event and effect objects. The caller owns message text and maps each occurrence to a distinct nonzero ID. Treat the book as private state between calls. Use slots 1–8 for the same conversations throughout its lifetime. The book issues unique nonzero attempt IDs; retire it before its 64-bit sequence wraps. A retry keeps the occurrence and gets a fresh attempt. The host must not parse a recovered literal as a command.
+Zero-initialize a [Book](../native/queue/queue.h) and use a single ordered caller. Pass separate valid book, event and effect objects. The caller owns immutable message text and maps each occurrence to a distinct nonzero ID. Treat the book as private state between calls. Use slots 1–8 for the same conversations throughout its lifetime. Message attempts and interrupt requests have separate nonzero ID sequences. Retire the book before either 64-bit sequence wraps. A retry keeps the occurrence and gets a fresh attempt. The host must not parse a recovered literal as a command.
 
 - `Focus` sets the visible conversation and its writable flag. Switching does not detach or rebuild a queue. A parked conversation still receives its own terminal events and receipts.
-- `Enter` starts an idle turn, submits a steer on a running turn or queues behind an outstanding start. Bind the returned start attempt to a nonzero, unique turn with `Started`. `Tab` only queues. A full 64-row conversation rejects an additional row without changing the book.
-- `Receipt`, `Reject` and `Uncertain` identify an outstanding steer by attempt, never by text. An uncertain transmission blocks automatic release until its exact receipt or refusal, even when the uncertainty arrives after an interruption. It does not block deliberate input. Normal completion does not prove delivery. A later refusal makes that steer eligible as a definite rejection. Further events for a settled attempt have no effect.
-- `Esc` elects pending steers whose delivery is not already uncertain. Only the matching `Interrupted` terminal enables retry. A matching `Completed` wins the race instead. Each interruption protects its own queued and rejected edits until its first retry starts. If receipts or refusals eliminate every selected retry before that start, those edits return to their editors instead. A later edit or a retry from another interruption does not change that decision.
-- Apply the whole delivery batch before `Poll`. Poll a writable foreground slot to collect at most one effect per call. Restore edits first, then start surviving retries, definite rejections and ordinary queued prompts, in that priority order and FIFO within each class. An answer stays separate and carries its source on both start and restoration. Deliver the returned effect before polling again.
+- `Enter` requests a start when idle, steers a running turn or queues behind a pending or refused start. `Tab` only queues. Each live occurrence uses one of 64 rows, even during a start. A full slot rejects new input unchanged. The caller keeps that draft. Dispatch of an existing row needs no extra space.
+- Apply the complete evidence batch before `Poll`. A writable foreground poll returns at most one effect. Deliver it before polling again. After any refused start returns to its editor, restore other eligible edits first, then start surviving retries, definitively rejected steers and ordinary queued prompts, in that priority order and FIFO within each class. An answer stays separate and carries its source on both start and restoration.
 
-This slice assumes successful handoff of start and interrupt requests. It models explicit events, not a transport, renderer, persisted replay, account or real-time concurrency. The fixed book has no allocator or global mutable state.
+### Start, record and release
+
+Supply `Started(attempt, turn)` only for a confirmed start with a unique nonzero turn. Supply `Receipt(attempt)` only for an exact recording. Either can arrive first. A receipt alone cannot identify the running turn. An admitted start can receive steers, but even after completion its missing receipt blocks automatic release. Supply turn events after the turn binding. Never infer a receipt from completion or identical text.
+
+`Uncertain(attempt)` marks a lost delivery outcome. An unresolved transmission blocks automatic release, even after interruption. It does not turn a new deliberate input into a retry. Use `Reject(attempt)` only for definite non-admission. A rejected steer follows the ordinary queue rules. A refused **start** instead returns once on the next eligible poll. The `Restore` effect identifies the original message, its editor and the refused attempt. Further input queues. Only an explicit `Release` for that returned attempt on the writable conversation lets queued work start. Release never resubmits the refused input.
+
+For example, in `refused-start` the first answer returns intact, including its newline. A release before the handoff has no effect. Release 1 permits the next prompt, which is also refused. Repeating release 1 cannot release the third prompt. Only release 2 can do that.
+
+### Stop and reconnect
+
+`Esc` selects pending steers whose delivery is not already uncertain. The resulting `Interrupt` identifies the turn and carries a request token in `attempt`. Repeated Esc does not send another request or add later steers. A matching `InterruptRefused(token)` withdraws the selection, not the running turn. A new Esc then gets a new token. If the response is missing, leave the request outstanding. Only the matching `Interrupted` terminal enables retry. A matching `Completed` cancels that authority.
+
+Each interruption protects its own queued and rejected edits until its first retry is admitted, not merely requested. If receipts or refusals eliminate every selected retry before admission, those edits return to their editors instead. A later edit or a retry from another interruption does not change that decision.
+
+`Disconnect` blocks input and polling on that conversation and marks outstanding unrecorded transmissions uncertain. Continue to apply exact evidence, including while parked. After reconciling the same conversation and write access, use `Reconnect(turn)` with its known running turn, or zero if idle. A mismatched turn fails without changing the book. Reconnection does not settle attempts, send work or release a refusal.
+
+These are ordered local facts, not a transport, interprocess writer lock, renderer or persisted history. A caller that cannot establish a binding, receipt or terminal cannot substitute a timeout. The fixed book has no allocator or global mutable state. Rebuild the C++ host and assembly object together.
 
 ## Observe a late receipt
 

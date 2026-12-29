@@ -15,6 +15,10 @@
 #define Q_INTERRUPTED 9
 #define Q_COMPLETED 10
 #define Q_POLL 11
+#define Q_RELEASE 12
+#define Q_INTERRUPT_REFUSED 13
+#define Q_DISCONNECT 14
+#define Q_RECONNECT 15
 
 #define Q_PROMPT 0
 #define Q_ANSWER 1
@@ -32,11 +36,15 @@
 #define BOOK_SELECTED 0
 #define BOOK_WRITABLE 8
 #define BOOK_SEQUENCE 16
-#define BOOK_THREADS 24
+#define BOOK_INTERRUPT_SEQUENCE 24
+#define BOOK_THREADS 32
 #define THREAD_RUNNING 0
 #define THREAD_START 8
 #define THREAD_COUNT 16
-#define THREAD_ROWS 24
+#define THREAD_INTERRUPT 24
+#define THREAD_HOLD 32
+#define THREAD_OFFLINE 40
+#define THREAD_ROWS 48
 #define ROW_ID 0
 #define ROW_ATTEMPT 8
 #define ROW_SOURCE 16
@@ -68,17 +76,20 @@ struct Row {
     Word id, attempt, source, phase, cohort, uncertain;
 };
 struct Thread {
-    Word running, starting, count;
+    Word running, starting, count, interrupt, hold, offline;
     Row rows[QUEUE_ROWS];
 };
 struct Book {
-    Word selected, writable, sequence;
+    Word selected, writable, sequence, interrupt_sequence;
     Thread threads[QUEUE_THREADS];
 };
 
 // Thread slots are 1-based. Enter/Tab carry (occurrence, source), Started carries
-// (start attempt, turn), Focus carries writable (0/1), terminals carry turn,
-// and Receipt/Reject/Uncertain carry the exact steer attempt. Other fields are zero.
+// (start attempt, turn), Focus carries writable (0/1), terminals carry turn.
+// Receipt/Reject/Uncertain carry the message attempt. Release takes the refused
+// start attempt returned by Restore. InterruptRefused takes the Interrupt token
+// in its own sequence. Reconnect carries the reconciled turn (0 = idle).
+// Unused fields are zero.
 struct Event {
     Word kind, thread, value = 0, detail = 0;
 };
@@ -91,9 +102,12 @@ struct Effect {
 extern "C" unsigned cooldex_queue_step(Book*, const Event*, Effect*) noexcept;
 
 static_assert(offsetof(Book, threads) == BOOK_THREADS && offsetof(Book, sequence) == BOOK_SEQUENCE
+              && offsetof(Book, interrupt_sequence) == BOOK_INTERRUPT_SEQUENCE
               && offsetof(Book, selected) == BOOK_SELECTED && offsetof(Book, writable) == BOOK_WRITABLE);
 static_assert(sizeof(Thread) == THREAD_SIZE && offsetof(Thread, rows) == THREAD_ROWS
               && offsetof(Thread, running) == THREAD_RUNNING && offsetof(Thread, starting) == THREAD_START
+              && offsetof(Thread, interrupt) == THREAD_INTERRUPT && offsetof(Thread, hold) == THREAD_HOLD
+              && offsetof(Thread, offline) == THREAD_OFFLINE
               && offsetof(Thread, count) == THREAD_COUNT);
 static_assert(sizeof(Row) == ROW_SIZE && offsetof(Row, id) == ROW_ID && offsetof(Row, attempt) == ROW_ATTEMPT
               && offsetof(Row, source) == ROW_SOURCE && offsetof(Row, phase) == ROW_PHASE

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <iostream>
 #include <source_location>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -17,7 +18,7 @@ struct Expected {
 constexpr std::string_view effects[] = {"None", "Start", "Steer", "Interrupt", "Restore"};
 
 struct Trace {
-    const std::vector<std::string_view> text; // Occurrence IDs start at one.
+    const std::vector<std::string> text; // Occurrence IDs start at one.
     Book book{};
 
     void step(Event event, Expected want = {}, unsigned status = Q_OK,
@@ -28,10 +29,10 @@ struct Trace {
         }
         Effect out{};
         const auto result = cooldex_queue_step(&book, &event, &out);
-        const bool message = want.id != 0;
-        if (result != status || out.kind != want.kind || out.id != want.id
-            || (want.kind != Q_NONE && (out.thread != event.thread || out.turn != want.turn))
-            || (message && (out.attempt != want.attempt || out.source != want.source))
+        const Word thread = want.kind == Q_NONE ? 0 : event.thread;
+        if (result != status || out.kind != want.kind || out.thread != thread
+            || out.turn != want.turn || out.attempt != want.attempt
+            || out.id != want.id || out.source != want.source
             || (status != Q_OK && std::memcmp(&book, &before, sizeof book) != 0)) {
             std::cerr << "scenarios.cpp:" << at.line() << " event=" << event.kind << " thread=" << event.thread
                       << " expected status/effect/turn/attempt/id/source " << status << '/' << effects[want.kind]
@@ -50,10 +51,15 @@ struct Trace {
         }
     }
 
+    void recorded_start(Word attempt, Word turn) {
+        step({Q_STARTED, 1, attempt, turn});
+        step({Q_RECEIPT, 1, attempt});
+    }
+
     void begin() {
         step({Q_FOCUS, 1, 1});
         step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
-        step({Q_STARTED, 1, 1, 10});
+        recorded_start(1, 10);
     }
 };
 
@@ -64,7 +70,7 @@ void dispatch() {
     t.step({Q_STARTED, 1, 99, 90});
     t.step({Q_ENTER, 1, 2});
     t.step({Q_POLL, 1});
-    t.step({Q_STARTED, 1, 1, 10});
+    t.recorded_start(1, 10);
     t.step({Q_TAB, 1, 3});
     t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 2, 4});
     t.step({Q_REJECT, 1, 2});
@@ -72,10 +78,10 @@ void dispatch() {
     t.step({Q_POLL, 1});
     t.step({Q_COMPLETED, 1, 10});
     t.step({Q_POLL, 1}, {Q_START, 0, 3, 4});
-    t.step({Q_STARTED, 1, 3, 11});
+    t.recorded_start(3, 11);
     t.step({Q_COMPLETED, 1, 11});
     t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
-    t.step({Q_STARTED, 1, 4, 12});
+    t.recorded_start(4, 12);
     t.step({Q_COMPLETED, 1, 12});
     t.step({Q_POLL, 1}, {Q_START, 0, 5, 3});
 }
@@ -89,7 +95,7 @@ void receipt() {
             t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
             t.step({Q_REJECT, 1, 2});
             t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 3, 4});
-            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
             t.step({Q_FOCUS, parked ? 2u : 1u, 0});
             if (!late) {
                 t.step({Q_RECEIPT, 1, 3});
@@ -118,7 +124,7 @@ void navigation() {
             t.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
             t.step({Q_UNCERTAIN, 1, 2});
             t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 3, 3});
-            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
             t.step({Q_FOCUS, 2, 1});
             t.step({Q_RECEIPT, 2, 3});
             if (!away) {
@@ -138,7 +144,7 @@ void navigation() {
             t.step({Q_RECEIPT, 1, 2});
             if (!confirmed) {
                 t.step({Q_POLL, 1}, {Q_START, 0, 4, 3});
-                t.step({Q_STARTED, 1, 4, 11});
+                t.recorded_start(4, 11);
                 t.step({Q_COMPLETED, 1, 11});
             }
             t.step({Q_POLL, 1});
@@ -154,17 +160,17 @@ void election() {
     t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 4, 4});
     t.step({Q_ENTER, 1, 5, Q_ANSWER}, {Q_STEER, 10, 5, 5, Q_ANSWER});
     t.step({Q_ENTER, 1, 6, Q_ANSWER}, {Q_STEER, 10, 6, 6, Q_ANSWER});
-    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
     t.step({Q_RECEIPT, 1, 5});
     t.step({Q_INTERRUPTED, 1, 10});
     t.step({Q_RECEIPT, 1, 3});
     t.step({Q_POLL, 1}, {Q_START, 0, 7, 2, Q_ANSWER});
     t.step({Q_RECEIPT, 1, 2});
     t.step({Q_POLL, 1});
-    t.step({Q_STARTED, 1, 7, 11});
+    t.recorded_start(7, 11);
     t.step({Q_COMPLETED, 1, 11});
     t.step({Q_POLL, 1}, {Q_START, 0, 8, 4});
-    t.step({Q_STARTED, 1, 8, 12});
+    t.recorded_start(8, 12);
     t.step({Q_COMPLETED, 1, 12});
     t.step({Q_POLL, 1}, {Q_START, 0, 9, 6, Q_ANSWER});
 
@@ -172,7 +178,7 @@ void election() {
     normal.begin();
     normal.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
     normal.step({Q_TAB, 1, 3});
-    normal.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+    normal.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
     normal.step({Q_COMPLETED, 1, 10});
     normal.step({Q_INTERRUPTED, 1, 10});
     normal.step({Q_POLL, 1});
@@ -185,7 +191,7 @@ void election() {
     later.begin();
     later.step({Q_TAB, 1, 2});
     later.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
-    later.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+    later.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
     later.step({Q_ENTER, 1, 4, Q_ANSWER}, {Q_STEER, 10, 3, 4, Q_ANSWER});
     later.step({Q_INTERRUPTED, 1, 10});
     later.step({Q_TAB, 1, 5});
@@ -196,7 +202,7 @@ void election() {
 }
 
 void capacity() {
-    Trace t{std::vector<std::string_view>(QUEUE_ROWS + 1, "queued")};
+    Trace t{std::vector<std::string>(QUEUE_ROWS + 1, "queued")};
     t.step({Q_FOCUS, 0, 1}, {}, Q_INVALID);
     t.step({Q_FOCUS, QUEUE_THREADS + 1, 1}, {}, Q_INVALID);
     t.step({Q_FOCUS, 1, 0});
@@ -209,7 +215,7 @@ void capacity() {
     t.step({Q_TAB, 1, QUEUE_ROWS + 1}, {}, Q_FULL);
     for (Word id = 1; id <= QUEUE_ROWS; ++id) {
         t.step({Q_POLL, 1}, {Q_START, 0, id, id});
-        t.step({Q_STARTED, 1, id, 100 + id});
+        t.recorded_start(id, 100 + id);
         t.step({Q_COMPLETED, 1, 100 + id});
     }
     t.step({Q_POLL, 1});
@@ -222,13 +228,13 @@ void cohort() {
         t.begin();
         t.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
         t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 3, 3});
-        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
         t.step({Q_INTERRUPTED, 1, 10});
         t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
-        t.step({Q_STARTED, 1, 4, 11});
+        t.recorded_start(4, 11);
         t.step({Q_TAB, 1, 4});
         t.step({Q_ENTER, 1, 5}, {Q_STEER, 11, 5, 5});
-        t.step({Q_ESC, 1}, {Q_INTERRUPT, 11});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 11, 2});
         if (!late) {
             t.step({Q_RECEIPT, 1, 5});
         }
@@ -238,7 +244,7 @@ void cohort() {
         }
         t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 4});
         t.step({Q_POLL, 1}, {Q_START, 0, 6, 3});
-        t.step({Q_STARTED, 1, 6, 12});
+        t.recorded_start(6, 12);
         t.step({Q_COMPLETED, 1, 12});
         t.step({Q_POLL, 1});
     }
@@ -248,16 +254,16 @@ void cohort() {
     t.begin();
     t.step({Q_TAB, 1, 2});
     t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
-    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
     t.step({Q_INTERRUPTED, 1, 10});
     t.step({Q_ENTER, 1, 4}, {Q_START, 0, 3, 4});
-    t.step({Q_STARTED, 1, 3, 11});
+    t.recorded_start(3, 11);
     t.step({Q_TAB, 1, 5});
     t.step({Q_ENTER, 1, 6}, {Q_STEER, 11, 4, 6});
-    t.step({Q_ESC, 1}, {Q_INTERRUPT, 11});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 11, 2});
     t.step({Q_INTERRUPTED, 1, 11});
     t.step({Q_POLL, 1}, {Q_START, 0, 5, 3});
-    t.step({Q_STARTED, 1, 5, 12});
+    t.recorded_start(5, 12);
     t.step({Q_RECEIPT, 1, 4});
     t.step({Q_COMPLETED, 1, 12});
     t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 5});
@@ -271,7 +277,7 @@ void uncertain() {
             t.begin();
             t.step({Q_TAB, 1, 2});
             t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
-            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
             if (!late) {
                 t.step({Q_UNCERTAIN, 1, 2});
             }
@@ -310,11 +316,182 @@ void refusal() {
         }
         t.step({Q_UNCERTAIN, 1, 2});
         t.step({Q_POLL, 1}, {Q_START, 0, 3, 3});
-        t.step({Q_STARTED, 1, 3, 11});
+        t.recorded_start(3, 11);
         t.step({Q_RECEIPT, 1, 2});
         t.step({Q_COMPLETED, 1, 11});
         t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
     }
+}
+
+void refused_start() {
+    Trace t{{"!literal\nsegunda linha", "next", "while held"}};
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_ENTER, 1, 1, Q_ANSWER}, {Q_START, 0, 1, 1, Q_ANSWER});
+    t.step({Q_ENTER, 1, 2});
+    t.step({Q_FOCUS, 2, 1});
+    t.step({Q_UNCERTAIN, 1, 1});
+    t.step({Q_REJECT, 1, 1});
+    t.step({Q_STARTED, 1, 1, 10});
+    t.step({Q_POLL, 1});
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_RELEASE, 1, 1}); // No editor handoff yet.
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 1, 1, Q_ANSWER});
+    t.step({Q_RECEIPT, 1, 1});
+    t.step({Q_DISCONNECT, 1});
+    t.step({Q_RELEASE, 1, 1}, {}, Q_NOT_WRITABLE);
+    t.step({Q_RECONNECT, 1});
+    t.step({Q_ENTER, 1, 3});
+    t.step({Q_POLL, 1});
+    t.step({Q_RELEASE, 1, 1});
+    t.step({Q_POLL, 1}, {Q_START, 0, 2, 2});
+    t.step({Q_REJECT, 1, 2});
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 2, 2});
+    t.step({Q_RELEASE, 1, 1}); // Not a release of the second refusal.
+    t.step({Q_POLL, 1});
+    t.step({Q_RELEASE, 1, 2});
+    t.step({Q_POLL, 1}, {Q_START, 0, 3, 3});
+    t.recorded_start(3, 11);
+    t.step({Q_COMPLETED, 1, 11});
+    t.step({Q_POLL, 1});
+}
+
+void late_start() {
+    // Even on a healthy connection, completing a turn is not a recording receipt.
+    Trace admitted{{"accepted", "next"}};
+    admitted.step({Q_FOCUS, 1, 1});
+    admitted.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+    admitted.step({Q_STARTED, 1, 1, 10});
+    admitted.step({Q_TAB, 1, 2});
+    admitted.step({Q_COMPLETED, 1, 10});
+    admitted.step({Q_POLL, 1});
+    admitted.step({Q_RECEIPT, 1, 1});
+    admitted.step({Q_POLL, 1}, {Q_START, 0, 2, 2});
+
+    for (bool receipt_first : {true, false}) {
+        Trace t{{"same", "same"}};
+        t.step({Q_FOCUS, 1, 1});
+        t.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+        t.step({Q_DISCONNECT, 1});
+        t.step({Q_ENTER, 1, 2}, {}, Q_NOT_WRITABLE);
+        t.step({Q_RECONNECT, 1});
+        t.step({Q_ENTER, 1, 2, Q_ANSWER});
+        t.step({Q_RECEIPT, 2, 1});
+        t.step({Q_POLL, 1});
+        if (receipt_first) {
+            t.step({Q_RECEIPT, 1, 1});
+            t.step({Q_REJECT, 1, 1});
+            t.step({Q_POLL, 1});
+        }
+        t.step({Q_STARTED, 1, 1, 10});
+        t.step({Q_STARTED, 1, 1, 11});
+        t.step({Q_COMPLETED, 1, 10});
+        if (!receipt_first) {
+            t.step({Q_REJECT, 1, 1});
+            t.step({Q_POLL, 1});
+            t.step({Q_RECEIPT, 1, 1});
+        }
+        t.step({Q_POLL, 1}, {Q_START, 0, 2, 2, Q_ANSWER});
+        t.step({Q_RECEIPT, 1, 1});
+        t.step({Q_POLL, 1});
+    }
+}
+
+void retry_start() {
+    // B's receipt must not decide whether A's pending retry released Q.
+    for (bool admitted : {false, true}) {
+        Trace t{{"open", "Q", "A", "B", "later"}};
+        t.begin();
+        t.step({Q_TAB, 1, 2});
+        t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
+        t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 3, 4});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+        t.step({Q_INTERRUPTED, 1, 10});
+        t.step({Q_POLL, 1}, {Q_START, 0, 4, 3});
+        t.step({Q_RECEIPT, 1, 2});
+        t.step({Q_RECEIPT, 1, 3});
+        t.step({Q_TAB, 1, 5});
+        if (admitted) {
+            t.recorded_start(4, 11);
+            t.step({Q_COMPLETED, 1, 11});
+            t.step({Q_POLL, 1}, {Q_START, 0, 5, 2});
+        } else {
+            t.step({Q_REJECT, 1, 4});
+            t.step({Q_POLL, 1}, {Q_RESTORE, 0, 4, 3});
+            t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+            t.step({Q_POLL, 1});
+            t.step({Q_RELEASE, 1, 4});
+            t.step({Q_POLL, 1}, {Q_START, 0, 5, 5});
+        }
+    }
+}
+
+void interrupt() {
+    Trace t{{"open", "before", "after"}};
+    t.begin();
+    t.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+    t.step({Q_INTERRUPT_REFUSED, 1, 1});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 2});
+    t.step({Q_INTERRUPT_REFUSED, 1, 1});
+    t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 3, 3});
+    t.step({Q_ESC, 1});
+    t.step({Q_INTERRUPTED, 1, 10});
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 3});
+    t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
+
+    Trace refused{{"open", "not elected"}};
+    refused.begin();
+    refused.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
+    refused.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+    refused.step({Q_INTERRUPT_REFUSED, 1, 1});
+    refused.step({Q_INTERRUPTED, 1, 10});
+    refused.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+    refused.step({Q_POLL, 1});
+}
+
+void disconnect() {
+    Trace t{{"open", "queued", "unconfirmed", "other thread"}};
+    t.begin();
+    t.step({Q_TAB, 1, 2});
+    t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+    t.step({Q_DISCONNECT, 1});
+    t.step({Q_FOCUS, 2, 1});
+    t.step({Q_ENTER, 2, 4}, {Q_START, 0, 3, 4});
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_RECONNECT, 1, 11}, {}, Q_INVALID);
+    t.step({Q_ESC, 1}, {}, Q_NOT_WRITABLE);
+    t.step({Q_RECONNECT, 1, 10});
+    t.step({Q_ESC, 1});
+    t.step({Q_INTERRUPTED, 1, 10});
+    t.step({Q_POLL, 1});
+    t.step({Q_FOCUS, 1, 0});
+    t.step({Q_RECEIPT, 1, 2});
+    t.step({Q_POLL, 1});
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+    t.step({Q_POLL, 1});
+}
+
+void full_start() {
+    Trace t{std::vector<std::string>(QUEUE_ROWS + 1, "same")};
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+    for (Word id = 2; id <= QUEUE_ROWS; ++id) {
+        t.step({Q_TAB, 1, id});
+    }
+    t.step({Q_ENTER, 1, QUEUE_ROWS + 1}, {}, Q_FULL);
+    t.step({Q_REJECT, 1, 1});
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 1, 1});
+    t.step({Q_TAB, 1, QUEUE_ROWS + 1});
+    t.step({Q_POLL, 1});
+    t.step({Q_RELEASE, 1, 1});
+    for (Word id = 2; id <= QUEUE_ROWS + 1; ++id) {
+        t.step({Q_POLL, 1}, {Q_START, 0, id, id});
+        t.recorded_start(id, 100 + id);
+        t.step({Q_COMPLETED, 1, 100 + id});
+    }
+    t.step({Q_POLL, 1});
 }
 } // namespace
 
@@ -324,7 +501,10 @@ int main(int argc, char** argv) {
         void (*run)();
     } scenarios[] = {{"dispatch", dispatch}, {"receipt", receipt}, {"navigation", navigation},
                      {"election", election}, {"capacity", capacity}, {"cohort", cohort},
-                     {"uncertain", uncertain}, {"refusal", refusal}};
+                     {"uncertain", uncertain}, {"refusal", refusal},
+                     {"refused-start", refused_start}, {"late-start", late_start},
+                     {"retry-start", retry_start}, {"interrupt", interrupt},
+                     {"disconnect", disconnect}, {"full-start", full_start}};
     for (const auto& scenario : scenarios) {
         if (argc == 1 || (argc == 2 && scenario.name == argv[1])) {
             std::cout << "== " << scenario.name << " ==\n";
@@ -335,7 +515,11 @@ int main(int argc, char** argv) {
         }
     }
     if (argc != 1) {
-        std::cerr << "Expected one of: dispatch receipt navigation election capacity cohort uncertain refusal\n";
+        std::cerr << "Expected one of:";
+        for (const auto& scenario : scenarios) {
+            std::cerr << ' ' << scenario.name;
+        }
+        std::cerr << '\n';
         return EXIT_FAILURE;
     }
 }
