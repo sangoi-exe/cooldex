@@ -379,8 +379,22 @@ impl App {
             .and_then(|index| self.agents_overview.visible_thread_ids.get(index).copied());
         let displayed = self.current_displayed_thread_id();
         let mut input = self.chat_widget.capture_thread_input_state();
+        let mut outgoing_owner = None;
         if let Some(input) = input.as_mut() {
             input.reconnect_pending = true;
+            // Merge-safety anchor: this receiver will be discarded. Only its undelivered live notifications can supersede the displayed owner, in delivery order.
+            if let Some(receiver) = self.active_thread_rx.as_mut() {
+                while let Ok(delivery) = receiver.try_recv() {
+                    if delivery.live
+                        && let ThreadBufferedEvent::Notification(notification) = delivery.event
+                    {
+                        ThreadEventStore::settle_live_input(&notification, input);
+                        if let ServerNotification::TurnStarted(start) = *notification {
+                            outgoing_owner = Some(start.turn.id);
+                        }
+                    }
+                }
+            }
         }
         // Merge-safety anchor: settle the actual reconnect copy against outgoing receipts and terminals before replacing the channel.
         if let Some(id) = self.active_thread_id
@@ -478,7 +492,6 @@ impl App {
         );
         // Move cached UI state into fresh channels. Old producers retain the old sender/store,
         // so their late requests cannot leak into recovery. Background threads attach on selection.
-        let mut outgoing_owner = None;
         for (&id, channel) in &mut self.thread_event_channels {
             let mut replacement = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             replacement.backend_id = channel.backend_id;
@@ -502,13 +515,11 @@ impl App {
             }
             if Some(id) == self.active_thread_id {
                 input = store.input_state.clone();
-                if channel.attachment() == ThreadEventAttachment::Live {
-                    // The store receives starts before the displayed widget. A disconnect can fall between them.
-                    outgoing_owner = store.active_turn_id.clone();
-                    if let (Some(input), Some(owner)) = (&mut input, &outgoing_owner) {
-                        input.rebind_running_input(owner);
-                    }
-                }
+                // The store can disprove a surviving start, but its raw ID can also come from pre-attachment replay.
+                outgoing_owner = outgoing_owner.filter(|owner| {
+                    channel.attachment() == ThreadEventAttachment::Live
+                        && store.active_turn_id() == Some(owner.as_str())
+                });
             }
             *replacement.store.lock().await = store;
             *channel = replacement;

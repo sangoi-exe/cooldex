@@ -24,18 +24,23 @@ pub(super) async fn navigate_with_key(
             .await?
         {
             assert!(matches!(control, AppRunControl::Continue));
-            if app.navigation.pending.is_none() {
+            if !app.navigation.switch_pending() {
                 app.record_conversation(backends.displayed_owner());
                 return Ok(());
             }
         } else if let Ok(event) = events.try_recv() {
-            Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+            if let Some(event) =
+                app.admit_overview_switch(backends.displayed_owner(), event, events)
+            {
+                Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+            }
         } else {
             let event = app
                 .active_thread_rx
                 .as_mut()
                 .expect("active receiver")
-                .try_recv()?;
+                .try_recv()?
+                .event;
             Box::pin(app.handle_active_thread_event(tui, backends.session_at_mut(slot), event))
                 .await?;
         }
@@ -106,6 +111,15 @@ async fn embedded_back_exports_the_outgoing_conversation_before_switching() -> R
 
 #[tokio::test]
 async fn back_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() -> Result<()> {
+    buffered_completion_before_switch(/*dashboard*/ false).await
+}
+
+#[tokio::test]
+async fn dashboard_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() -> Result<()> {
+    buffered_completion_before_switch(/*dashboard*/ true).await
+}
+
+async fn buffered_completion_before_switch(dashboard: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (mut server, requests, proxy) =
@@ -123,7 +137,8 @@ async fn back_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() 
         .active_thread_rx
         .as_mut()
         .expect("source receiver")
-        .try_recv()?;
+        .try_recv()?
+        .event;
     Box::pin(app.handle_active_thread_event(&mut tui, &mut server, started)).await?;
     app.chat_widget
         .apply_external_edit("only on source".to_string());
@@ -147,13 +162,28 @@ async fn back_finishes_buffered_turn_and_submits_follow_up_once_on_its_source() 
     );
     let mut backends = BackendSessions::new(server);
     let slot = backends.displayed;
-    for (key, displayed) in [('h', older), ('l', source)] {
+    let back = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT);
+    let forward = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::ALT);
+    let keys = if dashboard {
+        let row = crate::app::agents_overview::tests::overview_thread(
+            older,
+            None,
+            "Other task",
+            codex_app_server_protocol::ThreadStatus::Idle,
+        );
+        let overview = app.agents_overview_view(vec![row], Some(older));
+        app.chat_widget.show_bottom_pane_view(Box::new(overview));
+        [KeyEvent::from(KeyCode::Right), back]
+    } else {
+        [back, forward]
+    };
+    for (key, displayed) in keys.into_iter().zip([older, source]) {
         Box::pin(navigate_with_key(
             &mut app,
             &mut tui,
             &mut backends,
             &mut events,
-            KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT),
+            key,
         ))
         .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(displayed));

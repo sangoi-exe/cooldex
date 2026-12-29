@@ -108,7 +108,7 @@ fn drain_active_thread_events(app: &mut App) {
         .as_mut()
         .and_then(|receiver| receiver.try_recv().ok())
     {
-        app.handle_thread_event_now(event);
+        app.handle_thread_event_now(event.event);
     }
 }
 

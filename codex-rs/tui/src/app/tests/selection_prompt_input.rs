@@ -68,7 +68,7 @@ pub(super) async fn check_selected_prompts(
             }
             assert_eq!(app.pending_thread_switch_resets, 0);
             assert!(!app.chat_widget.has_active_modal());
-            let event = app.active_thread_rx.as_mut().unwrap().try_recv()?;
+            let event = app.active_thread_rx.as_mut().unwrap().try_recv()?.event;
             assert!(matches!(event, ThreadBufferedEvent::Request(_)));
             boxed_future!(app.handle_active_thread_event(tui, server, event)).await?;
         } else {

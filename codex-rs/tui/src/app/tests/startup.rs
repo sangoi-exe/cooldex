@@ -456,7 +456,8 @@ async fn queued_startup_requests_block_terminal_input_after_draft_handoff() -> R
             .as_mut()
             .expect("primary thread receiver should be active")
             .try_recv()
-            .expect("protected request should be queued on the active thread");
+            .expect("protected request should be queued on the active thread")
+            .event;
         app.handle_thread_event_now(event);
 
         assert!(
@@ -517,7 +518,8 @@ async fn queued_startup_requests_block_draft_restore_until_drained() -> Result<(
         .as_mut()
         .expect("primary thread receiver should be active")
         .try_recv()
-        .expect("protected request should be queued on the active thread");
+        .expect("protected request should be queued on the active thread")
+        .event;
     app.handle_thread_event_now(event);
 
     assert!(!app.has_queued_startup_protected_request());
@@ -561,7 +563,8 @@ async fn startup_draft_handoff_keeps_approval_shortcuts_in_recently_active_compo
         .as_mut()
         .expect("primary thread receiver should be active")
         .try_recv()
-        .expect("approval should be queued on the active thread");
+        .expect("approval should be queued on the active thread")
+        .event;
     app.handle_thread_event_now(approval_event);
 
     assert!(!app.chat_widget.has_active_view());
@@ -626,7 +629,8 @@ async fn startup_draft_delayed_approval_becomes_protected_on_redraw() -> Result<
         .as_mut()
         .expect("primary thread receiver should be active")
         .try_recv()
-        .expect("approval should be queued on the active thread");
+        .expect("approval should be queued on the active thread")
+        .event;
     app.handle_thread_event_now(approval_event);
     assert!(app.chat_widget.has_active_view());
     assert!(!app.chat_widget.has_active_modal());
@@ -766,7 +770,8 @@ async fn later_thread_approval_preserves_input_after_startup_boundary_ends() -> 
         .as_mut()
         .expect("primary thread receiver should be active")
         .try_recv()
-        .expect("approval should be queued on the active thread");
+        .expect("approval should be queued on the active thread")
+        .event;
     assert!(!app.chat_widget.has_active_view());
 
     app.handle_active_thread_event(&mut tui, &mut app_server, approval_event)
@@ -887,7 +892,7 @@ async fn check_last_question_expiring_before_drain_retry(
         .pending_app_server_requests
         .note_server_request(&approval);
     app.enqueue_primary_thread_request(approval).await?;
-    let event = app.active_thread_rx.as_mut().unwrap().try_recv()?;
+    let event = app.active_thread_rx.as_mut().unwrap().try_recv()?.event;
     crossterm::event::buffer_input(b"x")?;
     app.handle_active_thread_event(tui, app_server, event)
         .await?;
@@ -992,7 +997,7 @@ async fn check_startup_and_reconnect_input(
         .pending_app_server_requests
         .note_server_request(&request);
     app.enqueue_primary_thread_request(request).await?;
-    let event = app.active_thread_rx.as_mut().unwrap().try_recv()?;
+    let event = app.active_thread_rx.as_mut().unwrap().try_recv()?.event;
     app.handle_active_thread_event(&mut tui, &mut app_server, event)
         .await?;
     assert!(app.chat_widget.has_active_modal());
@@ -1468,7 +1473,8 @@ async fn startup_draft_handoff_recognizes_late_user_input_as_new_protected_view(
         .as_mut()
         .expect("primary thread receiver should be active")
         .try_recv()
-        .expect("user input request should be queued on the active thread");
+        .expect("user input request should be queued on the active thread")
+        .event;
 
     assert!(!app.chat_widget.has_active_view());
     app.handle_thread_event_now(event);

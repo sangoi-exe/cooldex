@@ -697,7 +697,10 @@ impl App {
         };
 
         if should_send {
-            match sender.try_send(ThreadBufferedEvent::FeedbackSubmission(event)) {
+            match sender.try_send(ThreadDelivery {
+                event: ThreadBufferedEvent::FeedbackSubmission(event),
+                live: false,
+            }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(event)) => {
                     tokio::spawn(async move {

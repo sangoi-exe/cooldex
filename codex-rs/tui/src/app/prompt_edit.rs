@@ -157,8 +157,8 @@ impl App {
             .set_queue_autosend_suppressed(/*suppressed*/ true);
         self.abort_thread_event_listener(thread_id);
         if let Some(mut rx) = self.active_thread_rx.take() {
-            while let Ok(event) = rx.try_recv() {
-                if let ThreadBufferedEvent::Notification(notification) = event {
+            while let Ok(delivery) = rx.try_recv() {
+                if let ThreadBufferedEvent::Notification(notification) = delivery.event {
                     self.chat_widget.handle_server_notification(
                         *notification,
                         Some(ReplayKind::ThreadSnapshot),

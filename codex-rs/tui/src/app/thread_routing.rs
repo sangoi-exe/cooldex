@@ -171,7 +171,7 @@ impl App {
     pub(super) async fn activate_thread_for_replay(
         &mut self,
         thread_id: ThreadId,
-    ) -> Option<(mpsc::Receiver<ThreadBufferedEvent>, ThreadEventSnapshot)> {
+    ) -> Option<(mpsc::Receiver<ThreadDelivery>, ThreadEventSnapshot)> {
         let channel = self.thread_event_channels.get_mut(&thread_id)?;
         let receiver = channel.receiver.take()?;
         let mut store = channel.store.lock().await;
@@ -797,9 +797,12 @@ impl App {
                                 };
                                 if should_send
                                     && let Err(error) = thread_event_tx
-                                        .send(ThreadBufferedEvent::Notification(Box::new(
-                                            notification,
-                                        )))
+                                        .send(ThreadDelivery {
+                                            event: ThreadBufferedEvent::Notification(Box::new(
+                                                notification,
+                                            )),
+                                            live: false,
+                                        })
                                         .await
                                 {
                                     tracing::warn!(error = %error, "thread event channel closed");
@@ -1209,12 +1212,7 @@ impl App {
                 guard.session = Some(session);
             }
             let previous_pending_status = guard.side_parent_pending_status();
-            let turn_stopped = match &notification {
-                ServerNotification::TurnCompleted(notification) => {
-                    guard.active_turn_id() == Some(notification.turn.id.as_str())
-                }
-                _ => false,
-            };
+            let was_running = guard.active_turn_id().is_some();
             let confirmed_settings_folded =
                 confirmed_model_selection.is_some() && guard.session.is_some();
             if confirmed_settings_folded {
@@ -1246,7 +1244,7 @@ impl App {
                 notification,
                 previous_pending_status,
                 guard.side_parent_pending_status(),
-                turn_stopped,
+                was_running && guard.active_turn_id().is_none(),
             )
         };
         if is_turn_started {
@@ -1303,7 +1301,10 @@ impl App {
         }
 
         if let Some(notification) = notification {
-            match sender.try_send(ThreadBufferedEvent::Notification(Box::new(notification))) {
+            match sender.try_send(ThreadDelivery {
+                event: ThreadBufferedEvent::Notification(Box::new(notification)),
+                live,
+            }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(event)) => {
                     tokio::spawn(async move {
@@ -1426,7 +1427,10 @@ impl App {
         let request_status = SideParentStatus::for_request(&request);
 
         if should_send {
-            match sender.try_send(ThreadBufferedEvent::Request(Box::new(request))) {
+            match sender.try_send(ThreadDelivery {
+                event: ThreadBufferedEvent::Request(Box::new(request)),
+                live: false,
+            }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(event)) => {
                     tokio::spawn(async move {
@@ -1474,7 +1478,10 @@ impl App {
         };
 
         if should_send {
-            match sender.try_send(ThreadBufferedEvent::HistoryEntryResponse(event)) {
+            match sender.try_send(ThreadDelivery {
+                event: ThreadBufferedEvent::HistoryEntryResponse(event),
+                live: false,
+            }) {
                 Ok(()) => {}
                 Err(TrySendError::Full(event)) => {
                     tokio::spawn(async move {
@@ -1788,8 +1795,8 @@ impl App {
         let mut disconnected = false;
         loop {
             match rx.try_recv() {
-                Ok(event) => {
-                    self.handle_thread_event_now_recovering_file_changes(event)
+                Ok(delivery) => {
+                    self.handle_thread_event_now_recovering_file_changes(delivery.event)
                         .await
                 }
                 Err(TryRecvError::Empty) => break,

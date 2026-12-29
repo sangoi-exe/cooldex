@@ -371,6 +371,18 @@ impl App {
             Box::pin(self.finish_managed_worktree(*created)).await;
             return Ok(Some(AppRunControl::Continue));
         }
+        if let Some(event) = self.take_ready_overview_switch(backends.displayed_owner(), events) {
+            return match Box::pin(self.handle_event(
+                tui,
+                backends.session_at_mut(displayed_session),
+                event,
+            ))
+            .await
+            {
+                Err(err) if self.recover_transport_error(&err) => Ok(Some(AppRunControl::Continue)),
+                result => result.map(Some),
+            };
+        }
         if let Some(direction) =
             self.take_ready_navigation(events, waiting_for_initial_session_configured)
         {
@@ -1583,6 +1595,9 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     Some(event) = app_event_rx.recv() => {
+                        let Some(event) = app.admit_overview_switch(displayed_owner, event, &app_event_rx) else {
+                            continue;
+                        };
                         let switch_backend = match &event {
                             AppEvent::ChooseNewSessionCheckout { name } | AppEvent::NewSession { name }
                                 if multi_backend => app.other_new_session_backend(&backends).await
@@ -1646,8 +1661,8 @@ See the Codex keymap documentation for supported actions and examples."
                         waiting_for_initial_session_configured,
                         app.active_thread_rx.is_some()
                     ) && !has_pending_app_events && !app.reconnect.offline => {
-                        if let Some(event) = active {
-                            if let Err(err) = app.handle_active_thread_event(tui, backends.session_at_mut(displayed_session), event).await {
+                        if let Some(delivery) = active {
+                            if let Err(err) = app.handle_active_thread_event(tui, backends.session_at_mut(displayed_session), delivery.event).await {
                                 break Err(err);
                             }
                         } else {
@@ -1656,7 +1671,7 @@ See the Codex keymap documentation for supported actions and examples."
                         AppRunControl::Continue
                     }
                     event = tui_events.next(), if app.pending_thread_switch_resets == 0
-                        && app.navigation.pending.is_none()
+                        && !app.navigation.switch_pending()
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
                         if let Some(event) = event {
                             // Merge-safety anchor: empty startup queues alone do not make a buffered key fresh.

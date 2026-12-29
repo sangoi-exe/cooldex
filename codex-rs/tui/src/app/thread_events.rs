@@ -815,12 +815,19 @@ fn file_change_item_changes(
     }
 }
 
+// Merge-safety anchor: only foreground delivery retains live origin. A stored replay is not evidence of an unrendered live start.
+#[derive(Debug)]
+pub(super) struct ThreadDelivery {
+    pub(super) event: ThreadBufferedEvent,
+    pub(super) live: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct ThreadEventChannel {
     /// Set on backend handoff so a retained channel is detached through its owning session.
     pub(super) backend_id: Option<crate::backend_id::BackendId>,
-    pub(super) sender: mpsc::Sender<ThreadBufferedEvent>,
-    pub(super) receiver: Option<mpsc::Receiver<ThreadBufferedEvent>>,
+    pub(super) sender: mpsc::Sender<ThreadDelivery>,
+    pub(super) receiver: Option<mpsc::Receiver<ThreadDelivery>>,
     pub(super) store: Arc<Mutex<ThreadEventStore>>,
     attachment: ThreadEventAttachment,
 }

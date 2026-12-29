@@ -659,8 +659,8 @@ impl App {
         let previous_thread_id = self.active_thread_id;
         // Drain notifications before capturing the outgoing widget's input state. Later events stay buffered for that thread.
         if let Some(mut receiver) = self.active_thread_rx.take() {
-            while let Ok(event) = receiver.try_recv() {
-                self.handle_thread_event_now_recovering_file_changes(event)
+            while let Ok(delivery) = receiver.try_recv() {
+                self.handle_thread_event_now_recovering_file_changes(delivery.event)
                     .await;
             }
             self.active_thread_rx = Some(receiver);
@@ -1276,8 +1276,8 @@ impl App {
         // resume/fork flows pass `None` so they cannot replay old history and then auto-submit a new
         // user turn by accident.
         if let Some(mut receiver) = self.active_thread_rx.take() {
-            while let Ok(event) = receiver.try_recv() {
-                self.handle_thread_event_now_recovering_file_changes(event)
+            while let Ok(delivery) = receiver.try_recv() {
+                self.handle_thread_event_now_recovering_file_changes(delivery.event)
                     .await;
             }
             self.active_thread_rx = Some(receiver);

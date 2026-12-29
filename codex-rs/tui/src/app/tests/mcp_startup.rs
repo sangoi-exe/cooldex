@@ -76,7 +76,8 @@ async fn subagent_mcp_startup_settles_while_cached_servers_remain_deferred() {
             .as_mut()
             .expect("subagent receiver should be active")
             .try_recv()
-            .expect("MCP startup update should reach the active subagent");
+            .expect("MCP startup update should reach the active subagent")
+            .event;
         app.handle_thread_event_now(event);
 
         assert_eq!(app.chat_widget.is_task_running_for_test(), task_running);

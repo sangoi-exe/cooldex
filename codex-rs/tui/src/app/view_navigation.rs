@@ -31,6 +31,7 @@ pub(super) struct Navigation {
     cursor: usize,
     detached: bool,
     pub(super) pending: Option<Direction>,
+    overview: Option<Box<(Destination, AppEvent)>>,
     opening: Option<Destination>,
     activation: Option<ActivationKeyGuard>,
 }
@@ -139,6 +140,10 @@ impl Navigation {
         }
     }
 
+    pub(super) fn switch_pending(&self) -> bool {
+        self.pending.is_some() || self.overview.is_some()
+    }
+
     pub(super) fn reopening_root(&self, id: ThreadId) -> bool {
         self.opening.is_some_and(|target| target.root == id)
     }
@@ -193,6 +198,56 @@ impl App {
         true
     }
 
+    // Merge-safety anchor: an active completion can enqueue an unaddressed operation. Both queues must settle on the source widget.
+    fn foreground_busy(&self, events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>) -> bool {
+        !events.is_empty()
+            || self
+                .active_thread_rx
+                .as_ref()
+                .is_some_and(|rx| !rx.is_empty())
+    }
+
+    pub(super) fn admit_overview_switch(
+        &mut self,
+        backend: BackendId,
+        event: AppEvent,
+        events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> Option<AppEvent> {
+        if matches!(
+            event,
+            AppEvent::SelectAgentsOverviewThread { .. }
+                | AppEvent::NewAgentsOverviewSession { .. }
+                | AppEvent::AgentsOverviewWorktreeCreated(Ok(_))
+        ) && !self.reconnect.offline
+            && let Some(source) = self.displayed_conversation(backend)
+            && self.foreground_busy(events)
+        {
+            self.navigation.overview = Some(Box::new((source, event)));
+            return None;
+        }
+        Some(event)
+    }
+
+    pub(super) fn take_ready_overview_switch(
+        &mut self,
+        backend: BackendId,
+        events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    ) -> Option<AppEvent> {
+        let (source, event) = self.navigation.overview.as_deref()?;
+        // Unlike a key-bound visit, a selection is made with the dashboard still open.
+        // A completed checkout must reach its owner even after disconnect, for retention and reporting.
+        if !matches!(event, AppEvent::AgentsOverviewWorktreeCreated(_))
+            && (self.reconnect.offline || self.displayed_conversation(backend) != Some(*source))
+        {
+            self.navigation.overview = None;
+            return None;
+        }
+        if !self.reconnect.offline && self.foreground_busy(events) {
+            return None;
+        }
+        self.navigation.overview.take().map(|pending| pending.1)
+    }
+
     // Embedded input can run ahead of foreground actions that still belong to this widget.
     pub(super) fn take_ready_navigation(
         &mut self,
@@ -207,14 +262,7 @@ impl App {
             self.navigation.pending = None;
             return None;
         }
-        // Let the normal active-event dispatcher handle completions and side failover.
-        // A completion can enqueue an unaddressed submission for the outgoing widget.
-        if !events.is_empty()
-            || self
-                .active_thread_rx
-                .as_ref()
-                .is_some_and(|rx| !rx.is_empty())
-        {
+        if self.foreground_busy(events) {
             return None;
         }
         self.navigation.pending.take()

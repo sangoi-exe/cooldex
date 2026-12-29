@@ -695,7 +695,8 @@ async fn enqueue_primary_thread_session_replays_buffered_approval_after_attach()
     let event = time::timeout(Duration::from_millis(50), rx.recv())
         .await
         .expect("timed out waiting for buffered approval event")
-        .expect("channel closed unexpectedly");
+        .expect("channel closed unexpectedly")
+        .event;
 
     assert!(matches!(
         &event,
@@ -823,7 +824,8 @@ async fn resolved_buffered_approval_does_not_become_actionable_after_drain() -> 
     let event = time::timeout(Duration::from_millis(50), rx.recv())
         .await
         .expect("timed out waiting for buffered approval event")
-        .expect("channel closed unexpectedly");
+        .expect("channel closed unexpectedly")
+        .event;
 
     assert!(matches!(
         &event,
@@ -1317,9 +1319,12 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
     );
     side_channel
         .sender
-        .try_send(ThreadBufferedEvent::Notification(Box::new(
-            thread_closed_notification(side_thread_id),
-        )))
+        .try_send(ThreadDelivery {
+            event: ThreadBufferedEvent::Notification(Box::new(thread_closed_notification(
+                side_thread_id,
+            ))),
+            live: true,
+        })
         .expect("closed side-thread notification should fit in its saved receiver");
     app.thread_event_channels
         .insert(side_thread_id, side_channel);
@@ -1339,7 +1344,8 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
         .as_mut()
         .expect("selected side thread should retain its receiver")
         .try_recv()
-        .expect("thread closure should remain queued for the foreground loop");
+        .expect("thread closure should remain queued for the foreground loop")
+        .event;
     app.handle_active_thread_event(&mut tui, &mut app_server, event)
         .await?;
 
@@ -1395,7 +1401,8 @@ async fn active_history_batch_is_delivered_without_replay_buffering() -> Result<
     let delivered = time::timeout(Duration::from_millis(50), receiver.recv())
         .await
         .expect("timed out waiting for history batch")
-        .expect("missing history batch");
+        .expect("missing history batch")
+        .event;
     let ThreadBufferedEvent::HistoryEntryResponse(delivered) = delivered else {
         panic!("expected history batch response");
     };
@@ -2760,6 +2767,75 @@ async fn open_agent_picker_preserves_running_hints_until_observed_completion() -
 
     Box::pin(app.open_agent_picker(&mut app_server)).await;
 
+    expected_entry.is_running = true;
+    assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
+    let error = |owner: &str, will_retry, info| {
+        ServerNotification::Error(codex_app_server_protocol::ErrorNotification {
+            thread_id: thread_id.to_string(),
+            turn_id: owner.to_owned(),
+            error: AppServerTurnError {
+                message: "agent error".into(),
+                codex_error_info: Some(info),
+                misalignment: None,
+                additional_details: None,
+            },
+            will_retry,
+        })
+    };
+    for notification in [
+        error("foreign", false, AppServerCodexErrorInfo::BadRequest),
+        error("turn-2", true, AppServerCodexErrorInfo::BadRequest),
+        error(
+            "turn-2",
+            false,
+            AppServerCodexErrorInfo::ActiveTurnNotSteerable {
+                turn_kind: AppServerNonSteerableTurnKind::Compact,
+            },
+        ),
+    ] {
+        app.enqueue_thread_notification(thread_id, notification)
+            .await?;
+        assert_eq!(
+            app.active_turn_id_for_thread(thread_id).await.as_deref(),
+            Some("turn-2")
+        );
+        assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
+    }
+
+    let mut latest_feed = || {
+        std::iter::from_fn(|| app_event_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => {
+                    Some(lines_to_single_string(&cell.display_lines(80)))
+                }
+                _ => None,
+            })
+            .filter(|rendered| rendered.contains("/subagents"))
+            .last()
+            .expect("agent status feed")
+    };
+    assert!(latest_feed().contains("/root/child"));
+    app.enqueue_thread_notification(
+        thread_id,
+        error("turn-2", false, AppServerCodexErrorInfo::BadRequest),
+    )
+    .await?;
+    expected_entry.is_running = false;
+    assert_eq!(app.active_turn_id_for_thread(thread_id).await, None);
+    assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
+    app.enqueue_thread_notification(
+        thread_id,
+        turn_completed_notification(thread_id, "turn-2", TurnStatus::Failed),
+    )
+    .await?;
+    Box::pin(app.open_agent_picker(&mut app_server)).await;
+    assert!(latest_feed().contains("No sub-agents running."));
+    assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
+
+    app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "turn-3"))
+        .await?;
+    Box::pin(app.open_agent_picker(&mut app_server)).await;
+    assert!(latest_feed().contains("/root/child"));
     expected_entry.is_running = true;
     assert_eq!(app.agent_navigation.get(&thread_id), Some(&expected_entry));
     Ok(())
@@ -6163,7 +6239,7 @@ async fn active_side_thread_renders_live_mcp_startup_notifications() {
         .as_mut()
         .expect("side thread receiver should be active");
     while let Ok(event) = active_thread_rx.try_recv() {
-        active_thread_events.push(event);
+        active_thread_events.push(event.event);
     }
     for event in active_thread_events {
         app.handle_thread_event_now(event);

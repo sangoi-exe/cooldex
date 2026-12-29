@@ -18,8 +18,11 @@ enum ReconnectEvidence {
     OlderCompletion,
     IncomingCompletion,
     OutgoingCompletion,
+    PreAttachmentStart,
     OutgoingStart,
     OutgoingStartCompleted,
+    OutgoingPairCompleted,
+    OutgoingPairInterrupted,
     NewOwner,
 }
 
@@ -30,8 +33,11 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
         (ReconnectEvidence::OlderCompletion, Some("A")),
         (ReconnectEvidence::IncomingCompletion, None),
         (ReconnectEvidence::OutgoingCompletion, None),
+        (ReconnectEvidence::PreAttachmentStart, Some("A")),
         (ReconnectEvidence::OutgoingStart, Some("C")),
         (ReconnectEvidence::OutgoingStartCompleted, None),
+        (ReconnectEvidence::OutgoingPairCompleted, None),
+        (ReconnectEvidence::OutgoingPairInterrupted, None),
         (ReconnectEvidence::NewOwner, Some("C")),
     ] {
         let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
@@ -53,6 +59,11 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
         app.drain_active_thread_events(&mut tui).await?;
         app.chat_widget.apply_external_edit("queued Q".into());
         app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        let interrupted = matches!(evidence, ReconnectEvidence::OutgoingPairInterrupted);
+        if interrupted {
+            app.chat_widget
+                .apply_external_edit("unfinished draft".into());
+        }
         let input = app.chat_widget.capture_thread_input_state().unwrap();
         assert_eq!(input.running_input_owner(), Some("A"));
         assert!(!input.has_unconfirmed_messages());
@@ -81,7 +92,19 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
                 assert!(app.chat_widget.is_agent_turn_running());
                 vec![]
             }
-            ReconnectEvidence::OutgoingStart | ReconnectEvidence::OutgoingStartCompleted => {
+            ReconnectEvidence::PreAttachmentStart => {
+                app.enqueue_thread_notification_inner(
+                    id,
+                    turn_started_notification(id, "B"),
+                    /*live*/ false,
+                )
+                .await?;
+                vec![]
+            }
+            ReconnectEvidence::OutgoingStart
+            | ReconnectEvidence::OutgoingStartCompleted
+            | ReconnectEvidence::OutgoingPairCompleted
+            | ReconnectEvidence::OutgoingPairInterrupted => {
                 app.enqueue_thread_notification(id, turn_started_notification(id, "C"))
                     .await?;
                 assert_eq!(
@@ -97,6 +120,28 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
             }
             ReconnectEvidence::NewOwner => vec![test_turn("C", TurnStatus::InProgress, vec![])],
         };
+        if matches!(
+            evidence,
+            ReconnectEvidence::OutgoingPairCompleted | ReconnectEvidence::OutgoingPairInterrupted
+        ) {
+            // Evict C's start from replay, not from the unrendered receiver.
+            app.thread_event_channels[&id].store.lock().await.capacity = 1;
+            let status = if interrupted {
+                TurnStatus::Interrupted
+            } else {
+                TurnStatus::Completed
+            };
+            app.enqueue_thread_notification(id, turn_completed_notification(id, "C", status))
+                .await?;
+            let snapshot = app.thread_event_channels[&id].store.lock().await.snapshot();
+            assert!(matches!(snapshot.events.as_slice(),
+                [ThreadBufferedEvent::Notification(notification)]
+                if matches!(notification.as_ref(), ServerNotification::TurnCompleted(done) if done.turn.id == "C")
+            ));
+            assert!(snapshot.turns.is_empty());
+            assert_eq!(app.active_turn_id_for_thread(id).await, None);
+            assert_eq!(app.chat_widget.last_turn_id(), Some("A"));
+        }
         let status = if matches!(evidence, ReconnectEvidence::NewOwner) {
             json!({"type": "active", "activeFlags": []})
         } else {
@@ -189,7 +234,21 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
             .await?;
             app.drain_active_thread_events(&mut tui).await?;
         }
-        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(!app.chat_widget.is_agent_turn_running());
+        if interrupted {
+            assert!(!app.chat_widget.is_task_running_for_test());
+            assert_eq!(app.chat_widget.queued_user_message_texts(), ["queued Q"]);
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "unfinished draft"
+            );
+            let input = app.chat_widget.capture_thread_input_state().unwrap();
+            assert!(input.has_manual_hold());
+            assert!(!input.has_unconfirmed_messages());
+            assert!(!app.chat_widget.maybe_send_next_queued_input());
+        } else {
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        }
         while let Ok(event) = events.try_recv() {
             Box::pin(app.handle_event(&mut tui, &mut session, event)).await?;
         }
@@ -200,7 +259,7 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
                 .iter()
                 .filter(|method| *method == "turn/start")
                 .count(),
-            1
+            usize::from(!interrupted)
         );
     }
     Ok(())
