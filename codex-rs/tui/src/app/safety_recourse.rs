@@ -83,6 +83,7 @@ pub(super) async fn continue_with_rewrite(
         app.config = config;
         app.retain_subscriptions_for_fork();
         attached_fork = Some(fork_id);
+        // Merge-safety anchor: only a committed departure parks the source draft. The rewrite belongs to the fork.
         app.replace_chat_widget_with_app_server_thread(
             tui,
             started,

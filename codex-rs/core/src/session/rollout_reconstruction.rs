@@ -378,13 +378,14 @@ pub(crate) fn fork_recovery(
         if trace.affected {
             let retains_debt = trace.retains_legacy_debt();
             let selected = surviving.history_checkpoint.map(|base| base.index);
+            let turn_attribution = surviving.turn_attribution;
             *discarded = trace.project(items, source.as_ref())?;
             if retains_debt {
                 if selected.is_some_and(|index| discarded.contains(&index)) {
                     return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
                 }
                 legacy_debt = Some(LegacyDebt {
-                    turn_attribution: surviving.turn_attribution,
+                    turn_attribution,
                     replacement_ordinal: selected.map(|base| {
                         replacement_ordinal(items, base, |index| !discarded.contains(&index))
                     }),
