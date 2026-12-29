@@ -1,4 +1,5 @@
 use super::HandleOutputCtx;
+use super::ToolDispatch;
 use super::TurnItemContributorPolicy;
 use super::completed_item_defers_mailbox_delivery_to_next_turn;
 use super::finalize_non_tool_response_item;
@@ -311,7 +312,7 @@ async fn output_context(session: Arc<Session>, turn_context: Arc<TurnContext>) -
         step_context,
         turn_store: Arc::new(ExtensionData::new(turn_context.sub_id.clone())),
         tool_runtime,
-        defer_tool_dispatch: false,
+        tool_dispatch: ToolDispatch::Immediate,
         cancellation_token: CancellationToken::new(),
     }
 }
@@ -340,7 +341,7 @@ async fn handle_output_item_done_returns_contributed_last_agent_message() {
 async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
     let (session, turn) = make_session_and_context().await;
     let mut ctx = output_context(Arc::new(session), Arc::new(turn)).await;
-    ctx.defer_tool_dispatch = true;
+    ctx.tool_dispatch = ToolDispatch::AfterPostRequestHook;
     let exec = |input: &str| {
         serde_json::from_value::<ResponseItem>(json!({
             "type": "custom_tool_call", "name": "exec", "call_id": "shared", "input": input,
@@ -406,6 +407,43 @@ async fn deferred_exec_keeps_recorded_source_when_provider_id_repeats() {
             original.id()
         );
     }
+}
+
+#[tokio::test]
+async fn mailbox_aborted_exec_keeps_its_source_without_independent_work() {
+    let (session, turn) = make_session_and_context().await;
+    let mut ctx = output_context(Arc::new(session), Arc::new(turn)).await;
+    ctx.tool_dispatch = ToolDispatch::AbortForMailbox;
+    let call = serde_json::from_value(json!({
+        "type": "custom_tool_call", "name": "exec", "call_id": "buffered", "input": "text('unread')",
+    }))
+    .expect("exec call");
+    let result = handle_output_item_done(&mut ctx, call, None)
+        .await
+        .expect("record buffered call");
+    assert!(!result.needs_follow_up);
+    let output = result.tool_future.expect("paired output").await.unwrap();
+    assert!(!output.human_answer);
+    assert!(matches!(
+        output.envelope.item,
+        ResponseItem::CustomToolCallOutput { call_id, output, .. }
+            if call_id == "buffered" && output.text_content() == Some("aborted before dispatch")
+    ));
+    let history = ctx.sess.clone_history().await;
+    let source = history.raw_items().find_map(|item| match item {
+        ResponseItem::CustomToolCall { call_id, .. } if call_id == "buffered" => item.id(),
+        _ => None,
+    });
+    assert!(source.is_some());
+    assert_eq!(
+        output
+            .envelope
+            .metadata
+            .unwrap()
+            .exec_source_item_id
+            .as_ref(),
+        source
+    );
 }
 
 #[tokio::test]

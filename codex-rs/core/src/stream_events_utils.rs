@@ -214,12 +214,19 @@ pub(crate) struct OutputItemResult {
     pub tool_future: Option<InFlightFuture<'static>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolDispatch {
+    Immediate,
+    AfterPostRequestHook,
+    AbortForMailbox,
+}
+
 pub(crate) struct HandleOutputCtx {
     pub sess: Arc<Session>,
     pub step_context: Arc<StepContext>,
     pub turn_store: Arc<ExtensionData>,
     pub tool_runtime: ToolCallRuntime,
-    pub defer_tool_dispatch: bool,
+    pub tool_dispatch: ToolDispatch,
     pub cancellation_token: CancellationToken,
 }
 
@@ -351,13 +358,19 @@ pub(crate) async fn handle_output_item_done(
                 &call.call_id,
                 call_trace::Receipt::ModelTurn(&ctx.step_context.turn.sub_id),
             );
-            ctx.sess
-                .input_queue
-                .accept_mailbox_delivery_for_current_turn(
-                    &ctx.sess.active_turn,
-                    &ctx.step_context.turn.sub_id,
-                )
-                .await;
+            // Merge-safety anchor: a call buffered after a mailbox cutoff needs a paired
+            // output, but cannot reopen a retained final or mandate model work.
+            let abort_for_mailbox = ctx.tool_dispatch == ToolDispatch::AbortForMailbox;
+            if !abort_for_mailbox {
+                ctx.sess
+                    .input_queue
+                    .accept_mailbox_delivery_for_current_turn(
+                        &ctx.sess.active_turn,
+                        &ctx.step_context.turn.sub_id,
+                    )
+                    .await;
+                output.needs_follow_up = true;
+            }
 
             tracing::info!(
                 thread_id = %ctx.sess.thread_id,
@@ -383,33 +396,31 @@ pub(crate) async fn handle_output_item_done(
             let cancellation_token = ctx.cancellation_token.child_token();
             let runtime = ctx.tool_runtime.clone();
             // handle_tool_call dispatches immediately, not when its future is polled.
-            // Defer for post-model hooks or to cancel buffered calls during mailbox drains.
-            let tool_future: InFlightFuture<'static> = if ctx.defer_tool_dispatch {
-                Box::pin(async move {
-                    if cancellation_token.is_cancelled() {
-                        // The call is already in history; resume needs its output even if we never dispatch.
-                        let output =
-                            ToolCallRuntime::aborted_response(&call, /*elapsed_secs*/ None);
-                        return Ok(finish(InFlightOutput {
-                            envelope: output.into_response(),
-                            human_answer: false,
-                        }));
-                    }
-                    runtime
-                        .handle_tool_call(call, source, cancellation_token)
-                        .await
-                        .map(finish)
-                })
-            } else {
-                Box::pin(
+            output.tool_future = Some(match ctx.tool_dispatch {
+                ToolDispatch::Immediate => Box::pin(
                     runtime
                         .handle_tool_call(call, source, cancellation_token)
                         .map_ok(finish),
-                )
-            };
-
-            output.needs_follow_up = true;
-            output.tool_future = Some(tool_future);
+                ),
+                ToolDispatch::AfterPostRequestHook | ToolDispatch::AbortForMailbox => {
+                    Box::pin(async move {
+                        if abort_for_mailbox || cancellation_token.is_cancelled() {
+                            // The call is already in history; resume needs its output even if we never dispatch.
+                            let output = ToolCallRuntime::aborted_response(
+                                &call, /*elapsed_secs*/ None,
+                            );
+                            return Ok(finish(InFlightOutput {
+                                envelope: output.into_response(),
+                                human_answer: false,
+                            }));
+                        }
+                        runtime
+                            .handle_tool_call(call, source, cancellation_token)
+                            .await
+                            .map(finish)
+                    })
+                }
+            });
         }
         // No tool call: convert messages/reasoning into turn items and mark them as complete.
         Ok(None) => {

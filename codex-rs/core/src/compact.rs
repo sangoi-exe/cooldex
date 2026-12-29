@@ -5,6 +5,7 @@ use crate::Prompt;
 use crate::agents_md_manager::StagedAgentsMd;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
+use crate::compact_handoff::PreparedCompactionInput;
 use crate::compact_handoff::PreparedPreCompactHandoff;
 use crate::compact_handoff::prepare_pre_compact_handoff;
 use crate::context::BaseInstructionsFragment;
@@ -363,7 +364,7 @@ async fn run_compact_task_inner(
         }
     }
     let mut progress = CompactionProgress::new();
-    let prepared_handoff = match prepare_pre_compact_handoff(
+    let prepared = match prepare_pre_compact_handoff(
         &sess,
         step_context.as_ref(),
         &mut progress,
@@ -384,7 +385,7 @@ async fn run_compact_task_inner(
         input,
         world_state,
         compaction_metadata,
-        prepared_handoff,
+        prepared,
         &mut progress,
         cancellation_token,
     )
@@ -444,7 +445,7 @@ async fn run_compact_task_inner_impl(
     input: Vec<UserInput>,
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
-    prepared_handoff: PreparedPreCompactHandoff,
+    prepared: PreparedCompactionInput,
     progress: &mut CompactionProgress,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<String> {
@@ -453,16 +454,15 @@ async fn run_compact_task_inner_impl(
         .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
 
-    let frozen_history = sess
-        .clone_history()
-        .await
-        .into_compaction_prefix(prepared_handoff.undispatched_input_id())?;
+    let frozen_history = prepared
+        .history
+        .into_compaction_prefix(prepared.handoff.undispatched_input_id())?;
     let mut history = frozen_history.clone();
     history.record_items(
         &[initial_input_for_turn.into()],
         step_context.settings.model_info.truncation_policy.into(),
     );
-    let mut fallback_instructions = sess.get_prompt_base_instructions().await;
+    let mut fallback_instructions = prepared.handoff.source().base_instructions.clone();
     if let Some(text) = history
         .raw_items()
         .find_map(BaseInstructionsFragment::text_from_item)
@@ -644,7 +644,7 @@ async fn run_compact_task_inner_impl(
             compaction_response_id: Some(compaction_response.response_id),
             reviewer_compaction_hash: None,
         }
-        .with_prepared_handoff(prepared_handoff),
+        .with_prepared_handoff(prepared.handoff),
     )
     .await?;
     sess.recompute_token_usage(&replacement_step_context.turn)

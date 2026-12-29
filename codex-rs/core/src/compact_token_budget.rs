@@ -73,7 +73,7 @@ async fn run_compact_task_inner(
         PreCompactHookOutcome::Stopped => return Err(CodexErr::TurnAborted),
     }
     let mut progress = CompactionProgress::new();
-    let prepared_handoff = match prepare_pre_compact_handoff(
+    let prepared = match prepare_pre_compact_handoff(
         sess,
         step_context.as_ref(),
         &mut progress,
@@ -97,7 +97,7 @@ async fn run_compact_task_inner(
         .start_new_context_window_with_prepared_handoff_for_task(
             step_context,
             world_state,
-            prepared_handoff,
+            prepared,
             cancellation_token,
         )
         .await;

@@ -240,6 +240,7 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
     }
 }
 
+// Merge-safety anchor: the caller resolves first and repeated outputs before removing a custom call. Provider ID alone cannot distinguish overlapping calls here.
 pub(crate) fn remove_corresponding_for(items: &mut Vec<ResponseItemEnvelope>, item: &ResponseItem) {
     match item {
         ResponseItem::FunctionCall { call_id, .. } => {
@@ -297,25 +298,6 @@ pub(crate) fn remove_corresponding_for(items: &mut Vec<ResponseItemEnvelope>, it
                     )
                 },
             );
-        }
-        ResponseItem::CustomToolCall { call_id, id, .. } => {
-            // Merge-safety anchor: one cell may yield and notify repeatedly, including
-            // after a later call reuses the provider ID. Untagged results follow the
-            // nearest preceding call; tagged results follow their recorded source.
-            let mut current = true;
-            items.retain(|entry| match &entry.item {
-                ResponseItem::CustomToolCall { call_id: next, .. } if next == call_id => {
-                    current = false;
-                    true
-                }
-                ResponseItem::CustomToolCallOutput { call_id: output, .. } if output == call_id => {
-                    match entry.metadata.as_ref().and_then(|m| m.exec_source_item_id.as_ref()) {
-                        Some(source) => id.as_ref() != Some(source),
-                        None => !current,
-                    }
-                }
-                _ => true,
-            });
         }
         ResponseItem::CustomToolCallOutput { call_id, .. } => {
             remove_first_matching(

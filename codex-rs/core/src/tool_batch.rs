@@ -214,39 +214,74 @@ pub(crate) fn pending_exec_pairs(
         .collect())
 }
 
-// Merge-safety anchor: provider IDs can overlap. A tagged notification for a
-// closed yield must never consume the next open call in provider order.
-fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {
-    let mut open: HashMap<ToolIdentity<'_>, BTreeSet<usize>> = HashMap::new();
+#[derive(Default)]
+struct CallOccurrences {
+    open: BTreeSet<usize>,
+    latest: usize,
+}
+
+struct ResultOccurrence {
+    call: usize,
+    output: usize,
+    first: bool,
+}
+
+// Merge-safety anchor: a tagged notification still belongs to its closed yield.
+// Only first results close intervals, but a private retry removes every owned output.
+fn result_occurrences(items: &[ResponseItemEnvelope]) -> impl Iterator<Item = ResultOccurrence> {
+    let mut calls: HashMap<ToolIdentity<'_>, CallOccurrences> = HashMap::new();
     let mut native = HashMap::new();
-    let mut pairs = Vec::new();
-    for (index, entry) in items.iter().enumerate() {
+    items.iter().enumerate().filter_map(move |(index, entry)| {
         match classified_identity(&entry.item) {
             ClassifiedToolItem::Call(id) => {
-                open.entry(id).or_default().insert(index);
+                let occurrences = calls.entry(id).or_default();
+                occurrences.open.insert(index);
+                occurrences.latest = index;
                 if let Some(key) = native_call_key(&entry.item) {
                     native.insert(key, index);
                 }
+                None
             }
             ClassifiedToolItem::Output(id) => {
-                let Some(calls) = open.get_mut(&id) else {
-                    continue;
+                let occurrences = calls.get_mut(&id)?;
+                let call = match output_key(entry)? {
+                    key @ CallKey::Exec(..) => *native.get(&key)?,
+                    CallKey::Provider(_) => {
+                        occurrences.open.first().copied().or_else(|| {
+                            (id.kind == PairKind::Custom).then_some(occurrences.latest)
+                        })?
+                    }
                 };
-                let start = match output_key(entry) {
-                    Some(key @ CallKey::Exec(..)) => native.remove(&key),
-                    Some(CallKey::Provider(_)) => calls.first().copied(),
-                    None => continue,
-                };
-                if let Some(start) = start
-                    && calls.remove(&start)
-                {
-                    pairs.push((start, index));
-                }
+                Some(ResultOccurrence {
+                    call,
+                    output: index,
+                    first: occurrences.open.remove(&call),
+                })
             }
-            _ => {}
+            _ => None,
         }
-    }
-    pairs
+    })
+}
+
+fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {
+    result_occurrences(items)
+        .filter(|pair| pair.first)
+        .map(|pair| (pair.call, pair.output))
+        .collect()
+}
+
+pub(crate) fn remove_front_custom_call(items: &mut Vec<ResponseItemEnvelope>) {
+    let outputs: Vec<_> = result_occurrences(items)
+        .filter(|pair| pair.call == 0)
+        .map(|pair| pair.output)
+        .collect();
+    let mut outputs = outputs.into_iter().peekable();
+    let mut index = 0;
+    items.retain(|_| {
+        let keep = index != 0 && outputs.next_if_eq(&index).is_none();
+        index += 1;
+        keep
+    });
 }
 
 /// A hook can intervene between parallel calls and the first live answer.

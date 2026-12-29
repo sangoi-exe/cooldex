@@ -4364,7 +4364,7 @@ async fn start_new_context_window_with_prepared_handoff_persists_checkpoint_stat
     } else {
         dynamic_tools
     };
-    // This update precedes rollover's later live-history snapshot but follows the frozen handoff input.
+    // This update follows the frozen handoff input but precedes installation.
     let late_goal = if with_late_clear {
         session
             .record_user_goal_update(crate::context::UserGoalUpdate::Clear)
@@ -6816,7 +6816,8 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
         &CancellationToken::new(),
     )
     .await
-    .expect("persistence-disabled preparation stays boundary-only");
+    .expect("persistence-disabled preparation stays boundary-only")
+    .handoff;
     let rollout_path = attach_thread_persistence(&mut session).await;
     turn_context
         .turn_metadata_state
@@ -16138,7 +16139,7 @@ async fn tool_calls_reopen_mailbox_delivery_for_current_turn() {
         step_context: StepContext::for_test(Arc::clone(&tc)),
         turn_store: Arc::new(codex_extension_api::ExtensionData::new(tc.sub_id.clone())),
         tool_runtime: test_tool_runtime(Arc::clone(&sess), Arc::clone(&tc)).await,
-        defer_tool_dispatch: false,
+        tool_dispatch: crate::stream_events_utils::ToolDispatch::Immediate,
         cancellation_token: CancellationToken::new(),
     };
 

@@ -2499,6 +2499,43 @@ fn repeated_notifications_restore_one_exec_without_copying_it_into_a_checkpoint(
 }
 
 #[test]
+fn trimming_overlapping_raw_custom_calls_keeps_only_the_second_result() {
+    let items: Vec<ResponseItem> = [
+        json!({"type":"custom_tool_call","namespace":"other","name":"exec","call_id":"x","input":"A"}),
+        json!({"type":"custom_tool_call","namespace":"other","name":"inspect","call_id":"x","input":"B"}),
+        json!({"type":"custom_tool_call_output","call_id":"x","output":"A-result"}),
+        json!({"type":"custom_tool_call_output","call_id":"x","output":"B-result"}),
+    ].into_iter().map(|item| from_value(item).unwrap()).collect();
+    let history = create_history_with_items(items.clone());
+    let mut retry = history.clone();
+    retry.remove_first_item();
+    retry.normalize_history(&[InputModality::Text]);
+    assert_eq!(raw_items(&retry), [items[1].clone(), items[3].clone()]);
+    assert_eq!(raw_items(&history), items);
+}
+
+#[test]
+fn trimming_untagged_custom_extras_follows_the_latest_closed_call() {
+    let call = |input: &str| -> ResponseItem {
+        from_value(json!({"type":"custom_tool_call","name":"exec","call_id":"x","input":input}))
+            .unwrap()
+    };
+    let output = |text: &str| -> ResponseItem {
+        from_value(json!({"type":"custom_tool_call_output","call_id":"x","output":text})).unwrap()
+    };
+    let retained = [call("B"), output("yield B"), output("notify B")];
+    let mut history = create_history_with_items(
+        [call("A"), output("yield A"), output("notify A")]
+            .into_iter()
+            .chain(retained.clone())
+            .collect(),
+    );
+    history.remove_first_item();
+    history.normalize_history(&[InputModality::Text]);
+    assert_eq!(raw_items(&history), retained);
+}
+
+#[test]
 fn trimming_reused_exec_id_retires_only_the_removed_origin() {
     let call = |id: &str| -> ResponseItem {
         from_value(json!({
@@ -2527,6 +2564,7 @@ fn trimming_reused_exec_id_retires_only_the_removed_origin() {
         ResponseItemEnvelope::new(first.clone()),
         output(&first, "yield A"),
         retained[0].clone(),
+        output(&first, "notify A before yield B"),
         retained[1].clone(),
         output(&first, "notify A"),
         retained[2].clone(),

@@ -789,14 +789,14 @@ impl ContextManager {
 
     pub(crate) fn remove_first_item(&mut self) {
         if !self.items.is_empty() {
-            // Remove the oldest item (front of the list). Items are ordered from
-            // oldest → newest, so index 0 is the first entry recorded.
             let items = Arc::make_mut(&mut self.items);
-            let removed = items.remove(0);
-            // If the removed item participates in a call/output pair, also remove
-            // its corresponding counterpart to keep the invariants intact without
-            // running a full normalization pass.
-            normalize::remove_corresponding_for(items, &removed.item);
+            // Merge-safety anchor: resolve overlapping custom calls before removing their identity from the retry copy.
+            if matches!(items[0].item, ResponseItem::CustomToolCall { .. }) {
+                crate::tool_batch::remove_front_custom_call(items);
+            } else {
+                let removed = items.remove(0);
+                normalize::remove_corresponding_for(items, &removed.item);
+            }
             self.reset_last_usage_boundary();
             self.world_state_baseline = None;
         }

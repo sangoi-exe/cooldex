@@ -5,10 +5,12 @@ use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_features::Feature;
 use codex_protocol::AgentPath;
+use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::context_snapshot::SnapshotEntry;
@@ -16,6 +18,7 @@ use core_test_support::responses;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_successful_turn;
@@ -211,6 +214,16 @@ enum MailboxDrain {
     UserSteering,
 }
 
+fn buffered_plan_call() -> Value {
+    let mut call = responses::ev_function_call(
+        "buffered-tool",
+        "update_plan",
+        r#"{"plan":[{"step":"Must not run before reading mail","status":"in_progress"}]}"#,
+    );
+    call["item"]["id"] = json!("buffered-tool-item");
+    call
+}
+
 #[test_case(MailboxDrain::CompleteWithoutAcknowledgement; "without_acknowledgement")]
 #[test_case(MailboxDrain::CompleteBeforeInterrupt; "completion_already_buffered")]
 #[test_case(MailboxDrain::BufferedItems; "buffered_items")]
@@ -228,12 +241,7 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
             vec![completed]
         }
         MailboxDrain::BufferedItems | MailboxDrain::UserSteering => {
-            let mut call = responses::ev_function_call(
-                "buffered-tool",
-                "update_plan",
-                r#"{"plan":[{"step":"Must not run before reading mail","status":"in_progress"}]}"#,
-            );
-            call["item"]["id"] = json!("buffered-tool-item");
+            let call = buffered_plan_call();
             completed["type"] = json!("response.incomplete");
             completed["response"]["status"] = json!("incomplete");
             completed["response"]["incomplete_details"] = json!({"reason": "interrupted"});
@@ -283,13 +291,7 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
     let server = responses::start_websocket_server(connections).await;
     let release = server.gate_response_event(&boundary);
     let release_drain = if scenario == MailboxDrain::UserSteering {
-        let mut call = responses::ev_function_call(
-            "buffered-tool",
-            "update_plan",
-            r#"{"plan":[{"step":"Must not run before reading mail","status":"in_progress"}]}"#,
-        );
-        call["item"]["id"] = json!("buffered-tool-item");
-        Some(server.gate_response_event(&call))
+        Some(server.gate_response_event(&buffered_plan_call()))
     } else {
         None
     };
@@ -610,6 +612,234 @@ async fn mailbox_preemption_delivers_mail_on_first_request_after_compaction() ->
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiteExit {
+    Disconnect,
+    ContentFilter,
+    BufferedTool,
+    Interrupted,
+    ModelContinuation,
+}
+
+fn lite_drain_events(exit: LiteExit) -> Vec<Value> {
+    let mut terminal = responses::ev_completed_with_tokens("first", /*total_tokens*/ 30_000);
+    let mut drain = vec![json!({"type": "response.interrupt.accepted", "response_id": "first"})];
+    match exit {
+        LiteExit::Disconnect => {}
+        LiteExit::ContentFilter => drain.push(json!({
+            "type": "response.incomplete",
+            "response": {"id": "first", "incomplete_details": {"reason": "content_filter"}},
+        })),
+        LiteExit::BufferedTool => drain.extend([buffered_plan_call(), terminal]),
+        LiteExit::Interrupted => {
+            terminal["type"] = json!("response.incomplete");
+            terminal["response"]["status"] = json!("incomplete");
+            terminal["response"]["incomplete_details"] = json!({"reason": "interrupted"});
+            drain.push(terminal);
+        }
+        LiteExit::ModelContinuation => {
+            terminal["response"]["end_turn"] = json!(false);
+            drain.push(terminal);
+        }
+    }
+    drain
+}
+
+// Merge-safety anchor: the Lite interrupt and its cancelled calls do not independently authorize sampling ahead of mail after rollover.
+#[test_case(LiteExit::Disconnect; "plain_close")]
+#[test_case(LiteExit::ContentFilter; "authorized_retry")]
+#[test_case(LiteExit::BufferedTool; "buffered_tool")]
+#[test_case(LiteExit::Interrupted; "interrupted_completion")]
+#[test_case(LiteExit::ModelContinuation; "independent_model_continuation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_mailbox_exit_preserves_rollover_delivery(exit: LiteExit) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let reconnect = matches!(exit, LiteExit::Disconnect | LiteExit::ContentFilter);
+    // Without a terminal usage report, the charged commentary must cross the limit on its own.
+    let commentary = "Checking the worker result. ".repeat(if reconnect { 3_000 } else { 1 });
+    let mut boundary = responses::ev_assistant_message("boundary", &commentary);
+    boundary["item"]["phase"] = json!("commentary");
+    let mut first = mailbox_initial_responses(&boundary);
+    first.push(lite_drain_events(exit));
+    let handoff = vec![vec![
+        responses::ev_assistant_message("note", "Continue with the worker updates."),
+        responses::ev_completed("handoff"),
+    ]];
+    let mut after_drain = vec![vec![
+        json!({
+            "type": "response.output_item.done",
+            "item": {"type": "compaction", "encrypted_content": "COMPACT_SUMMARY"}
+        }),
+        responses::ev_completed("compact"),
+    ]];
+    if exit == LiteExit::ModelContinuation {
+        after_drain.push(vec![
+            responses::ev_response_created("independent"),
+            responses::ev_reasoning_item("checking", &["Checking progress"], &[]),
+            responses::ev_completed("independent"),
+        ]);
+    }
+    after_drain.push(vec![
+        responses::ev_response_created("delivery"),
+        responses::ev_assistant_message("answer", "Both updates received."),
+        responses::ev_completed("delivery"),
+    ]);
+    let connections = if reconnect {
+        vec![first, handoff, after_drain]
+    } else {
+        first.extend(after_drain);
+        vec![first, handoff]
+    };
+    let server = responses::start_websocket_server(connections).await;
+    let release = server.gate_response_event(&boundary);
+    let config_server = responses::start_mock_server().await;
+    let test = lite_mailbox_test(&server)
+        .with_config(|config| {
+            config.model_auto_compact_token_limit = Some(20_000);
+            config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
+            config.model_post_turn_compact_threshold_percent = 0;
+            config.token_budget = None;
+            for feature in [
+                Feature::AsyncCompaction,
+                Feature::TokenBudget,
+                Feature::WakeOnAgentMessages,
+            ] {
+                config.features.disable(feature).unwrap();
+            }
+        })
+        .build_with_auto_env(&config_server)
+        .await?;
+    queue_worker_updates(&test, &WORKER_UPDATES[..1]).await?;
+    start_held_opener(&test).await?;
+    queue_worker_updates(&test, &WORKER_UPDATES[1..]).await?;
+    release.send(()).expect("release commentary");
+    wait_for_event(&test.codex, |event| {
+        match event {
+            EventMsg::Error(_) | EventMsg::TurnAborted(_) | EventMsg::PlanUpdate(_) => {
+                panic!("{event:?}")
+            }
+            EventMsg::StreamError(error) => {
+                assert!(exit == LiteExit::ContentFilter);
+                assert!(
+                    error
+                        .additional_details
+                        .as_deref()
+                        .is_some_and(|details| details.contains("content_filter"))
+                );
+            }
+            EventMsg::TurnComplete(done) => {
+                assert!(done.error.is_none());
+                assert_eq!(
+                    done.last_agent_message.as_deref(),
+                    Some("Both updates received.")
+                );
+                return true;
+            }
+            _ => {}
+        }
+        false
+    })
+    .await;
+    test.codex.shutdown_and_wait().await?;
+    let connections = server.connections();
+    server.shutdown().await;
+    assert_lite_rollover_requests(&connections, exit, &commentary)
+}
+
+fn assert_lite_rollover_requests(
+    connections: &[Vec<responses::WebSocketRequest>],
+    exit: LiteExit,
+    commentary: &str,
+) -> anyhow::Result<()> {
+    let reconnect = matches!(exit, LiteExit::Disconnect | LiteExit::ContentFilter);
+    assert_eq!(connections.len(), 2 + usize::from(reconnect));
+    let [warmup, opener, interrupt, same_socket @ ..] = connections[0].as_slice() else {
+        panic!("expected a warmup, opener and interrupt")
+    };
+    assert_eq!(warmup.body_json()["generate"], false);
+    assert!(
+        opener.body_json()["input"]
+            .to_string()
+            .contains("Plan the next action")
+    );
+    assert_eq!(
+        interrupt.body_json(),
+        json!({
+            "type": "response.interrupt", "response_id": "first", "mode": "discard_partial_items"
+        })
+    );
+    let [handoff] = connections[1].as_slice() else {
+        panic!("expected one handoff on its own connection")
+    };
+    let synthesis = handoff.body_json();
+    assert!(synthesis["input"].to_string().contains(commentary));
+    assert_eq!(
+        synthesis["input"]
+            .to_string()
+            .contains("<content_filter_guidance>"),
+        exit == LiteExit::ContentFilter
+    );
+    if exit == LiteExit::BufferedTool {
+        let pair = synthesis["input"]
+            .as_array()
+            .expect("handoff input")
+            .iter()
+            .filter(|item| item["call_id"] == "buffered-tool")
+            .collect::<Vec<_>>();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0]["type"], "function_call");
+        assert_eq!(pair[1]["type"], "function_call_output");
+        assert_eq!(pair[1]["output"], "aborted before dispatch");
+    }
+    let after_drain = if reconnect {
+        assert!(same_socket.is_empty());
+        connections[2].as_slice()
+    } else {
+        same_socket
+    };
+    let [compact, ordinary @ ..] = after_drain else {
+        panic!("missing foreground compaction")
+    };
+    assert!(
+        compact.body_json()["input"]
+            .as_array()
+            .expect("compact input")
+            .iter()
+            .any(|item| item["type"] == "compaction_trigger")
+    );
+    assert_eq!(
+        ordinary.len(),
+        1 + usize::from(exit == LiteExit::ModelContinuation)
+    );
+    let (delivery, independent) = ordinary.split_last().expect("ordinary delivery");
+    for (request, kind) in [
+        (opener, "turn"),
+        (handoff, "pre_compact_handoff"),
+        (compact, "compaction"),
+    ]
+    .into_iter()
+    .chain(ordinary.iter().map(|request| (request, "turn")))
+    {
+        let metadata: Value = serde_json::from_str(
+            request.body_json()["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("request metadata"),
+        )?;
+        assert_eq!(metadata["request_kind"], kind);
+    }
+    for earlier in [warmup, opener, handoff, compact]
+        .into_iter()
+        .chain(independent)
+    {
+        let input = earlier.body_json()["input"].to_string();
+        for message in WORKER_UPDATES {
+            assert!(!input.contains(message));
+        }
+    }
+    assert_worker_updates(delivery);
+    Ok(())
+}
+
 fn assert_worker_updates(request: &responses::WebSocketRequest) {
     let input = responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
         request.body_json()["input"].clone(),
@@ -752,6 +982,13 @@ async fn mailbox_preemption_preserves_mail_on_content_filter_retry() -> anyhow::
 }
 
 fn mailbox_initial_responses(boundary: &Value) -> Vec<Vec<Value>> {
+    let added = if boundary["item"]["phase"] == "commentary" {
+        let mut added = responses::ev_message_item_added("boundary", "");
+        added["item"]["phase"] = json!("commentary");
+        added
+    } else {
+        responses::ev_reasoning_item_added("boundary", &["Preparing the next action"])
+    };
     vec![
         vec![
             responses::ev_response_created("warmup"),
@@ -759,14 +996,16 @@ fn mailbox_initial_responses(boundary: &Value) -> Vec<Vec<Value>> {
         ],
         vec![
             responses::ev_response_created("first"),
-            responses::ev_reasoning_item_added("boundary", &["Preparing the next action"]),
+            added,
             boundary.clone(),
         ],
     ]
 }
 
+const WORKER_UPDATES: [&str; 2] = ["Worker found the result.", "Worker checked the result."];
+
 fn expected_mailbox_input() -> Vec<Value> {
-    ["Worker found the result.", "Worker checked the result."]
+    WORKER_UPDATES
         .into_iter()
         .map(|message| {
             json!({
@@ -777,13 +1016,9 @@ fn expected_mailbox_input() -> Vec<Value> {
         .collect()
 }
 
-async fn start_mailbox_preemption(
-    server: &responses::WebSocketTestServer,
-    release: oneshot::Sender<()>,
-) -> anyhow::Result<TestCodex> {
+fn lite_mailbox_test(server: &responses::WebSocketTestServer) -> TestCodexBuilder {
     let base_url = format!("{}/v1", server.uri());
-    let config_server = responses::start_mock_server().await;
-    let test = test_codex()
+    test_codex()
         .with_model("gpt-5.4")
         .with_model_info_override("gpt-5.4", |model_info| {
             model_info.use_responses_lite = true;
@@ -797,8 +1032,9 @@ async fn start_mailbox_preemption(
             config.model_provider.base_url = Some(base_url);
             config.model_provider.supports_websockets = true;
         })
-        .build_with_auto_env(&config_server)
-        .await?;
+}
+
+async fn start_held_opener(test: &TestCodex) -> anyhow::Result<()> {
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![super::text(
             "Plan the next action while the worker finishes.",
@@ -809,7 +1045,11 @@ async fn start_mailbox_preemption(
         matches!(event, EventMsg::ItemStarted(item) if item.item.id() == "boundary")
     })
     .await;
-    for message in ["Worker found the result.", "Worker checked the result."] {
+    Ok(())
+}
+
+async fn queue_worker_updates(test: &TestCodex, messages: &[&str]) -> anyhow::Result<()> {
+    for message in messages {
         test.codex
             .submit(Op::InterAgentCommunication {
                 communication: InterAgentCommunication::new(
@@ -823,14 +1063,22 @@ async fn start_mailbox_preemption(
             })
             .await?;
     }
-    // The barrier confirms that both messages were queued before finishing the item.
     test.codex
-        .submit(Op::RealtimeConversationListVoices)
+        .update_thread_settings(ThreadSettingsOverrides::default())
         .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::RealtimeConversationListVoicesResponse(_))
-    })
-    .await;
+    Ok(())
+}
+
+async fn start_mailbox_preemption(
+    server: &responses::WebSocketTestServer,
+    release: oneshot::Sender<()>,
+) -> anyhow::Result<TestCodex> {
+    let config_server = responses::start_mock_server().await;
+    let test = lite_mailbox_test(server)
+        .build_with_auto_env(&config_server)
+        .await?;
+    start_held_opener(&test).await?;
+    queue_worker_updates(&test, &WORKER_UPDATES).await?;
     release.send(()).expect("release response");
     Ok(test)
 }

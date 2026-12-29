@@ -130,8 +130,9 @@ async fn build_and_install_compaction(
         }
     }
     // Merge-safety anchor: prepare operation-local handoff at actual compaction/adoption from the admitted live source, including work appended after background capture; the installer revalidates that source and captured prefix.
-    let prepared_handoff =
+    let prepared =
         prepare_pre_compact_handoff(sess, step_context, progress, cancellation_token).await?;
+    let prepared_handoff = prepared.handoff;
     let needs_start = !started_item;
     let compaction_item = progress.item().clone();
     let compaction_id = compaction_item.id();
@@ -177,7 +178,10 @@ async fn build_and_install_compaction(
             }
         };
         client_session.begin_foreground_request();
-        let undispatched_input_id = prepared_handoff.undispatched_input_id();
+        let frozen_history = prepared
+            .history
+            .into_compaction_prefix(prepared_handoff.undispatched_input_id())?;
+        let captured_base = &prepared_handoff.source().base_instructions;
         let attempt = run_remote_compact_v2_attempt(
             sess,
             step_context,
@@ -187,7 +191,8 @@ async fn build_and_install_compaction(
             RemoteCompactV2AttemptInput::Foreground(
                 client_session,
                 progress,
-                undispatched_input_id,
+                &frozen_history,
+                captured_base,
             ),
         );
         let attempt =
@@ -218,7 +223,8 @@ async fn build_and_install_compaction(
                     RemoteCompactV2AttemptInput::Foreground(
                         client_session,
                         progress,
-                        undispatched_input_id,
+                        &frozen_history,
+                        captured_base,
                     ),
                 );
                 let fallback_result = wait_for_compaction_request(

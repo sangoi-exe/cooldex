@@ -28,7 +28,7 @@ use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreCompactHandoffInputSnapshot;
 use crate::compact_handoff::PreCompactHandoffSettings;
-use crate::compact_handoff::PreparedPreCompactHandoff;
+use crate::compact_handoff::PreparedCompactionInput;
 use crate::compact_handoff::UndispatchedBoundary;
 use crate::config::ManagedFeatures;
 use crate::context::ContextualUserFragment;
@@ -1705,7 +1705,7 @@ impl Session {
     pub(crate) async fn snapshot_pre_compact_handoff_input(
         &self,
         settings: &PreCompactHandoffSettings,
-    ) -> CodexResult<PreCompactHandoffInputSnapshot> {
+    ) -> CodexResult<(PreCompactHandoffInputSnapshot, ContextManager)> {
         let (history, base_instructions, recovery_packet, undispatched_input_id) = {
             let mut state = self.state.lock().await;
             let instructions = BaseInstructions {
@@ -1731,7 +1731,9 @@ impl Session {
         let undispatched = undispatched_input_id
             .map(|id| UndispatchedBoundary::new(history.annotated_items(), id))
             .transpose()?;
+        // The summary needs the original envelopes, not the normalized handoff or a later session read.
         let input = history
+            .clone()
             .for_prompt(
                 &settings.model_info.input_modalities,
                 self.services.image_store.as_ref(),
@@ -1740,7 +1742,7 @@ impl Session {
         pre_compact_handoff_input_snapshot_from_parts(input, base_instructions, recovery_packet)
             .map(|mut snapshot| {
                 snapshot.undispatched = undispatched;
-                snapshot
+                (snapshot, history)
             })
             .map_err(|failure| {
                 CodexErr::Fatal(format!(
@@ -5369,12 +5371,12 @@ impl Session {
         &self,
         step_context: &StepContext,
         world_state: Arc<WorldState>,
-        prepared_handoff: PreparedPreCompactHandoff,
+        prepared: PreparedCompactionInput,
     ) -> CodexResult<u64> {
         self.start_new_context_window_with_prepared_handoff_inner(
             step_context,
             world_state,
-            prepared_handoff,
+            prepared,
             /*cancellation_token*/ None,
         )
         .await
@@ -5386,13 +5388,13 @@ impl Session {
         &self,
         step_context: &StepContext,
         world_state: Arc<WorldState>,
-        prepared_handoff: PreparedPreCompactHandoff,
+        prepared: PreparedCompactionInput,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<u64> {
         self.start_new_context_window_with_prepared_handoff_inner(
             step_context,
             world_state,
-            prepared_handoff,
+            prepared,
             Some(cancellation_token),
         )
         .await
@@ -5402,17 +5404,17 @@ impl Session {
         &self,
         step_context: &StepContext,
         world_state: Arc<WorldState>,
-        prepared_handoff: PreparedPreCompactHandoff,
+        prepared: PreparedCompactionInput,
         cancellation_token: Option<&CancellationToken>,
     ) -> CodexResult<u64> {
         // Merge-safety anchor: token-budget context windows install through the same prepared
         // handoff/recovery checkpoint as every other compaction route.
         let turn_context = step_context.turn.as_ref();
-        let history = self.clone_history().await;
+        let PreparedCompactionInput { history, handoff } = prepared;
         let retained_client_items =
             crate::compact_remote_v2::truncate_retained_messages_for_remote_compaction(
                 history
-                    .compaction_prefix(prepared_handoff.undispatched_input_id())?
+                    .compaction_prefix(handoff.undispatched_input_id())?
                     .iter()
                     .filter(|item| {
                         (self.enabled(Feature::RetainClientToolOutputs)
@@ -5458,7 +5460,7 @@ impl Session {
             turn_context_item,
             world_state_snapshot,
             Some(staged),
-            metadata.with_prepared_handoff(prepared_handoff),
+            metadata.with_prepared_handoff(handoff),
             cancellation_token,
         )
         .await?;

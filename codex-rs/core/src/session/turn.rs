@@ -59,6 +59,7 @@ use crate::skills::emit_explicit_skill_invocations;
 use crate::state::PostCompactRecoveryIdentity;
 use crate::stream_events_utils::HandleOutputCtx;
 use crate::stream_events_utils::InFlightFuture;
+use crate::stream_events_utils::ToolDispatch;
 use crate::stream_events_utils::TurnItemContributorPolicy;
 use crate::stream_events_utils::handle_non_tool_response_item;
 use crate::stream_events_utils::handle_output_item_done;
@@ -2180,7 +2181,7 @@ async fn run_sampling_request(
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        let mut draining_for_mailbox = false;
+        let mut cause = AttemptContinuation::default();
         let sampling_result = try_run_sampling_request(
             tool_runtime.clone(),
             Arc::clone(&sess),
@@ -2191,7 +2192,7 @@ async fn run_sampling_request(
             attempt,
             cancellation_token.child_token(),
             &sampling_input,
-            &mut draining_for_mailbox,
+            &mut cause,
             &mut start_mail_dispatch,
         )
         .await;
@@ -2237,10 +2238,11 @@ async fn run_sampling_request(
             return Err(CodexErr::TurnAborted);
         }
         retry?;
-        if backoff_signal.is_cancelled() || draining_for_mailbox {
+        let preempted = backoff_signal.is_cancelled();
+        if preempted || cause.draining_for_mailbox {
             return Ok(SamplingOutcome::Finished(
                 SamplingRequestResult {
-                    continuation: SamplingContinuation::Independent,
+                    continuation: cause.cutoff(preempted),
                     last_agent_message: None,
                 },
                 notify_messages,
@@ -2386,11 +2388,47 @@ pub(crate) async fn built_tools(
     )?))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SamplingContinuation {
+    #[default]
     InspectPending,
     Independent,
     MailboxCutoff,
+}
+
+// Merge-safety anchor: a Lite drain describes the transport, not who needs another
+// request. Mail can interrupt an attempt that already owes a tool result.
+#[derive(Default)]
+struct AttemptContinuation {
+    draining_for_mailbox: bool,
+    required: SamplingContinuation,
+}
+
+impl AttemptContinuation {
+    fn begin_mailbox_drain(&mut self) {
+        self.draining_for_mailbox = true;
+        if self.required == SamplingContinuation::InspectPending {
+            self.required = SamplingContinuation::MailboxCutoff;
+        }
+    }
+
+    fn cutoff(&self, preempted: bool) -> SamplingContinuation {
+        if preempted || !self.draining_for_mailbox {
+            SamplingContinuation::Independent
+        } else {
+            self.required
+        }
+    }
+
+    fn completed(&self, interrupted: bool, retained_final: bool) -> SamplingContinuation {
+        // A normal completion or an admitted final returns the decision to the queue.
+        if self.required == SamplingContinuation::MailboxCutoff && (!interrupted || retained_final)
+        {
+            SamplingContinuation::InspectPending
+        } else {
+            self.required
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2736,7 +2774,7 @@ async fn try_run_sampling_request(
     attempt: SamplingAttempt,
     cancellation_token: CancellationToken,
     sampling_input: &SamplingInput,
-    draining_for_mailbox: &mut bool,
+    cause: &mut AttemptContinuation,
     start_mail_dispatch: &mut Option<Arc<std::sync::OnceLock<()>>>,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2780,7 +2818,7 @@ async fn try_run_sampling_request(
         .await;
     let hooks = hooks_for_model_request(&sess, &step_context);
     let post_mode = hooks.execution_mode_for_event(HookEventName::PostModelRequest);
-    let defer_tool_dispatch = post_mode == Some(HookExecutionMode::Sync);
+    let wait_for_post_hook = post_mode == Some(HookExecutionMode::Sync);
     let finish_post_request = post_mode.map(|_| {
         let (post_request, completed) = tokio::sync::oneshot::channel();
         let (hook_done, wait_for_hook) = tokio::sync::oneshot::channel();
@@ -2801,7 +2839,7 @@ async fn try_run_sampling_request(
         let cancellation_token = cancellation_token.clone();
         async move |event| {
             let _ = post_request.send(event);
-            if defer_tool_dispatch {
+            if wait_for_post_hook {
                 // Interrupt the wait, not the session-owned hook or final token accounting.
                 let _ = wait_for_hook.or_cancel(&cancellation_token).await;
             }
@@ -2898,7 +2936,6 @@ async fn try_run_sampling_request(
         return Err(CodexErr::TurnAborted);
     }
     let mut in_flight: FuturesOrdered<InFlightFuture<'static>> = FuturesOrdered::new();
-    let mut needs_follow_up = false;
     let mut retained_final = false;
     let mut last_agent_message: Option<String> = None;
     let mut started_items = StartedItems::new(human_input);
@@ -2971,7 +3008,7 @@ async fn try_run_sampling_request(
         let event = match event {
             Ok(Ok(event)) => event,
             Ok(Err(_)) => {
-                needs_follow_up = true;
+                cause.required = SamplingContinuation::Independent;
                 if stream.interrupt.is_none() {
                     drain.stop_mapper(&stream);
                 } else if step_context.settings.model_info.use_responses_lite {
@@ -2999,7 +3036,7 @@ async fn try_run_sampling_request(
         let event = match event {
             Some(MappedResponseEvent::WebsocketClosed(_)) if drain == ResponseDrain::Lite => {
                 break Ok(SamplingRequestResult {
-                    continuation: SamplingContinuation::Independent,
+                    continuation: cause.cutoff(sampling_input.backoff_signal().is_cancelled()),
                     last_agent_message,
                 });
             }
@@ -3035,10 +3072,12 @@ async fn try_run_sampling_request(
             )
         {
             // This payload was already mapped but will not reach StartedItems.
-            needs_follow_up |= matches!(
+            if matches!(
                 event,
                 ResponseEvent::OutputItemAdded(_) | ResponseEvent::OutputItemDone(_)
-            );
+            ) {
+                cause.required = SamplingContinuation::Independent;
+            }
             continue;
         }
 
@@ -3095,20 +3134,20 @@ async fn try_run_sampling_request(
                     )
                     .await;
                 }
-                let cancel_for_mailbox = *draining_for_mailbox;
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
                     turn_store: Arc::clone(&turn_context.extension_data),
                     tool_runtime: tool_runtime.clone(),
-                    defer_tool_dispatch: defer_tool_dispatch || cancel_for_mailbox,
+                    tool_dispatch: if cause.draining_for_mailbox {
+                        ToolDispatch::AbortForMailbox
+                    } else if wait_for_post_hook {
+                        ToolDispatch::AfterPostRequestHook
+                    } else {
+                        ToolDispatch::Immediate
+                    },
                     cancellation_token: cancellation_token.child_token(),
                 };
-                if cancel_for_mailbox {
-                    // Retain buffered calls in history, but use the existing pre-dispatch
-                    // cancellation path so they cannot run ahead of the queued mail.
-                    ctx.cancellation_token.cancel();
-                }
 
                 let preempt_for_mailbox_mail = match &item {
                     ResponseItem::Message { role, phase, .. } => {
@@ -3152,11 +3191,13 @@ async fn try_run_sampling_request(
                     last_agent_message = Some(agent_message);
                 }
                 retained_final |= output_result.retained_final;
-                needs_follow_up |= output_result.needs_follow_up;
+                if output_result.needs_follow_up {
+                    cause.required = SamplingContinuation::Independent;
+                }
                 // Hosts can keep the current response intact and deliver mail before the next
                 // model request instead of cutting off its remaining tool calls.
                 if preempt_for_mailbox_mail
-                    && !*draining_for_mailbox
+                    && !cause.draining_for_mailbox
                     && !human_input.is_cancelled()
                     && !turn_context
                         .config
@@ -3175,19 +3216,14 @@ async fn try_run_sampling_request(
                         conversation.id = %sess.thread_id,
                         turn.id = %turn_context.sub_id,
                     );
+                    cause.begin_mailbox_drain();
                     if step_context.settings.model_info.use_responses_lite
                         && drain.request_lite(&mut stream)
                     {
-                        // Merge-safety anchor: a retained final can defer mail during the drain. Let run_turn check the queue separately from model-required follow-up.
-                        *draining_for_mailbox = true;
                         continue;
                     }
                     break Ok(SamplingRequestResult {
-                        continuation: if needs_follow_up {
-                            SamplingContinuation::Independent
-                        } else {
-                            SamplingContinuation::MailboxCutoff
-                        },
+                        continuation: cause.required,
                         last_agent_message,
                     });
                 }
@@ -3202,7 +3238,7 @@ async fn try_run_sampling_request(
                 if !started.prepare_streaming(
                     &item,
                     &tool_runtime,
-                    *draining_for_mailbox,
+                    cause.draining_for_mailbox,
                     defer_streamed_turn_items_for_contributors,
                 ) {
                     continue;
@@ -3338,17 +3374,17 @@ async fn try_run_sampling_request(
                 }
                 // Merge-safety anchor: requesting a drain does not supersede an
                 // admitted final. Conditional input still has to survive its hook.
-                needs_follow_up |= end_turn == Some(false)
-                    || (human_input.is_cancelled()
-                        && (interrupted
-                            || started_items.discarded_suffix()
-                            || (drain != ResponseDrain::Open && !retained_final)));
+                let human_cutoff = human_input.is_cancelled()
+                    && (interrupted
+                        || started_items.discarded_suffix()
+                        || (drain != ResponseDrain::Open && !retained_final));
+                // The mapper also sets end_turn=false for an interrupted terminal.
+                let mailbox_interruption = interrupted && cause.draining_for_mailbox;
+                if human_cutoff || (end_turn == Some(false) && !mailbox_interruption) {
+                    cause.required = SamplingContinuation::Independent;
+                }
                 break Ok(SamplingRequestResult {
-                    continuation: if needs_follow_up {
-                        SamplingContinuation::Independent
-                    } else {
-                        SamplingContinuation::InspectPending
-                    },
+                    continuation: cause.completed(interrupted, retained_final),
                     last_agent_message,
                 });
             }

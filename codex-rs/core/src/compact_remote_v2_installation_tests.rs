@@ -453,7 +453,8 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
     let prepared_handoff =
         prepare_pre_compact_handoff(&sess, &step, &mut CompactionProgress::new(), &cancellation)
             .await
-            .expect("no-live preparation stays boundary-only");
+            .expect("no-live preparation stays boundary-only")
+            .handoff;
     let new_user: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "message", "role": "user",
         "content": [{"type": "input_text", "text": "newly admitted after preparation"}]
@@ -519,6 +520,7 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
     let next_handoff =
         prepare_pre_compact_handoff(&sess, &step, &mut CompactionProgress::new(), &cancellation)
             .await
-            .expect("capture source after rejection");
+            .expect("capture source after rejection")
+            .handoff;
     assert_eq!(next_handoff.undispatched_input_id(), None);
 }

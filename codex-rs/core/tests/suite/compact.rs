@@ -2375,6 +2375,10 @@ async fn interrupt_during_pre_turn_foreground_compaction_preserves_prompt(
     Ok(())
 }
 
+// Merge-safety anchor: local and V2 foreground summaries share the handoff capture, not the later live goal history.
+#[path = "compact_foreground_goal.rs"]
+mod foreground_goal;
+
 // Merge-safety anchor: a completed answer survives refusal of a later local or V2 compaction request under refreshed requirements.
 #[test_case(RemoteCompactionSupport::Unsupported; "local")]
 #[test_case(RemoteCompactionSupport::V2; "remote_v2")]

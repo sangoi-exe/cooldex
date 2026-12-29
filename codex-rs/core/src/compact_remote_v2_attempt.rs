@@ -23,7 +23,6 @@ use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_history::CodexHarnessMetadata;
-use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
@@ -47,7 +46,8 @@ pub(super) enum RemoteCompactV2AttemptInput<'a> {
     Foreground(
         &'a mut ModelClientSession,
         &'a mut CompactionProgress,
-        Option<&'a ResponseItemId>,
+        &'a ContextManager,
+        &'a BaseInstructions,
     ),
     Background(BackgroundCompactionInput),
 }
@@ -89,14 +89,12 @@ pub(super) async fn run_remote_compact_v2_attempt(
         RemoteCompactV2AttemptInput::Foreground(
             client_session,
             progress,
-            undispatched_input_id,
+            frozen_history,
+            captured_base,
         ) => {
             let model_info = turn_context.model_info();
-            // Merge-safety anchor: exclude unsent media before even a text-only previous model trims or normalizes the prompt.
-            let mut history = sess
-                .clone_history()
-                .await
-                .into_compaction_prefix(undispatched_input_id)?;
+            // Merge-safety anchor: each model trims its own copy of the same pre-handoff prefix.
+            let mut history = frozen_history.clone();
             let tools_in_history = step_context.settings.model_info.use_responses_lite
                 && history
                     .raw_items()
@@ -107,7 +105,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                     provenance: None,
                 }
             } else {
-                sess.get_prompt_base_instructions().await
+                captured_base.clone()
             };
             let (rewritten_outputs, estimated_deleted_tokens) =
                 trim_function_call_history_to_fit_context_window(

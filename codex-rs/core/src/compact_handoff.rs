@@ -9,6 +9,7 @@ use crate::client_common::ResponseEvent;
 use crate::compact::CompactionProgress;
 use crate::compact::validate_compaction_request;
 use crate::context::BaseInstructionsFragment;
+use crate::context_manager::ContextManager;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -100,7 +101,7 @@ impl PreCompactHandoffInputSnapshot {
 pub(crate) struct PreCompactHandoffSource {
     undispatched: Option<UndispatchedBoundary>,
     input: Vec<ResponseItem>,
-    base_instructions: BaseInstructions,
+    pub(crate) base_instructions: BaseInstructions,
     settings: PreCompactHandoffSettings,
 }
 
@@ -126,7 +127,7 @@ impl PreCompactHandoffSource {
         &self,
         sess: &Session,
     ) -> CodexResult<Option<Vec<ResponseItemId>>> {
-        let current = sess
+        let (current, _) = sess
             .snapshot_pre_compact_handoff_input(&self.settings)
             .await?;
         if self.undispatched != current.undispatched
@@ -259,29 +260,40 @@ impl PreparedPreCompactHandoff {
     }
 }
 
+/// The raw source and handoff belong to the same capture. Only the handoff goes to installation.
+#[derive(Debug)]
+pub(crate) struct PreparedCompactionInput {
+    pub(crate) history: ContextManager,
+    pub(crate) handoff: PreparedPreCompactHandoff,
+}
+
 /// Prepares one tool-free handoff without publishing its text before installation.
 pub(crate) async fn prepare_pre_compact_handoff(
     sess: &Session,
     step_context: &StepContext,
     progress: &mut CompactionProgress,
     cancellation_token: &CancellationToken,
-) -> CodexResult<PreparedPreCompactHandoff> {
+) -> CodexResult<PreparedCompactionInput> {
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
     let settings = PreCompactHandoffSettings::from_step_context(step_context);
-    let snapshot = sess.snapshot_pre_compact_handoff_input(&settings).await?;
-    let source = PreCompactHandoffSource::from_snapshot(snapshot, settings);
+    let (snapshot, history) = sess.snapshot_pre_compact_handoff_input(&settings).await?;
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    if sess.live_thread().is_none() {
-        return Ok(PreparedPreCompactHandoff {
-            source,
+    let mut prepared = PreparedCompactionInput {
+        history,
+        handoff: PreparedPreCompactHandoff {
+            source: PreCompactHandoffSource::from_snapshot(snapshot, settings),
             outcome: PreCompactHandoffOutcome::NotAttempted,
-        });
+        },
+    };
+    if sess.live_thread().is_none() {
+        return Ok(prepared);
     }
 
+    let source = prepared.handoff.source();
     let prompt = source.synthesis_prompt()?;
     let responses_metadata = sess
         .responses_metadata(step_context, CodexResponsesRequestKind::PreCompactHandoff)
@@ -293,10 +305,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
     };
     if let Err(error) = admission {
         warn!(%error, "pre-compaction handoff synthesis refused; continuing with boundary-only recovery");
-        return Ok(PreparedPreCompactHandoff {
-            source,
-            outcome: PreCompactHandoffOutcome::NotAttempted,
-        });
+        return Ok(prepared);
     }
     if cancellation_token.is_cancelled() {
         return Err(CodexErr::TurnAborted);
@@ -310,7 +319,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
         .await;
     let outcome = match synthesize_pre_compact_handoff(
         sess,
-        &source,
+        source,
         &prompt,
         &step_context.session_telemetry,
         &responses_metadata,
@@ -328,7 +337,8 @@ pub(crate) async fn prepare_pre_compact_handoff(
             "pre-compaction handoff synthesis unavailable; continuing with boundary-only recovery"
         );
     }
-    Ok(PreparedPreCompactHandoff { source, outcome })
+    prepared.handoff.outcome = outcome;
+    Ok(prepared)
 }
 
 async fn synthesize_pre_compact_handoff(

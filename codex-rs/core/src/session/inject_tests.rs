@@ -68,6 +68,7 @@ async fn harness_authored_configuration_updates_preserve_metadata_and_resume() {
     assert_eq!(reconstructed.history, recorded);
 }
 
+// Merge-safety anchor: archived summary output must not change the captured source checked at installation.
 #[tokio::test]
 async fn compaction_original_observations_preserve_prepared_handoff_source() {
     let (session, turn_context, rx_event) = make_session_and_context_with_rx().await;
@@ -97,7 +98,8 @@ async fn compaction_original_observations_preserve_prepared_handoff_source() {
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .expect("capture admitted source"),
+            .expect("capture admitted source")
+            .0,
         settings,
     );
     let originals = vec![

@@ -122,7 +122,8 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .expect("snapshot"),
+            .expect("snapshot")
+            .0,
         settings,
     );
 
@@ -579,7 +580,8 @@ async fn overlapping_execs_and_answer_share_the_cut_through_installation_and_rep
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         settings.clone(),
     );
     assert_eq!(source.synthesis_prompt().unwrap().input.len(), 1);
@@ -605,7 +607,7 @@ async fn overlapping_execs_and_answer_share_the_cut_through_installation_and_rep
         .await
         .unwrap();
     let expected = original.raw_items().cloned().collect::<Vec<_>>();
-    let installed = session
+    let (installed, _) = session
         .snapshot_pre_compact_handoff_input(&settings)
         .await
         .unwrap();
@@ -641,7 +643,8 @@ async fn handoff_validates_changes_to_excluded_unsent_input() {
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
         settings,
     );
     assert_eq!(
@@ -680,7 +683,8 @@ async fn synthesis_prompt_is_tool_free_without_output_token_limit_and_uses_froze
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .expect("snapshot"),
+            .expect("snapshot")
+            .0,
         settings.clone(),
     );
     let prompt = source.synthesis_prompt().expect("synthesis prompt");
@@ -953,7 +957,8 @@ async fn no_live_thread_prepares_without_inference_or_history_occupancy_change()
         &CancellationToken::new(),
     )
     .await
-    .expect("persistence-disabled session must retain upstream behavior");
+    .expect("persistence-disabled session must retain upstream behavior")
+    .handoff;
 
     assert_eq!(prepared.handoff_text(), None);
     assert_eq!(
@@ -990,7 +995,8 @@ async fn stale_prepared_source_rejects_installation_before_replacement() {
         session
             .snapshot_pre_compact_handoff_input(&settings)
             .await
-            .expect("snapshot prepared source"),
+            .expect("snapshot prepared source")
+            .0,
         settings,
     );
     let prepared = PreparedPreCompactHandoff {
