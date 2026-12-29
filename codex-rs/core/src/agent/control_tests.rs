@@ -5600,6 +5600,25 @@ async fn fork_rolls_back_across_markerless_checkpoint(mail: RollbackMail) {
     );
     let identified = |mut item: ResponseItem| {
         item.set_id(Some(ResponseItemId::new("msg")));
+        // Compare the complete normalized messages, including their original content kinds.
+        let ResponseItem::Message {
+            role,
+            internal_chat_message_metadata_passthrough,
+            ..
+        } = &mut item
+        else {
+            unreachable!()
+        };
+        let kind = if role == "user" {
+            "user.text"
+        } else {
+            "unknown"
+        };
+        *internal_chat_message_metadata_passthrough =
+            Some(InternalChatMessageMetadataPassthrough {
+                content_item_kinds: Some(vec![ContentItemKind(kind.to_string())]),
+                ..Default::default()
+            });
         item
     };
     let first = identified(user_message("first direction"));
