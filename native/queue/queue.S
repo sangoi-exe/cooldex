@@ -9,11 +9,7 @@
 .equ QUEUED,   4
 .equ PENDING,  5
 .equ ELECTED,  6
-.equ UNCERTAIN,7
-// These rows were waiting when Esc resolved. If all retries get receipts before
-// the first release, restore these edits, not messages that arrived afterwards.
-.equ GUARDED_REJECTION, 8
-.equ GUARDED_QUEUE,     9
+.equ ENDED,    7
 
 .text
 .globl cooldex_queue_step
@@ -100,6 +96,7 @@ cooldex_queue_step:
     mov [r10 + ROW_PHASE], rax
     mov [r10 + ROW_ID], rcx
     mov qword ptr [r10 + ROW_ATTEMPT], 0
+    movdqu [r10 + ROW_COHORT], xmm0
     mov rcx, [rsi + EVENT_DETAIL]
     mov [r10 + ROW_SOURCE], rcx
     cmp eax, QUEUED
@@ -142,6 +139,8 @@ cooldex_queue_step:
     je .Linterrupt
     cmp qword ptr [r11 + ROW_PHASE], PENDING
     jne .Lelect_next
+    cmp qword ptr [r11 + ROW_UNCERTAIN], 0
+    jne .Lelect_next
     mov qword ptr [r11 + ROW_PHASE], ELECTED
 .Lelect_next:
     add r11, ROW_SIZE
@@ -166,19 +165,19 @@ cooldex_queue_step:
 .Lfound:
     cmp rax, Q_RECEIPT
     je .Lremove
-    cmp qword ptr [r11 + ROW_PHASE], PENDING
-    je .Ldecision
-    cmp qword ptr [r11 + ROW_PHASE], ELECTED
-    jne .Lok
-.Ldecision:
     cmp rax, Q_REJECT
     je .Lrejected
-    mov qword ptr [r11 + ROW_PHASE], UNCERTAIN
+    // Uncertainty blocks delivery without deciding which interruption owns the edit.
+    mov qword ptr [r11 + ROW_UNCERTAIN], 1
     jmp .Lok
 .Lrejected:
-    mov qword ptr [r11 + ROW_PHASE], REJECTED
     mov qword ptr [r11 + ROW_ATTEMPT], 0
-    jmp .Lok
+    mov qword ptr [r11 + ROW_UNCERTAIN], 0
+    cmp qword ptr [r11 + ROW_PHASE], RESTORE
+    je .Lok
+    mov qword ptr [r11 + ROW_PHASE], REJECTED
+    mov rcx, [r11 + ROW_COHORT]
+    jmp .Lcheck_retries
 
 .Lterminal:
     test rcx, rcx
@@ -197,16 +196,18 @@ cooldex_queue_step:
     cmp rax, PENDING
     je .Lmanual
     cmp rax, QUEUED
-    je .Lguard_queue
+    je .Lguard
     cmp rax, REJECTED
     jne .Linterrupted_next
-    mov qword ptr [r11 + ROW_PHASE], GUARDED_REJECTION
-    jmp .Linterrupted_next
-.Lguard_queue:
-    mov qword ptr [r11 + ROW_PHASE], GUARDED_QUEUE
-    jmp .Linterrupted_next
+.Lguard:
+    // A deliberate start can leave more than one interrupted turn waiting.
+    cmp qword ptr [r11 + ROW_COHORT], 0
+    jne .Linterrupted_next
+    jmp .Lbind
 .Lretry:
     mov qword ptr [r11 + ROW_PHASE], RETRY
+.Lbind:
+    mov [r11 + ROW_COHORT], rcx
     jmp .Linterrupted_next
 .Lmanual:
     mov qword ptr [r11 + ROW_PHASE], RESTORE
@@ -215,7 +216,7 @@ cooldex_queue_step:
     jmp .Linterrupted
 
 // Normal completion wins an interrupt race. It is not evidence that a steer
-// was or wasn't delivered. An exact receipt can still settle it.
+// was or wasn't delivered. A later receipt or refusal can still settle it.
 .Lnormal:
     cmp r11, r10
     je .Lok
@@ -225,7 +226,8 @@ cooldex_queue_step:
     cmp rax, ELECTED
     jne .Lnormal_next
 .Lwait_for_receipt:
-    mov qword ptr [r11 + ROW_PHASE], UNCERTAIN
+    mov qword ptr [r11 + ROW_PHASE], ENDED
+    mov qword ptr [r11 + ROW_UNCERTAIN], 1
 .Lnormal_next:
     add r11, ROW_SIZE
     jmp .Lnormal
@@ -240,8 +242,8 @@ cooldex_queue_step:
 .Lchoose:
     cmp r11, r10
     je .Lchosen
-    cmp qword ptr [r11 + ROW_PHASE], UNCERTAIN
-    je .Lok
+    cmp qword ptr [r11 + ROW_UNCERTAIN], 0
+    jne .Lok
     cmp [r11 + ROW_PHASE], rax
     jae .Lchoose_next
     mov rcx, r11
@@ -262,6 +264,7 @@ cooldex_queue_step:
 // the phase and event, not message text, determine which effect follows.
 .Lremove:
     mov rax, [r11 + ROW_PHASE]
+    mov rcx, [r11 + ROW_COHORT]
     dec qword ptr [r8 + THREAD_COUNT]
     sub r10, ROW_SIZE
 .Lshift:
@@ -269,8 +272,10 @@ cooldex_queue_step:
     je .Lremoved
     movdqu xmm0, [r11 + ROW_SIZE]
     movdqu xmm1, [r11 + ROW_SIZE + 16]
+    movdqu xmm2, [r11 + ROW_SIZE + 32]
     movdqu [r11], xmm0
     movdqu [r11 + 16], xmm1
+    movdqu [r11 + 32], xmm2
     add r11, ROW_SIZE
     jmp .Lshift
 .Lremoved:
@@ -279,12 +284,19 @@ cooldex_queue_step:
     cmp rax, RETRY
     jne .Lok
 .Lcheck_retries:
+    // RCX is the interrupted turn. Zero means its first retry already started,
+    // or this occurrence never belonged to an interruption.
+    test rcx, rcx
+    jz .Lok
     mov r11, r9
 .Lcheck_next:
     cmp r11, r10
     je .Lrestore_waiters
+    cmp [r11 + ROW_COHORT], rcx
+    jne .Lcheck_skip
     cmp qword ptr [r11 + ROW_PHASE], RETRY
     je .Lok
+.Lcheck_skip:
     add r11, ROW_SIZE
     jmp .Lcheck_next
 .Lrestore_waiters:
@@ -292,9 +304,10 @@ cooldex_queue_step:
 .Lrestore_next:
     cmp r11, r10
     je .Lok
-    cmp qword ptr [r11 + ROW_PHASE], GUARDED_REJECTION
-    jb .Lskip_restore
+    cmp [r11 + ROW_COHORT], rcx
+    jne .Lskip_restore
     mov qword ptr [r11 + ROW_PHASE], RESTORE
+    mov qword ptr [r11 + ROW_COHORT], 0
 .Lskip_restore:
     add r11, ROW_SIZE
     jmp .Lrestore_next
@@ -306,13 +319,15 @@ cooldex_queue_step:
     jne .Lstart
     // The first actual retry ends protection of its older follow-ups. A late
     // receipt for a different occurrence cannot retroactively cancel this start.
+    test rcx, rcx
+    jz .Lstart
     mov r11, r9
 .Lunprotect:
     cmp r11, r10
     je .Lstart
-    cmp qword ptr [r11 + ROW_PHASE], GUARDED_REJECTION
-    jb .Lunprotect_next
-    sub qword ptr [r11 + ROW_PHASE], GUARDED_REJECTION - REJECTED
+    cmp [r11 + ROW_COHORT], rcx
+    jne .Lunprotect_next
+    mov qword ptr [r11 + ROW_COHORT], 0
 .Lunprotect_next:
     add r11, ROW_SIZE
     jmp .Lunprotect

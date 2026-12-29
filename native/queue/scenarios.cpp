@@ -214,6 +214,108 @@ void capacity() {
     }
     t.step({Q_POLL, 1});
 }
+
+void cohort() {
+    // B belongs to the earlier interruption. Its survival cannot authorize Q.
+    for (bool late : {true, false}) {
+        Trace t{{"open", "A", "B", "Q", "S"}};
+        t.begin();
+        t.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
+        t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 3, 3});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+        t.step({Q_INTERRUPTED, 1, 10});
+        t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
+        t.step({Q_STARTED, 1, 4, 11});
+        t.step({Q_TAB, 1, 4});
+        t.step({Q_ENTER, 1, 5}, {Q_STEER, 11, 5, 5});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 11});
+        if (!late) {
+            t.step({Q_RECEIPT, 1, 5});
+        }
+        t.step({Q_INTERRUPTED, 1, 11});
+        if (late) {
+            t.step({Q_RECEIPT, 1, 5});
+        }
+        t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 4});
+        t.step({Q_POLL, 1}, {Q_START, 0, 6, 3});
+        t.step({Q_STARTED, 1, 6, 12});
+        t.step({Q_COMPLETED, 1, 12});
+        t.step({Q_POLL, 1});
+    }
+
+    // A deliberate start leaves both groups waiting for their first retry.
+    Trace t{{"open", "Q1", "A", "explicit", "Q2", "S"}};
+    t.begin();
+    t.step({Q_TAB, 1, 2});
+    t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+    t.step({Q_INTERRUPTED, 1, 10});
+    t.step({Q_ENTER, 1, 4}, {Q_START, 0, 3, 4});
+    t.step({Q_STARTED, 1, 3, 11});
+    t.step({Q_TAB, 1, 5});
+    t.step({Q_ENTER, 1, 6}, {Q_STEER, 11, 4, 6});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 11});
+    t.step({Q_INTERRUPTED, 1, 11});
+    t.step({Q_POLL, 1}, {Q_START, 0, 5, 3});
+    t.step({Q_STARTED, 1, 5, 12});
+    t.step({Q_RECEIPT, 1, 4});
+    t.step({Q_COMPLETED, 1, 12});
+    t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 5});
+    t.step({Q_POLL, 1}, {Q_START, 0, 6, 2});
+}
+
+void uncertain() {
+    for (bool late : {true, false}) {
+        for (bool rejected : {false, true}) {
+            Trace t{{"open", "Q", "S", "later"}};
+            t.begin();
+            t.step({Q_TAB, 1, 2});
+            t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
+            t.step({Q_ESC, 1}, {Q_INTERRUPT, 10});
+            if (!late) {
+                t.step({Q_UNCERTAIN, 1, 2});
+            }
+            t.step({Q_INTERRUPTED, 1, 10});
+            if (late) {
+                t.step({Q_UNCERTAIN, 1, 2});
+            }
+            t.step({Q_POLL, 1});
+            t.step({Q_RECEIPT, 1, 99});
+            t.step({Q_POLL, 1});
+            const Word settlement = rejected ? Q_REJECT : Q_RECEIPT;
+            t.step({settlement, 1, 2});
+            t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+            if (rejected) {
+                t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 3});
+            }
+            t.step({Q_POLL, 1});
+            t.step({Q_TAB, 1, 4});
+            t.step({Q_POLL, 1}, {Q_START, 0, 3, 4});
+        }
+    }
+}
+
+void refusal() {
+    for (bool late : {true, false}) {
+        Trace t{{"open", "Q", "S"}};
+        t.begin();
+        t.step({Q_TAB, 1, 2});
+        t.step({Q_ENTER, 1, 3}, {Q_STEER, 10, 2, 3});
+        if (!late) {
+            t.step({Q_REJECT, 1, 2});
+        }
+        t.step({Q_COMPLETED, 1, 10});
+        if (late) {
+            t.step({Q_REJECT, 1, 2});
+        }
+        t.step({Q_UNCERTAIN, 1, 2});
+        t.step({Q_POLL, 1}, {Q_START, 0, 3, 3});
+        t.step({Q_STARTED, 1, 3, 11});
+        t.step({Q_RECEIPT, 1, 2});
+        t.step({Q_COMPLETED, 1, 11});
+        t.step({Q_POLL, 1}, {Q_START, 0, 4, 2});
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -221,7 +323,8 @@ int main(int argc, char** argv) {
         std::string_view name;
         void (*run)();
     } scenarios[] = {{"dispatch", dispatch}, {"receipt", receipt}, {"navigation", navigation},
-                     {"election", election}, {"capacity", capacity}};
+                     {"election", election}, {"capacity", capacity}, {"cohort", cohort},
+                     {"uncertain", uncertain}, {"refusal", refusal}};
     for (const auto& scenario : scenarios) {
         if (argc == 1 || (argc == 2 && scenario.name == argv[1])) {
             std::cout << "== " << scenario.name << " ==\n";
@@ -232,7 +335,7 @@ int main(int argc, char** argv) {
         }
     }
     if (argc != 1) {
-        std::cerr << "Expected one of: dispatch receipt navigation election capacity\n";
+        std::cerr << "Expected one of: dispatch receipt navigation election capacity cohort uncertain refusal\n";
         return EXIT_FAILURE;
     }
 }

@@ -15,6 +15,6 @@ set_target_properties(queue_scenarios PROPERTIES CXX_EXTENSIONS OFF)
 target_compile_options(queue_scenarios PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 enable_testing()
-foreach(scenario IN ITEMS dispatch receipt navigation election capacity)
+foreach(scenario IN ITEMS dispatch receipt navigation election capacity cohort uncertain refusal)
     add_test(NAME "${scenario}" COMMAND queue_scenarios "${scenario}")
 endforeach()

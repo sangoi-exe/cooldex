@@ -41,7 +41,9 @@
 #define ROW_ATTEMPT 8
 #define ROW_SOURCE 16
 #define ROW_PHASE 24
-#define ROW_SIZE 32
+#define ROW_COHORT 32
+#define ROW_UNCERTAIN 40
+#define ROW_SIZE 48
 #define THREAD_SIZE (THREAD_ROWS + QUEUE_ROWS * ROW_SIZE)
 
 #define EVENT_KIND 0
@@ -63,7 +65,7 @@ namespace cooldex {
 using Word = std::uint64_t;
 
 struct Row {
-    Word id, attempt, source, phase;
+    Word id, attempt, source, phase, cohort, uncertain;
 };
 struct Thread {
     Word running, starting, count;
@@ -94,7 +96,8 @@ static_assert(sizeof(Thread) == THREAD_SIZE && offsetof(Thread, rows) == THREAD_
               && offsetof(Thread, running) == THREAD_RUNNING && offsetof(Thread, starting) == THREAD_START
               && offsetof(Thread, count) == THREAD_COUNT);
 static_assert(sizeof(Row) == ROW_SIZE && offsetof(Row, id) == ROW_ID && offsetof(Row, attempt) == ROW_ATTEMPT
-              && offsetof(Row, source) == ROW_SOURCE && offsetof(Row, phase) == ROW_PHASE);
+              && offsetof(Row, source) == ROW_SOURCE && offsetof(Row, phase) == ROW_PHASE
+              && offsetof(Row, cohort) == ROW_COHORT && offsetof(Row, uncertain) == ROW_UNCERTAIN);
 static_assert(offsetof(Event, kind) == EVENT_KIND && offsetof(Event, thread) == EVENT_THREAD
               && offsetof(Event, value) == EVENT_VALUE && offsetof(Event, detail) == EVENT_DETAIL);
 static_assert(offsetof(Effect, kind) == EFFECT_KIND && offsetof(Effect, thread) == EFFECT_THREAD
