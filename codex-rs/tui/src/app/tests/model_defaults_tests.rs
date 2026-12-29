@@ -169,7 +169,7 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
             backend_id: server.backend_id(),
             thread_id: ThreadId::new(),
             path: None,
-            cwd: Some(app.config.cwd.to_path_buf()),
+            cwd: None,
         };
         let missing_id = missing.thread_id.to_string();
         Box::pin(app.apply_resume_picker_selection(

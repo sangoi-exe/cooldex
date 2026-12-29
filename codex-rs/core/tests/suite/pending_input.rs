@@ -2251,18 +2251,15 @@ async fn buffered_sse_final(tail: CallTail) -> anyhow::Result<()> {
     let mut original = vec![ev_response_created("original"), answer];
     tail.append(&mut original);
     original.push(ev_completed("original"));
-    responses::mount_sse_sequence(
-        &server,
-        vec![
-            responses::sse(original),
-            responses::sse(vec![
-                ev_response_created("next"),
-                ev_message_item_done("recovery", "recovered"),
-                ev_completed("next"),
-            ]),
-        ],
-    )
-    .await;
+    let mut bodies = vec![responses::sse(original)];
+    if tail.discarded_work() {
+        bodies.push(responses::sse(vec![
+            ev_response_created("next"),
+            ev_message_item_done("recovery", "recovered"),
+            ev_completed("next"),
+        ]));
+    }
+    responses::mount_sse_sequence(&server, bodies).await;
     let gate = Arc::new(BufferedFinal::default());
     let mut extensions =
         codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
