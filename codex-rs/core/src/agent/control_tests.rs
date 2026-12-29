@@ -5565,6 +5565,174 @@ async fn fork_rebases_first_live_mail_only_when_filtered() {
     check_forked_recovery(ForkRecoveryCase::FirstMail).await;
 }
 
+async fn stored_fork_source(parent: &CodexThread) -> serde_json::Value {
+    parent.ensure_rollout_materialized().await;
+    parent.flush_rollout().await.unwrap();
+    let (items, _, _) = codex_rollout::RolloutRecorder::load_rollout_items(
+        &parent.rollout_path().expect("parent rollout"),
+    )
+    .await
+    .expect("read parent rollout");
+    serde_json::to_value(items).unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum RollbackMail {
+    AfterReplacement,
+    InReplacement,
+    CommunicationRecord,
+}
+
+// Merge-safety anchor: filtered forks must roll back the original occurrences, not earlier turns in the sanitized checkpoint.
+#[test_case::test_case(RollbackMail::AfterReplacement; "mail after replacement")]
+#[test_case::test_case(RollbackMail::InReplacement; "mail inside replacement")]
+#[test_case::test_case(RollbackMail::CommunicationRecord; "communication record with preserved prefix")]
+#[tokio::test]
+async fn fork_rolls_back_across_markerless_checkpoint(mail: RollbackMail) {
+    let harness = AgentControlHarness::new().await;
+    let (parent_id, parent) = harness.start_thread().await;
+    let communication = InterAgentCommunication::new(
+        AgentPath::root(),
+        AgentPath::root().join("worker").unwrap(),
+        Vec::new(),
+        "discarded mail".into(),
+        /*trigger_turn*/ true,
+    );
+    let identified = |mut item: ResponseItem| {
+        item.set_id(Some(ResponseItemId::new("msg")));
+        item
+    };
+    let first = identified(user_message("first direction"));
+    let answer = identified(assistant_message(
+        "prior answer",
+        Some(MessagePhase::FinalAnswer),
+    ));
+    let second = identified(user_message("discarded direction"));
+    let third = identified(user_message("new direction"));
+    let mut replacement = vec![first.clone(), answer.clone()];
+    if matches!(mail, RollbackMail::InReplacement) {
+        replacement.push(communication.to_model_input_item());
+        replacement.push(assistant_message(
+            "discarded answer",
+            Some(MessagePhase::FinalAnswer),
+        ));
+    }
+    replacement.push(second.clone());
+    let predecessor = uuid::Uuid::now_v7().to_string();
+    let window_id = uuid::Uuid::now_v7().to_string();
+    let mut records = vec![RolloutItem::Compacted(Box::new(CompactedItem {
+        message: String::new(),
+        replacement_history: Some(replacement.into_iter().map(Into::into).collect()),
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: Some(1),
+        first_window_id: Some(predecessor.clone()),
+        previous_window_id: Some(predecessor),
+        window_id: Some(window_id.clone()),
+        post_compact_recovery: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    }))];
+    match mail {
+        RollbackMail::AfterReplacement => {
+            records.push(rollout_response_item(communication.to_model_input_item()))
+        }
+        RollbackMail::CommunicationRecord => {
+            records.push(RolloutItem::InterAgentCommunication(communication))
+        }
+        RollbackMail::InReplacement => {}
+    }
+    records.extend([
+        rollout_response_item(ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
+            id: None,
+            role: "developer".into(),
+            content: vec![ContentItem::InputText {
+                text: "discarded context".into(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(
+            codex_protocol::protocol::ThreadRolledBackEvent { num_turns: 2 },
+        )),
+        rollout_response_item(third.clone()),
+        rollout_response_item(spawn_agent_call("fork")),
+    ]);
+    let _ = parent
+        .session
+        .persist_rollout_items(&records)
+        .await
+        .expect("persist parent history");
+    let original = stored_fork_source(&parent).await;
+    let source = thread_spawn_source(
+        parent_id,
+        &parent.session_source,
+        1,
+        None,
+        Some("worker".into()),
+    )
+    .unwrap();
+    let mut config = harness.config.clone();
+    config.features.enable(Feature::TokenBudget).unwrap();
+    config.token_budget = Some(crate::config::TokenBudgetConfig::default());
+    config.multi_agent_v2.preserve_fork_prefix = matches!(mail, RollbackMail::CommunicationRecord);
+    let prepared = crate::agent::history::prepare_forked_history(
+        &harness.control.runtime.upgrade().unwrap(),
+        &source,
+        &SpawnAgentOptions {
+            fork_parent_spawn_call_id: Some("fork".into()),
+            fork_mode: Some(SpawnAgentForkMode::FullHistory),
+            ..Default::default()
+        },
+        &config,
+        MultiAgentVersion::V2,
+    )
+    .await
+    .expect("prepare filtered fork");
+    let items = prepared.initial_history.get_rollout_items();
+    assert!(items.iter().any(|item| matches!(item, RolloutItem::Compacted(checkpoint) if checkpoint.window_id.as_ref() == Some(&window_id) && checkpoint.post_compact_recovery.is_none())));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        RolloutItem::PostCompactRecoveryApplied(_) | RolloutItem::InterAgentCommunication(_)
+    )));
+    let child = harness
+        .manager
+        .start_thread(StartThreadOptions {
+            session_source: Some(source),
+            initial_history: prepared.initial_history,
+            ..StartThreadOptions::new(config)
+        })
+        .await
+        .expect("start child from markerless checkpoint")
+        .thread;
+    let input = crate::session::rollout_reconstruction::project_forked_recovery_for_test(
+        &child.session,
+        &window_id,
+    )
+    .await;
+    assert_eq!(
+        input
+            .iter()
+            .filter(|item| [first.id(), answer.id(), second.id(), third.id()].contains(&item.id()))
+            .collect::<Vec<_>>(),
+        vec![&first, &answer, &third]
+    );
+    assert!(
+        !input
+            .iter()
+            .any(|item| matches!(item, ResponseItem::AgentMessage { .. }))
+    );
+    assert!(!history_contains_text(&input, "discarded"));
+    assert!(!history_contains_text(&input, "<post_compact_recovery>"));
+    child.shutdown_and_wait().await.unwrap();
+    assert_eq!(stored_fork_source(&parent).await, original);
+    parent.shutdown_and_wait().await.unwrap();
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ForkRecoveryCase {
     FirstMail,
@@ -5583,6 +5751,8 @@ enum ForkRecoveryCase {
     UnsupportedApplied,
     MailRollbackPending,
     MailRollbackApplied,
+    StructuredRollbackPending,
+    StructuredRollbackApplied,
 }
 
 #[test_case::test_case(ForkRecoveryCase::TerminalMail; "terminal mail with surviving live input")]
@@ -5600,6 +5770,8 @@ enum ForkRecoveryCase {
 #[test_case::test_case(ForkRecoveryCase::UnsupportedApplied; "unsupported projected proof without note")]
 #[test_case::test_case(ForkRecoveryCase::MailRollbackPending; "rolled back mail preserves pending checkpoint")]
 #[test_case::test_case(ForkRecoveryCase::MailRollbackApplied; "rolled back mail preserves earlier application")]
+#[test_case::test_case(ForkRecoveryCase::StructuredRollbackPending; "structured mail preserves pending checkpoint")]
+#[test_case::test_case(ForkRecoveryCase::StructuredRollbackApplied; "structured mail preserves earlier application")]
 #[tokio::test]
 async fn fork_projects_filtered_recovery(case: ForkRecoveryCase) {
     check_forked_recovery(case).await;
@@ -5637,7 +5809,10 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
     let (replacement, first_live, terminal) = match case {
         FirstMail => (vec![historical, mail, live], &mail_id, &live_id),
         TerminalMail => (vec![historical, live, mail], &live_id, &mail_id),
-        MailRollbackApplied | MailRollbackPending => (vec![historical, live], &live_id, &live_id),
+        MailRollbackApplied
+        | MailRollbackPending
+        | StructuredRollbackApplied
+        | StructuredRollbackPending => (vec![historical, live], &live_id, &live_id),
         MixedCheckpoint | MixedCheckpointApplied => (
             vec![
                 historical,
@@ -5727,6 +5902,7 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
             | UnsupportedWithNote
             | UnsupportedApplied
             | MailRollbackApplied
+            | StructuredRollbackApplied
     );
     if consumed || matches!(case, StaleBoundary | WrongTurn | RolledBack) {
         records.push(started("consuming"));
@@ -5758,11 +5934,16 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
             )));
         }
     }
-    let mail_rollback = matches!(case, MailRollbackPending | MailRollbackApplied);
+    let structured = matches!(case, StructuredRollbackPending | StructuredRollbackApplied);
+    let mail_rollback = structured || matches!(case, MailRollbackPending | MailRollbackApplied);
     if mail_rollback {
         records.push(started("discarded-mail"));
-        records.push(rollout_response_item(communication.to_model_input_item()));
-        if case == MailRollbackPending {
+        records.push(rollout_response_item(if structured {
+            communication.to_response_input_item().into()
+        } else {
+            communication.to_model_input_item()
+        }));
+        if !consumed {
             records.push(RolloutItem::PostCompactRecoveryApplied(
                 codex_history::PostCompactRecoveryAppliedItem {
                     compaction_window_id: window_id.clone(),
@@ -5788,6 +5969,11 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
         .persist_rollout_items(&records)
         .await
         .expect("persist parent checkpoint");
+    let original = if structured {
+        Some(stored_fork_source(&parent).await)
+    } else {
+        None
+    };
     let state = harness.control.runtime.upgrade().unwrap();
     let source = thread_spawn_source(
         parent_id,
@@ -5890,7 +6076,12 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
                     codex_history::PostCompactRecoveryPayloadKind::HandoffAndRecovery
                 }
             );
-        } else if !preserve || !matches!(case, RolledBack | MailRollbackPending) {
+        } else if !preserve
+            || !matches!(
+                case,
+                RolledBack | MailRollbackPending | StructuredRollbackPending
+            )
+        {
             assert!(proofs.is_empty());
         } else {
             assert_eq!(proofs.len(), 1);
@@ -5929,6 +6120,13 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
             preserve && !mail_rollback
         );
         if mail_rollback {
+            assert_eq!(input[0].id(), Some(&historical_id));
+            assert!(!history_contains_text(&input, "parent mail"));
+            assert!(
+                !input
+                    .iter()
+                    .any(|item| matches!(item, ResponseItem::AgentMessage { .. }))
+            );
             assert!(history_contains_text(&input, "surviving direction"));
             assert!(!history_contains_text(&input, "discarded answer"));
             assert_eq!(history_contains_text(&input, "next turn"), consumed);
@@ -5943,6 +6141,9 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
         } else {
             assert_eq!(input[cut - 1].id(), Some(&output_id));
         }
+    }
+    if let Some(original) = original {
+        assert_eq!(stored_fork_source(&parent).await, original);
     }
     parent.submit(Op::Shutdown {}).await.unwrap();
 }

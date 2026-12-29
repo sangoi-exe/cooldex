@@ -46,7 +46,14 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_thread_store::LoadThreadHistoryParams;
 use std::collections::HashSet;
 
-fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool) -> bool {
+fn keep_forked_rollout_item(
+    item: &RolloutItem,
+    preserve_context_baselines: bool,
+    preserve_prefix: bool,
+) -> bool {
+    if preserve_prefix && matches!(item, RolloutItem::ResponseItem(_)) {
+        return true;
+    }
     match item {
         RolloutItem::ResponseItem(envelope) => match &envelope.item {
             ResponseItem::Message { role, phase, .. } => match role.as_str() {
@@ -417,11 +424,17 @@ pub(super) async fn prepare_forked_history(
     let preserve_fork_prefix = multi_agent_version == MultiAgentVersion::V2
         && config.multi_agent_v2.preserve_fork_prefix
         && preserve_context_baselines;
+    let keep_record = |item: &RolloutItem| {
+        keep_forked_rollout_item(item, preserve_context_baselines, preserve_fork_prefix)
+    };
+    let keep_message = |item: &ResponseItem| {
+        preserve_fork_prefix || !matches!(item, ResponseItem::AgentMessage { .. })
+    };
     // The synthetic interrupted boundary belongs to the child, not to the parent's proof.
     let mut discarded = HashSet::new();
     let source_recovery = fork_recovery(
         &mut forked_rollout_items,
-        preserve_fork_prefix,
+        |record, message| keep_record(record) && keep_message(message),
         &mut discarded,
     )
     .map_err(invalid_fork_recovery)?;
@@ -471,7 +484,7 @@ pub(super) async fn prepare_forked_history(
         if matches!(response_item, ResponseItem::AdditionalTools { .. }) {
             return preserve_context_baselines;
         }
-        if matches!(response_item, ResponseItem::AgentMessage { .. }) {
+        if !keep_message(response_item) {
             return false;
         }
 
@@ -522,8 +535,7 @@ pub(super) async fn prepare_forked_history(
         &retain_forked_item,
     )?;
     forked_rollout_items.retain_mut(|item| {
-        let keep = (preserve_fork_prefix && matches!(item, RolloutItem::ResponseItem(_)))
-            || keep_forked_rollout_item(item, preserve_context_baselines);
+        let keep = keep_record(item);
         // Merge-safety anchor: a V2 child persists its own birth binding, never the copied
         // parent's SessionMeta, even when native history retains the full response prefix.
         if !keep

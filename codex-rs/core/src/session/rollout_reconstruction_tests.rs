@@ -1319,6 +1319,146 @@ async fn reconstruct_history_rollback_skips_non_user_turns_for_history_and_metad
     );
 }
 
+fn keep_except_mail(record: &RolloutItem, _: &ResponseItem) -> bool {
+    !matches!(record, RolloutItem::InterAgentCommunication(_))
+}
+
+#[tokio::test]
+async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut() {
+    let (session, turn) = make_session_and_context().await;
+    let mut items = Vec::new();
+    for id in ["first", "second"] {
+        let mut context = turn.to_turn_context_item();
+        context.turn_id = Some(id.into());
+        items.extend(completed_user_turn_rollout(
+            context,
+            vec![
+                RolloutItem::WorldState(WorldStateItem::full(object!({"environment":id}))),
+                RolloutItem::ResponseItem(user_message(id).into()),
+            ],
+        ));
+    }
+    let legacy: CompactedItem = serde_json::from_value(json!({
+        "message": format!("{}\nsummary", crate::compact::SUMMARY_PREFIX)
+    }))
+    .unwrap();
+    items.push(RolloutItem::Compacted(Box::new(legacy)));
+    let preimage = items.clone();
+    let mut context = turn.to_turn_context_item();
+    context.turn_id = Some("mail".into());
+    items.extend(completed_user_turn_rollout(
+        context,
+        vec![
+            RolloutItem::InterAgentCommunication(InterAgentCommunication::new(
+                AgentPath::root().join("worker").unwrap(),
+                AgentPath::root(),
+                Vec::new(),
+                "discarded mail".into(),
+                true,
+            )),
+            RolloutItem::ResponseItem(assistant_message("discarded reply").into()),
+        ],
+    ));
+    items.push(RolloutItem::EventMsg(EventMsg::ThreadRolledBack(
+        ThreadRolledBackEvent { num_turns: 2 },
+    )));
+    let mut context = turn.to_turn_context_item();
+    context.turn_id = Some("last".into());
+    items.extend(completed_user_turn_rollout(
+        context,
+        vec![RolloutItem::ResponseItem(user_message("last").into())],
+    ));
+    let parent = session
+        .reconstruct_history_from_rollout(&turn, &items)
+        .await;
+    let mut discarded = HashSet::new();
+    rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut discarded).unwrap();
+    let projected = items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, item)| (!discarded.contains(&index)).then_some(item))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        serde_json::to_value(&projected[..preimage.len()]).unwrap(),
+        serde_json::to_value(&preimage).unwrap()
+    );
+    assert!(
+        matches!(&projected[preimage.len()], RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) if rollback.num_turns == 1)
+    );
+    let child = session
+        .reconstruct_history_from_rollout(&turn, &projected)
+        .await;
+    assert_eq!(
+        child
+            .history
+            .iter()
+            .map(|entry| entry.item.clone())
+            .collect::<Vec<_>>(),
+        vec![user_message("first"), user_message("last")]
+    );
+    assert_eq!(child.history, parent.history);
+    assert_eq!(child.reference_context_item, None);
+    assert!(child.world_state_baseline.is_some());
+    assert_eq!(child.world_state_baseline, parent.world_state_baseline);
+}
+
+#[test]
+fn fork_rejects_surviving_application_without_a_marker() {
+    let mut checkpoint: CompactedItem = serde_json::from_value(json!({"message":"base"})).unwrap();
+    checkpoint.window_number = Some(1);
+    checkpoint.replacement_history = Some(annotated(vec![user_message("base")]));
+    let mut items = vec![
+        RolloutItem::Compacted(Box::new(checkpoint)),
+        RolloutItem::PostCompactRecoveryApplied(PostCompactRecoveryAppliedItem {
+            compaction_window_id: Uuid::now_v7().to_string(),
+            boundary_item_id: "unowned".into(),
+            turn_id: "consuming".into(),
+            payload_kind: PostCompactRecoveryPayloadKind::HandoffAndRecovery,
+        }),
+    ];
+    assert!(matches!(
+        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut HashSet::new()),
+        Err(crate::state::PostCompactRecoveryFailureClass::MalformedApplicationProof)
+    ));
+}
+
+#[test]
+fn fork_rollback_cannot_move_a_recovery_terminal() {
+    let mut terminal = user_message("discarded");
+    let ResponseItem::Message { id, .. } = &mut terminal else {
+        unreachable!()
+    };
+    *id = Some(ResponseItemId::from_server("terminal".into()));
+    let mut checkpoint: CompactedItem = serde_json::from_value(json!({"message":"base"})).unwrap();
+    checkpoint.window_number = Some(1);
+    checkpoint.window_id = Some(Uuid::now_v7().to_string());
+    checkpoint.replacement_history = Some(annotated(vec![user_message("kept"), terminal]));
+    checkpoint.post_compact_recovery = Some(PostCompactRecoveryMarker {
+        boundary_item_id: "terminal".into(),
+        first_live_item_id: None,
+        after_replacement: false,
+        handoff_preparation: HandoffPreparation::Available,
+        handoff_text: None,
+    });
+    let mut items = vec![
+        RolloutItem::Compacted(Box::new(checkpoint)),
+        RolloutItem::InterAgentCommunication(InterAgentCommunication::new(
+            AgentPath::root().join("worker").unwrap(),
+            AgentPath::root(),
+            Vec::new(),
+            "mail".into(),
+            true,
+        )),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns: 2,
+        })),
+    ];
+    assert!(matches!(
+        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut HashSet::new()),
+        Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch)
+    ));
+}
+
 #[tokio::test]
 async fn fork_rollback_projects_only_filtered_mail_effects() {
     let (session, turn) = make_session_and_context().await;
@@ -1387,7 +1527,8 @@ async fn fork_rollback_projects_only_filtered_mail_effects() {
             .reconstruct_history_from_rollout(&turn, &items)
             .await;
         let mut discarded = HashSet::new();
-        rollout_reconstruction::fork_recovery(&mut items, false, &mut discarded).unwrap();
+        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut discarded)
+            .unwrap();
         let projected = items
             .iter()
             .enumerate()

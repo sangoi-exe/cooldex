@@ -7,8 +7,10 @@ use codex_protocol::protocol::SessionContextWindow;
 use codex_utils_output_truncation::TruncationPolicy;
 use uuid::Uuid;
 
+mod fork_rollbacks;
 mod post_compact_recovery;
 
+use fork_rollbacks::ForkRollbacks;
 use post_compact_recovery::PostCompactRecoveryReplayItem;
 pub(crate) use post_compact_recovery::identity_from_compaction;
 use post_compact_recovery::reconstruct_post_compact_recovery;
@@ -277,121 +279,24 @@ pub(crate) struct ForkRecovery {
     pub(crate) application_indices: Vec<usize>,
 }
 
-#[derive(Default)]
-struct ForkRollbacks {
-    // A nested rollback consumes its own debt first. The threshold is the canonical
-    // pending count at the time the marker was seen, not a second turn counter.
-    markers: Vec<(usize, usize)>,
-    metadata: std::collections::HashMap<usize, Vec<usize>>,
-    positions: Vec<usize>,
-    discarded: HashSet<usize>,
-    trimmed: std::collections::HashMap<usize, ResponseItem>,
-    preserve_prefix: bool,
-}
-
-impl ForkRollbacks {
-    fn observe(&mut self, index: usize, item: &RolloutItem, pending: usize) {
-        while self
-            .markers
-            .last()
-            .is_some_and(|(_, threshold)| pending <= *threshold)
-        {
-            self.markers.pop();
-        }
-        if let RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) = item {
-            if rollback.num_turns != 0 {
-                self.markers.push((index, pending));
-            }
-        } else if let Some(&(marker, _)) = self.markers.last()
-            && matches!(
-                item,
-                RolloutItem::Compacted(_)
-                    | RolloutItem::WorldState(_)
-                    | RolloutItem::TurnContext(_)
-                    | RolloutItem::PostCompactRecoveryApplied(_)
-                    | RolloutItem::EventMsg(
-                        EventMsg::TurnStarted(_)
-                            | EventMsg::TurnComplete(_)
-                            | EventMsg::TurnAborted(_)
-                            | EventMsg::UserMessage(_)
-                    )
-            )
-        {
-            self.metadata.entry(marker).or_default().push(index);
-        }
-    }
-
-    fn loses_mail(item: &RolloutItem, preserve_prefix: bool) -> bool {
-        matches!(item, RolloutItem::InterAgentCommunication(_))
-            || !preserve_prefix
-                && matches!(item, RolloutItem::ResponseItem(entry) if matches!(entry.item, ResponseItem::AgentMessage { .. }))
-    }
-
-    fn apply(
-        &mut self,
-        items: &[RolloutItem],
-        marker: usize,
-        history: &mut ContextManager,
-        count: u32,
-    ) {
-        let before = self.positions.clone();
-        history.drop_last_n_user_turns_with_indices(count, Some(&mut self.positions));
-        if before.len() == self.positions.len() {
-            return;
-        }
-        let mut retained = self.positions.iter().copied().peekable();
-        let removed = before
-            .into_iter()
-            .filter(|index| retained.next_if_eq(index).is_none())
-            .collect::<Vec<_>>();
-        // A cut into the checkpoint itself is not a suffix projection. Its
-        // original rollback still owns that cut; never restore the old terminal.
-        if removed
-            .iter()
-            .any(|&index| matches!(items[index], RolloutItem::Compacted(_)))
-            || !removed
-                .iter()
-                .any(|&index| Self::loses_mail(&items[index], self.preserve_prefix))
-        {
-            return;
-        }
-
-        self.discarded.insert(marker);
-        self.discarded.extend(removed);
-        if let Some(metadata) = self.metadata.remove(&marker) {
-            self.discarded.extend(metadata);
-        }
-        // First-turn rollback can remove only the model/effort parts of an earlier bundle.
-        for (&index, entry) in self.positions.iter().zip(history.annotated_items()) {
-            if let RolloutItem::ResponseItem(original) = &items[index]
-                && matches!(&entry.item, ResponseItem::Message { role, .. } if role == "developer")
-                && entry.item != original.item
-            {
-                self.trimmed.insert(index, entry.item.clone());
-            }
-        }
-    }
-}
-
 /// Identify the original application records, not just their IDs: a rollback can discard one occurrence.
 pub(crate) fn fork_recovery(
     items: &mut [RolloutItem],
-    preserve_prefix: bool,
+    keep: impl Fn(&RolloutItem, &ResponseItem) -> bool,
     discarded: &mut HashSet<usize>,
 ) -> Result<Option<ForkRecovery>, crate::state::PostCompactRecoveryFailureClass> {
-    let needs_projection = items.iter().rposition(|item| {
+    let needs_projection = items.iter().any(|item| {
         matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) if rollback.num_turns > 0)
-    }).is_some_and(|end| items[..end].iter().any(|item| ForkRollbacks::loses_mail(item, preserve_prefix)));
-    let has_marker = items.iter().any(|item| {
-        matches!(item, RolloutItem::Compacted(record) if record.post_compact_recovery.is_some())
     });
-    if !needs_projection && !has_marker {
+    if !needs_projection
+        && !items.iter().any(|item| {
+            matches!(item, RolloutItem::Compacted(record) if record.post_compact_recovery.is_some())
+                || matches!(item, RolloutItem::PostCompactRecoveryApplied(_))
+        })
+    {
         return Ok(None);
     }
-    let mut trace = needs_projection.then(|| ForkRollbacks {
-        preserve_prefix,
-        ..Default::default()
-    });
+    let mut trace = needs_projection.then(|| ForkRollbacks::new(&keep));
     let surviving = ContextManager::surviving_replay(items, trace.as_mut());
     let replay = surviving.post_compact_recovery_replay;
     let source = replay
@@ -406,8 +311,7 @@ pub(crate) fn fork_recovery(
                 .map(|entry| entry.index)
                 .collect(),
         });
-    if has_marker && let Some(failure) = reconstruct_post_compact_recovery(replay).blocked_failure()
-    {
+    if let Some(failure) = reconstruct_post_compact_recovery(replay).blocked_failure() {
         return Err(failure);
     }
     if let Some(mut trace) = trace {
@@ -417,12 +321,7 @@ pub(crate) fn fork_recovery(
             TruncationPolicy::Bytes(usize::MAX),
             Some(&mut trace),
         );
-        for (index, item) in trace.trimmed {
-            if let RolloutItem::ResponseItem(original) = &mut items[index] {
-                original.item = item;
-            }
-        }
-        *discarded = trace.discarded;
+        *discarded = trace.project(items, source.as_ref())?;
     }
     Ok(source)
 }
@@ -431,7 +330,7 @@ impl ContextManager {
     // Merge-safety anchor: inherited proof ownership and cold replay must use the same surviving turn segments.
     fn surviving_replay<'a>(
         rollout_items: &'a [RolloutItem],
-        mut trace: Option<&mut ForkRollbacks>,
+        mut trace: Option<&mut ForkRollbacks<'_>>,
     ) -> SurvivingReplay<'a> {
         // Select the compaction and suffix that can affect reconstruction.
         let has_legacy_compaction_without_window_number =
@@ -513,9 +412,6 @@ impl ContextManager {
         let mut active_segment: Option<ActiveReplaySegment<'_>> = None;
 
         for (index, item) in replay_items.iter().enumerate().rev() {
-            if let Some(trace) = trace.as_deref_mut() {
-                trace.observe(offset + index, item, pending_rollback_turns);
-            }
             let preceding_turn_id = started_turn_ids.peek().copied().or(checkpoint_turn_id);
             match item {
                 RolloutItem::Compacted(compacted) => {
@@ -554,6 +450,11 @@ impl ContextManager {
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
+                    if rollback.num_turns > 0
+                        && let Some(trace) = trace.as_deref_mut()
+                    {
+                        trace.marker(offset + index, pending_rollback_turns);
+                    }
                     pending_rollback_turns = pending_rollback_turns
                         .saturating_add(usize::try_from(rollback.num_turns).unwrap_or(usize::MAX));
                 }
@@ -606,6 +507,9 @@ impl ContextManager {
                         active_segment.turn_id.as_deref(),
                         ctx.turn_id.as_deref(),
                     ) {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.observe(offset + index);
+                        }
                         active_segment.previous_turn_settings = Some(PreviousTurnSettings {
                             model: ctx.model.clone(),
                             cyber_access_program: ctx.cyber_access_program,
@@ -661,6 +565,10 @@ impl ContextManager {
                         active_segment
                             .turn_id
                             .get_or_insert_with(|| event.turn_id.clone());
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.observe(offset + index);
+                            trace.finalize_segment(pending_rollback_turns);
+                        }
                         active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
                         let segment_context = finalize_active_segment(
                             active_segment,
@@ -696,9 +604,26 @@ impl ContextManager {
                 | RolloutItem::TokenUsageRecord(_)
                 | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
             }
+            if let Some(trace) = trace.as_deref_mut()
+                && (matches!(
+                    item,
+                    RolloutItem::WorldState(_)
+                        | RolloutItem::PostCompactRecoveryApplied(_)
+                        | RolloutItem::EventMsg(
+                            EventMsg::TurnComplete(_)
+                                | EventMsg::TurnAborted(_)
+                                | EventMsg::UserMessage(_)
+                        )
+                ) || matches!(item, RolloutItem::Compacted(record) if record.replacement_history.is_some()))
+            {
+                trace.observe(offset + index);
+            }
         }
 
         if let Some(mut active_segment) = active_segment.take() {
+            if let Some(trace) = trace {
+                trace.finalize_segment(pending_rollback_turns);
+            }
             active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
             active_segment.turn_completed |= active_segment
                 .turn_id
@@ -759,7 +684,7 @@ impl ContextManager {
         rollout_items: &[RolloutItem],
         history_checkpoint: Option<ReplayCheckpoint<'_>>,
         truncation_policy: TruncationPolicy,
-        mut trace: Option<&mut ForkRollbacks>,
+        mut trace: Option<&mut ForkRollbacks<'_>>,
     ) -> bool {
         let history = self;
         // Build model-visible history from the selected compaction and its newer suffix.
@@ -769,7 +694,7 @@ impl ContextManager {
         {
             history.replace_annotated(items.clone());
             if let Some(trace) = trace.as_deref_mut() {
-                trace.positions.resize(items.len(), checkpoint.index);
+                trace.record(checkpoint.index, checkpoint.item, items);
             }
             history.restore_review_context(
                 checkpoint.compacted.retained_context.as_ref(),
@@ -838,14 +763,10 @@ impl ContextManager {
                 | RolloutItem::PostCompactRecoveryApplied(_)
                 | RolloutItem::SessionMeta(_) => {}
             }
-            if let Some(trace) = trace.as_deref_mut() {
-                if matches!(item, RolloutItem::Compacted(record) if record.replacement_history.is_none())
-                {
-                    trace.positions.clear();
-                }
-                trace
-                    .positions
-                    .resize(history.annotated_items().len(), offset + index);
+            if let Some(trace) = trace.as_deref_mut()
+                && !matches!(item, RolloutItem::Compacted(record) if record.replacement_history.is_some())
+            {
+                trace.record(offset + index, item, history.annotated_items());
             }
         }
         saw_legacy_compaction_without_replacement_history
