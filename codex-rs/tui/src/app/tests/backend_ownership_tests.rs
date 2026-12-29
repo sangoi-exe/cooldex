@@ -195,23 +195,6 @@ async fn startup_fallback_requires_no_established_backend() -> Result<()> {
 async fn auxiliary_picker_connection_preserves_backend_selection() -> Result<()> {
     let mut app = make_test_app().await;
     let backend_id = BackendId::new();
-    let mut sessions = Vec::new();
-    for _ in 0..2 {
-        sessions.push(
-            crate::start_app_server_for_picker(
-                backend_id,
-                &app.config,
-                &AppServerTarget::Embedded,
-                Vec::new(),
-                LoaderOverrides::without_managed_config_for_tests(),
-                /*state_db*/ None,
-                Arc::clone(&app.environment_manager),
-            )
-            .await?,
-        );
-    }
-    let mut consumer = sessions.pop().unwrap();
-    let mut picker = sessions.pop().unwrap();
     let id = app_test_support::create_fake_rollout(
         app.config.codex_home.as_path(),
         "2026-01-01T00-00-00",
@@ -221,6 +204,26 @@ async fn auxiliary_picker_connection_preserves_backend_selection() -> Result<()>
         /*git_info*/ None,
     )
     .expect("saved rollout");
+    // Merge-safety anchor: writable resume must publish the flat rollout's new layout through the catalog shared by both connections.
+    let state_db =
+        crate::init_state_db_for_app_server_target(&app.config, &AppServerTarget::Embedded).await?;
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        sessions.push(
+            crate::start_app_server_for_picker(
+                backend_id,
+                &app.config,
+                &AppServerTarget::Embedded,
+                Vec::new(),
+                LoaderOverrides::without_managed_config_for_tests(),
+                state_db.clone(),
+                Arc::clone(&app.environment_manager),
+            )
+            .await?,
+        );
+    }
+    let mut consumer = sessions.pop().unwrap();
+    let mut picker = sessions.pop().unwrap();
     let target = crate::lookup_session_target_with_app_server(
         crate::resume_picker::SessionPickerAction::Resume,
         &mut picker,
