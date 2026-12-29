@@ -1,5 +1,6 @@
 //! Local admission state for provider items while a human steer is pending.
 
+use crate::client_common::ResponseEvent;
 use crate::session::turn_context::TurnContext;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::registry::ToolArgumentDiffConsumer;
@@ -125,14 +126,34 @@ impl StartedItems {
         true
     }
 
-    // Merge-safety anchor: an empty call announcement records identity without admitting its effect before arguments start.
+    pub(super) fn discard_mapped(&mut self, event: &ResponseEvent) {
+        match event {
+            ResponseEvent::OutputItemAdded(item) => {
+                let _ = self.record_added(item, /*suppressed*/ true);
+            }
+            ResponseEvent::OutputItemDone(_) => self.discarded_suffix = true,
+            ResponseEvent::ToolCallInputDelta {
+                item_id,
+                call_id,
+                delta,
+            } if !delta.is_empty() => {
+                self.discarded_suffix |= self
+                    .items
+                    .iter()
+                    .any(|item| item.matches_call_delta(item_id, call_id.as_deref()));
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn added(&mut self, item: &ResponseItem) -> Option<&mut StartedItem> {
+        self.record_added(item, self.human_input.is_cancelled())
+    }
+
+    // Merge-safety anchor: an empty call announcement records identity without admitting its effect before arguments start.
+    fn record_added(&mut self, item: &ResponseItem, suppressed: bool) -> Option<&mut StartedItem> {
         let existing = self.matching_index(item);
         if existing.is_some_and(|index| self.items[index].admitted) {
-            return None;
-        }
-        if self.reject_new_action() {
-            self.current = None;
             return None;
         }
         let admitted = match item {
@@ -155,6 +176,11 @@ impl StartedItems {
             }
             _ => true,
         };
+        if suppressed && admitted {
+            self.discarded_suffix = true;
+            self.current = None;
+            return None;
+        }
         let index = existing.unwrap_or(self.items.len());
         let started = StartedItem {
             id: item.id().cloned(),
@@ -172,6 +198,10 @@ impl StartedItems {
         if admitted {
             self.count += 1;
             self.current = Some(index);
+        }
+        // A suppressed announcement is only a matcher, never a new argument consumer.
+        if suppressed {
+            return None;
         }
         Some(&mut self.items[index])
     }
@@ -317,6 +347,31 @@ mod tests {
         let mut started = StartedItems::default();
         assert!(started.admit_call_delta("item-a", Some("call-a")).is_none());
         assert!(started.is_empty());
+    }
+
+    #[test]
+    fn suppressed_custom_announcement_only_tracks_a_valid_identity() {
+        let human = CancellationToken::new();
+        human.cancel();
+        let mut started = StartedItems::new(&human);
+        let custom = |name: &str| -> ResponseItem {
+            serde_json::from_value(serde_json::json!({
+                "type": "custom_tool_call", "id": "item-a", "call_id": "call-a",
+                "name": name, "input": ""
+            }))
+            .expect("custom call")
+        };
+        assert!(started.added(&custom("")).is_none());
+        assert!(started.admit_call_delta("item-a", None).is_none());
+        assert!(!started.discarded_suffix());
+
+        // No streamable handle escapes to create an argument consumer.
+        assert!(started.added(&custom("apply_patch")).is_none());
+        assert!(started.is_empty());
+        assert!(started.admit_call_delta("item-b", None).is_none());
+        assert!(!started.discarded_suffix());
+        assert!(started.admit_call_delta("item-a", None).is_none());
+        assert!(started.discarded_suffix());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! A refused prompt cannot supersede a final, but lost work can.
 
+use super::super::retry_after::RetryTelemetryCapture;
 use super::*;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
@@ -35,6 +36,11 @@ async fn start_boundary_turn(
         .with_model_info_override("gpt-5.4", move |model| model.use_responses_lite = lite)
         .with_config(|config| {
             config.features.enable(Feature::InstantInterrupt).unwrap();
+            // A pending prompt can provisionally reopen mail while the sentinel is recorded.
+            config
+                .features
+                .enable(Feature::DeferMailboxPreemption)
+                .unwrap();
             config.model_provider.stream_max_retries = Some(1);
         })
         .build_with_websocket_server(server)
@@ -69,11 +75,11 @@ fn assert_requests(
     if recovery {
         assert_eq!(frames.last().unwrap()["type"], "response.create");
     }
-    assert!(
-        frames
-            .iter()
-            .all(|frame| !frame.to_string().contains("refused document:"))
-    );
+    for frame in &frames {
+        let body = frame.to_string();
+        assert!(!body.contains("refused document:"));
+        assert!(!body.contains("stale-call"));
+    }
     frames
 }
 
@@ -93,16 +99,35 @@ async fn refused_scheduled_steer_after_final(
     exit: ScheduledExit,
     answer: &str,
 ) -> anyhow::Result<()> {
+    scheduled_steer(exit, Some(answer)).await
+}
+
+#[test_case(ScheduledExit::Full; "full_normal_completion")]
+#[test_case(ScheduledExit::Rejected; "lite_rejected_interrupt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_scheduled_steer_after_reasoning(exit: ScheduledExit) -> anyhow::Result<()> {
+    scheduled_steer(exit, None).await
+}
+
+async fn scheduled_steer(exit: ScheduledExit, answer: Option<&str>) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let lite = exit != ScheduledExit::Full;
     let interrupted = exit == ScheduledExit::Interrupted;
-    let mut opening = opening_events(answer);
+    let mut opening = match answer {
+        Some(answer) => opening_events(answer),
+        None => vec![
+            ev_response_created("original"),
+            ev_reasoning_item_added("after-final", &["Done"]),
+        ],
+    };
     opening.push(ev_reasoning_item("after-final", &["Done"], &[]));
     let mut terminal = ev_completed("original");
     if interrupted {
         terminal["type"] = json!("response.incomplete");
         terminal["response"]["status"] = json!("incomplete");
         terminal["response"]["incomplete_details"] = json!({"reason": "interrupted"});
+    } else {
+        terminal["response"]["end_turn"] = json!(true);
     }
     let requests = if lite {
         let ack = if interrupted {
@@ -152,13 +177,15 @@ async fn refused_scheduled_steer_after_final(
     if lite {
         tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2)).await?;
     }
-    submit_queue_only_agent_mail(&test.codex, "deferred update").await;
+    if answer.is_some() {
+        submit_queue_only_agent_mail(&test.codex, "deferred update").await;
+    }
     release.send(()).expect("release terminal");
     assert_hook_refusal(routed).await?;
     let expected = if interrupted {
         Some("recovered")
     } else {
-        (!answer.is_empty()).then_some(answer)
+        answer.filter(|answer| !answer.is_empty())
     };
     let turn_id = assert_boundary_stop(&test, expected).await?;
     let frames = assert_requests(&server, lite, interrupted);
@@ -170,7 +197,7 @@ async fn refused_scheduled_steer_after_final(
                 .to_string()
                 .contains("deferred update")
         );
-    } else {
+    } else if answer.is_some() {
         assert_eq!(
             test.codex
                 .wait_for_input_activity(&turn_id, Duration::from_secs(10))
@@ -187,6 +214,18 @@ async fn refused_scheduled_steer_after_final(
 #[test_case(true; "finished_item_preserves_stop")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_human_steer_on_retryable_failure(finished: bool) -> anyhow::Result<()> {
+    human_steer_before_failure(finished, CallTail::None).await
+}
+
+#[test_case(CallTail::Announcement; "announcement_only")]
+#[test_case(CallTail::Delta; "matching_argument")]
+#[test_case(CallTail::Done; "matching_done")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_human_steer_with_lite_call(tail: CallTail) -> anyhow::Result<()> {
+    human_steer_before_failure(/*finished*/ true, tail).await
+}
+
+async fn human_steer_before_failure(finished: bool, tail: CallTail) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut opening = opening_events("original answer");
     let failure = json!({
@@ -202,7 +241,10 @@ async fn refused_human_steer_on_retryable_failure(finished: bool) -> anyhow::Res
     let mut requests = vec![opening];
     if finished {
         // A waiting human can initiate the Lite drain only after the matching Done.
-        requests.push(vec![failure]);
+        let mut drain = Vec::new();
+        tail.append(&mut drain);
+        drain.push(failure);
+        requests.push(drain);
     }
     let server = boundary_server(requests).await;
     let release = server.gate_response_event(&boundary);
@@ -215,6 +257,70 @@ async fn refused_human_steer_on_retryable_failure(finished: bool) -> anyhow::Res
     let routed = route_blocked_document(&test).await?;
     release.send(()).expect("release trailing item boundary");
     assert_hook_refusal(routed).await?;
+    let recovery = !finished || tail.discarded_work();
+    assert_boundary_stop(
+        &test,
+        Some(if recovery {
+            "recovered"
+        } else {
+            "original answer"
+        }),
+    )
+    .await?;
+    let frames = assert_requests(&server, finished, recovery);
+    if recovery {
+        assert_eq!(frames.last().unwrap()["previous_response_id"], Value::Null);
+    }
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case(false; "unfinished_item_requires_recovery")]
+#[test_case(true; "finished_item_preserves_stop")]
+#[tokio::test(flavor = "current_thread")]
+async fn refused_human_steer_during_retry_wait(finished: bool) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let mut opening = opening_events("original answer");
+    if finished {
+        opening.push(ev_reasoning_item("after-final", &["Done"], &[]));
+    }
+    opening.push(json!({
+        "type": "response.failed",
+        "response": {"id": "original", "error": {
+            "code": "server_is_overloaded", "message": "This model is overloaded.",
+            "headers": {"Retry-After": "30"}
+        }}
+    }));
+    let server = boundary_server(vec![opening]).await;
+    let mut telemetry = RetryTelemetryCapture::install();
+    let test = start_boundary_turn(&server, /*lite*/ true).await?;
+    // Sampling has reduced the failed stream before it announces this server-directed wait.
+    let retry = telemetry.next_retry().await;
+    assert_eq!(retry.layer, "stream");
+    assert_eq!(retry.operation, "sampling");
+    assert!(retry.delay > Duration::from_secs(20));
+    tokio::time::pause();
+    let routed = {
+        let steer = route_blocked_document(&test);
+        tokio::pin!(steer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "steer was not routed during retry"
+            );
+            tokio::select! {
+                result = &mut steer => break result?,
+                // Keep paused time from advancing while routing performs I/O.
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    };
+    assert_eq!(server.single_connection().len(), 2);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    assert_hook_refusal(routed).await?;
     assert_boundary_stop(
         &test,
         Some(if finished {
@@ -224,10 +330,7 @@ async fn refused_human_steer_on_retryable_failure(finished: bool) -> anyhow::Res
         }),
     )
     .await?;
-    let frames = assert_requests(&server, finished, !finished);
-    if !finished {
-        assert_eq!(frames.last().unwrap()["previous_response_id"], Value::Null);
-    }
+    assert_requests(&server, /*interrupt*/ false, !finished);
     test.codex.shutdown_and_wait().await?;
     server.shutdown().await;
     Ok(())

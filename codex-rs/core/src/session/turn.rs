@@ -3066,11 +3066,8 @@ async fn try_run_sampling_request(
                     | ResponseEvent::RateLimits(_)
             )
         {
-            // This payload was already mapped but will not reach StartedItems.
-            cause.independent |= matches!(
-                event,
-                ResponseEvent::OutputItemAdded(_) | ResponseEvent::OutputItemDone(_)
-            );
+            // Keep call identity across buffered frames without starting stale work.
+            started_items.discard_mapped(&event);
             continue;
         }
 
@@ -3363,11 +3360,7 @@ async fn try_run_sampling_request(
                     cause.independent |= scheduled_drain;
                     break Ok(AttemptExit::Cutoff);
                 }
-                cause.independent |= end_turn == Some(false)
-                    || ((human_input.is_cancelled() || scheduled_drain)
-                        && drain != ResponseDrain::Open
-                        && !cause.draining_for_mailbox
-                        && !cause.retained_final);
+                cause.independent |= end_turn == Some(false);
                 break Ok(AttemptExit::Completed);
             }
             ResponseEvent::OutputTextDelta(delta) => {
@@ -3498,13 +3491,15 @@ async fn try_run_sampling_request(
     }
     drop(stream);
     // Merge-safety anchor: a retryable failure can lose an admitted item before
-    // a steer reaches the retry wait. A mailbox-only cutoff still defers to mail.
-    let early_exit = !matches!(outcome, Ok(AttemptExit::Completed));
+    // a steer reaches the retry wait, even during a mailbox drain. Only a
+    // successful mailbox-only cutoff still defers to mail.
+    let request_failed = matches!(outcome, Err(SamplingFailure::Request(_)));
     let discarded_suffix = started_items.discarded_suffix()
         || (!started_items.is_empty()
             && (human_input.is_cancelled()
                 || scheduled_drain
-                || (early_exit && !cause.draining_for_mailbox)));
+                || request_failed
+                || (matches!(outcome, Ok(AttemptExit::Cutoff)) && !cause.draining_for_mailbox)));
     cause.independent |= discarded_suffix;
     if (drain != ResponseDrain::Open && human_input.is_cancelled()) || discarded_suffix {
         // Merge-safety anchor: a locally excluded suffix must not become a WebSocket continuation prefix.

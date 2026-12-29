@@ -2130,6 +2130,9 @@ async fn assert_boundary_stop(test: &TestCodex, answer: Option<&str>) -> anyhow:
         if let EventMsg::UserMessage(message) = event {
             assert!(!message.message.contains("refused document:"));
         }
+        assert!(
+            !matches!(event, EventMsg::ExecCommandBegin(begin) if begin.call_id == "stale-call")
+        );
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await
@@ -2195,20 +2198,69 @@ impl codex_extension_api::ModelResponseInterceptor for ObserveCompletion {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CallTail {
+    None,
+    Announcement,
+    Delta,
+    Done,
+}
+
+impl CallTail {
+    fn append(self, events: &mut Vec<Value>) {
+        if matches!(self, Self::None) {
+            return;
+        }
+        events.push(json!({"type": "response.output_item.added", "item": {
+            "type": "function_call", "id": "stale-item", "call_id": "stale-call",
+            "name": "exec_command", "arguments": ""
+        }}));
+        match self {
+            Self::Delta => events.push(json!({
+                "type": "response.function_call_arguments.delta", "item_id": "stale-item", "delta": "{"
+            })),
+            Self::Done => events.push(ev_function_call("stale-call", "exec_command", r#"{"cmd":"echo stale"}"#)),
+            Self::None | Self::Announcement => {}
+        }
+    }
+
+    fn discarded_work(self) -> bool {
+        matches!(self, Self::Delta | Self::Done)
+    }
+}
+
 // Merge-safety anchor: a non-Lite stop request cannot undo a completion already observed by the mapper.
 #[tokio::test(flavor = "current_thread")]
 async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Result<()> {
+    buffered_sse_final(CallTail::None).await
+}
+
+#[test_case(CallTail::Announcement; "announcement_only")]
+#[test_case(CallTail::Delta; "matching_argument")]
+#[test_case(CallTail::Done; "matching_done")]
+#[tokio::test(flavor = "current_thread")]
+async fn blocked_steer_with_buffered_call(tail: CallTail) -> anyhow::Result<()> {
+    buffered_sse_final(tail).await
+}
+
+async fn buffered_sse_final(tail: CallTail) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let mut answer = ev_message_item_done("buffered-answer", "original answer");
     answer["item"]["phase"] = json!("final_answer");
-    responses::mount_sse_once(
+    let mut original = vec![ev_response_created("original"), answer];
+    tail.append(&mut original);
+    original.push(ev_completed("original"));
+    responses::mount_sse_sequence(
         &server,
-        responses::sse(vec![
-            ev_response_created("original"),
-            answer,
-            ev_completed("original"),
-        ]),
+        vec![
+            responses::sse(original),
+            responses::sse(vec![
+                ev_response_created("next"),
+                ev_message_item_done("recovery", "recovered"),
+                ev_completed("next"),
+            ]),
+        ],
     )
     .await;
     let gate = Arc::new(BufferedFinal::default());
@@ -2232,12 +2284,23 @@ async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Resul
     let routed = route_blocked_document(&test).await?;
     gate.release.notify_one();
     assert_hook_refusal(routed).await?;
-    assert_boundary_stop(&test, Some("original answer")).await?;
+    assert_boundary_stop(
+        &test,
+        Some(if tail.discarded_work() {
+            "recovered"
+        } else {
+            "original answer"
+        }),
+    )
+    .await?;
     test.codex.shutdown_and_wait().await?;
-    assert_eq!(
-        responses::received_responses_requests(&server).await.len(),
-        1
-    );
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 1 + usize::from(tail.discarded_work()));
+    for request in requests {
+        let body = request.body_json().to_string();
+        assert!(!body.contains("stale-call"));
+        assert!(!body.contains("refused document:"));
+    }
     Ok(())
 }
 

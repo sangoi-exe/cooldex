@@ -30,6 +30,8 @@ enum Exit {
     AcceptedSteer,
     Close,
     Retry,
+    RetryAfterStart,
+    RetryAfterDone,
     Guidance,
     SearchFeedback,
 }
@@ -73,10 +75,12 @@ elif kind == "PostModelRequest":
 fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
     let mut final_item = responses::ev_assistant_message("retained-final", answer);
     final_item["item"]["phase"] = json!("final_answer");
-    let mut drain = vec![
-        json!({"type": "response.interrupt.accepted", "response_id": "first"}),
-        final_item,
-    ];
+    let ack = if matches!(exit, Exit::RetryAfterStart | Exit::RetryAfterDone) {
+        "response.interrupt.failed"
+    } else {
+        "response.interrupt.accepted"
+    };
+    let mut drain = vec![json!({"type": ack, "response_id": "first"}), final_item];
     match exit {
         Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::AcceptedSteer => {
             let mut terminal = responses::ev_completed("first");
@@ -87,17 +91,26 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
             drain.push(terminal);
         }
         Exit::Close => {}
-        Exit::Retry => drain.push(json!({
-            "type": "response.failed",
-            "response": {"id": "first", "error": {"code": "server_error", "message": "retryable disconnect"}},
-        })),
+        Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone => {
+            if exit != Exit::Retry {
+                drain.push(responses::ev_reasoning_item_added("after-final", &["Done"]));
+            }
+            if exit == Exit::RetryAfterDone {
+                drain.push(responses::ev_reasoning_item("after-final", &["Done"], &[]));
+            }
+            drain.push(json!({
+                "type": "response.failed",
+                "response": {"id": "first", "error": {"code": "server_error", "message": "retryable disconnect"}},
+            }));
+        }
         Exit::Guidance => drain.push(json!({
             "type": "response.incomplete",
             "response": {"id": "first", "incomplete_details": {"reason": "content_filter"}},
         })),
         Exit::SearchFeedback => {
             let mut search = responses::ev_tool_search_call(
-                "search-1", &json!({"query": "calendar", "limit": 1.5}),
+                "search-1",
+                &json!({"query": "calendar", "limit": 1.5}),
             );
             search["item"]["id"] = json!("buffered-search");
             drain.push(search);
@@ -173,7 +186,10 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
             EventMsg::TurnAborted(_) | EventMsg::Error(_) | EventMsg::PlanUpdate(_) => {
                 panic!("{event:?}")
             }
-            EventMsg::StreamError(_) => assert!(matches!(exit, Exit::Retry | Exit::Guidance)),
+            EventMsg::StreamError(_) => assert!(matches!(
+                exit,
+                Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::Guidance
+            )),
             EventMsg::UserMessage(message) => assert!(!message.message.contains(REFUSED)),
             _ => {}
         }
@@ -190,6 +206,8 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
 #[test_case(Exit::Close, ""; "close_empty_final")]
 #[test_case(Exit::Retry, ORIGINAL; "retry_visible_final")]
 #[test_case(Exit::Retry, ""; "retry_empty_final")]
+#[test_case(Exit::RetryAfterStart, ORIGINAL; "retry_after_unfinished_reasoning")]
+#[test_case(Exit::RetryAfterDone, ORIGINAL; "retry_after_finished_reasoning")]
 #[test_case(Exit::Guidance, ORIGINAL; "content_filter_requires_recovery")]
 #[test_case(Exit::SearchFeedback, ORIGINAL; "malformed_search_requires_feedback")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -210,7 +228,11 @@ async fn retained_final_requires_real_work_to_reopen(
     first.push(drain);
     let deferred = matches!(
         exit,
-        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::Close | Exit::Retry
+        Exit::RefusedSteer
+            | Exit::RefusedHeartbeat
+            | Exit::Close
+            | Exit::Retry
+            | Exit::RetryAfterDone
     );
     let mut next = Vec::new();
     if deferred {
@@ -279,7 +301,7 @@ async fn retained_final_requires_real_work_to_reopen(
     let attempts = std::fs::read_to_string(home.join("attempts"))?;
     let initial = match exit {
         Exit::Close => "cancelled",
-        Exit::Retry | Exit::Guidance => "failed",
+        Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::Guidance => "failed",
         _ => "completed",
     };
     let mut expected = vec![initial];
