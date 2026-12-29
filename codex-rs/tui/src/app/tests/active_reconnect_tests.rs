@@ -127,6 +127,8 @@ async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() ->
                     "thread/read" => json!({"result": {"thread": thread}}),
                     "thread/list" | "thread/loaded/list" => json!({"result": {"data": [], "nextCursor": null}}),
                     "thread/goal/get" => json!({"result": {"goal": null}}),
+                    "skills/list" => json!({"result": {"data": [{"cwd": cwd, "skills": [], "errors": []}]}}),
+                    "plugin/installed" => json!({"result": {"marketplaces": []}}),
                     "turn/start" => {
                         let params = request.params.as_ref().unwrap();
                         assert_eq!(params["threadId"], id.to_string());

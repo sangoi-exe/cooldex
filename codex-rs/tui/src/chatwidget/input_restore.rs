@@ -464,13 +464,6 @@ impl ChatWidget {
         self.requeue_image_submission();
         // Merge-safety anchor: finalize_turn clears pending start. The notice needs that prior state and the fork's follow-up queue.
         let turn_pending_start = self.input_queue.user_turn_pending_start;
-        // Finalize, log a gentle prompt, and clear running state.
-        self.finalize_turn();
-        // Cancellation means idle in the program-status protocol, not a failed task.
-        if reason == TurnAbortReason::Interrupted {
-            self.status_state.program_status_after_turn =
-                crate::terminal_program_status::ProgramStatus::Idle;
-        }
         // Merge-safety anchor: an acknowledgment or a new steer can arrive after Esc. Retry only the surviving elected occurrences.
         let elected = std::mem::take(&mut self.input_queue.retry_steer_ids);
         let (retry, mut discarded): (VecDeque<_>, _) = self
@@ -487,8 +480,6 @@ impl ChatWidget {
         } else {
             Some("Interrupted. Send a follow-up to continue.")
         };
-        self.show_interruption_notice(reason, steer_notice);
-
         if retry.is_empty() {
             self.input_queue
                 .queue_recovery()
@@ -497,6 +488,15 @@ impl ChatWidget {
             self.input_queue
                 .queue_recovery()
                 .return_discarded(&mut discarded);
+        }
+        // Confirm the interrupted edits before normal finalization makes outstanding requests manual.
+        self.finalize_turn();
+        if reason == TurnAbortReason::Interrupted {
+            self.status_state.program_status_after_turn =
+                crate::terminal_program_status::ProgramStatus::Idle;
+        }
+        self.show_interruption_notice(reason, steer_notice);
+        if !retry.is_empty() {
             self.retry_elected_steers(retry);
         }
         self.restore_interrupted_input_if_ready();

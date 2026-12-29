@@ -41,6 +41,7 @@ impl ChatWidget {
                 ("esc".into(), "cancel".into()),
             ]));
         }
+        // Merge-safety anchor: an uncertain send blocks startup, but a separate manual edit does not own this confirmed draft.
         if pending_draft.is_some()
             || !self.is_session_configured()
             || self

@@ -201,6 +201,7 @@ impl ChatWidget {
         self.status_state.reasoning_resume_turn_id = None;
         self.reasoning_header = None;
         if !from_replay {
+            self.input_queue.queue_recovery().keep_uninterrupted_edits();
             self.input_queue.clear_pending_start();
             self.safety_buffering_prompt = None;
         }
@@ -294,6 +295,7 @@ impl ChatWidget {
         self.clear_active_hook_cell();
         // Reset running state and clear streaming buffers.
         if !preserve_pending_start {
+            self.input_queue.queue_recovery().keep_uninterrupted_edits();
             self.input_queue.clear_pending_start();
         }
         self.clear_guardian_review_status();

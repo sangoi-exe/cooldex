@@ -214,7 +214,8 @@ impl ChatWidget {
                     return KeyEventAction::None;
                 }
                 self.requeue_image_submission();
-                self.input_queue.hold_queued_input();
+                // Merge-safety anchor: a requested interrupt is not a terminal. Keep the image and follow-ups out of autosend until the turn settles.
+                self.input_queue.queue_recovery().request_interrupt();
                 if self.submit_op(AppCommand::interrupt()) {
                     self.pause_active_goal_for_interrupt();
                 }

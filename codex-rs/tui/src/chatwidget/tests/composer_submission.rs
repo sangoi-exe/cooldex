@@ -3579,6 +3579,10 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
                             /*from_replay*/ false,
                         );
                         assert_eq!(chat.input_queue.queued_user_messages.len(), 2);
+                        handle_turn_started(&mut chat, "unrelated");
+                        handle_turn_interrupted(&mut chat, "unrelated");
+                        assert_eq!(chat.bottom_pane.composer_text(), "");
+                        assert_eq!(chat.queued_user_message_texts(), ["describe", "x"]);
                     }
                     chat.on_images_prepared(id);
                 } else if scenario == "parent_owned" || scenario == "external_writer" {

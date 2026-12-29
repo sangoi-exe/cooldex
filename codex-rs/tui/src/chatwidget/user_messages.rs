@@ -79,6 +79,8 @@ pub(super) enum MessageDelivery {
     Unsent,
     /// Manual recovery protects this occurrence only. A submitted answer may still be confirmed.
     Held(Option<String>),
+    /// Image preparation was canceled, but the running turn can still complete before the interrupt.
+    InterruptRequested(Option<String>),
     /// Elected at Esc, but not yet resubmitted. A receipt can still cancel this retry.
     Retry(String),
     Unconfirmed(Option<String>),
@@ -90,7 +92,10 @@ pub(super) enum MessageDelivery {
 impl MessageDelivery {
     pub(super) fn receipt_id(&self) -> Option<&str> {
         match self {
-            Self::Interrupted(id) | Self::Unconfirmed(id) | Self::Held(id) => id.as_deref(),
+            Self::Interrupted(id)
+            | Self::Unconfirmed(id)
+            | Self::Held(id)
+            | Self::InterruptRequested(id) => id.as_deref(),
             Self::Retry(id) => Some(id),
             Self::Unsent => None,
         }
@@ -969,11 +974,23 @@ pub(super) struct QueueRecovery<'a> {
 
 impl QueueRecovery<'_> {
     pub(super) fn hold(self) {
-        self.mark(/*interrupted*/ false, None);
+        self.mark(MessageDelivery::Held, None);
+    }
+
+    pub(super) fn request_interrupt(self) {
+        self.mark(MessageDelivery::InterruptRequested, None);
+    }
+
+    pub(super) fn keep_uninterrupted_edits(self) {
+        for message in self.queue {
+            if let MessageDelivery::InterruptRequested(id) = &mut message.delivery {
+                message.delivery = MessageDelivery::Held(id.take());
+            }
+        }
     }
 
     pub(super) fn interrupt(self, discarded: Option<&mut VecDeque<PendingSteer>>) {
-        self.mark(/*interrupted*/ true, discarded);
+        self.mark(MessageDelivery::Interrupted, discarded);
     }
 
     pub(super) fn return_discarded(&mut self, pending: &mut VecDeque<PendingSteer>) {
@@ -993,16 +1010,22 @@ impl QueueRecovery<'_> {
         }
     }
 
-    fn mark(mut self, interrupted: bool, discarded: Option<&mut VecDeque<PendingSteer>>) {
+    fn mark(
+        mut self,
+        ordinary: fn(Option<String>) -> MessageDelivery,
+        discarded: Option<&mut VecDeque<PendingSteer>>,
+    ) {
         let disposition = |source, id| {
-            if interrupted && source != UserMessageSource::QuestionAnswer {
-                MessageDelivery::Interrupted(id)
-            } else {
+            if source == UserMessageSource::QuestionAnswer {
                 MessageDelivery::Held(id)
+            } else {
+                ordinary(id)
             }
         };
         for message in self.queue.iter_mut() {
-            if message.eligible_for_submission() {
+            if message.eligible_for_submission()
+                || matches!(message.delivery, MessageDelivery::InterruptRequested(_))
+            {
                 message.delivery = disposition(
                     message.source,
                     message.delivery.receipt_id().map(str::to_owned),
@@ -1070,7 +1093,11 @@ impl ThreadInputState {
     }
 
     pub(crate) fn rebind_running_input(&mut self, turn_id: &str) {
-        if self.running_input_owner().is_some() {
+        if self
+            .running_input_owner()
+            .is_some_and(|owner| owner != turn_id)
+        {
+            self.queue_recovery().keep_uninterrupted_edits();
             self.input_turn_id = Some(turn_id.to_owned());
         }
     }
@@ -1128,6 +1155,7 @@ impl ThreadInputState {
     }
 
     fn retire_turn_ownership(&mut self) {
+        self.queue_recovery().keep_uninterrupted_edits();
         self.user_turn_pending_start = false;
         self.pending_user_message_client_id = None;
         self.input_turn_id = None;
@@ -1199,6 +1227,7 @@ impl ThreadInputState {
             if matches!(
                 message.delivery,
                 MessageDelivery::Interrupted(_)
+                    | MessageDelivery::InterruptRequested(_)
                     | MessageDelivery::Held(_)
                     | MessageDelivery::Retry(_)
             ) {

@@ -495,7 +495,7 @@ async fn reconnect_preserves_buffered_question_answer_source() {
             .source,
         UserMessageSource::QuestionAnswer,
     );
-    // Recovered input stays paused until the user elects to retry it.
+    // Merge-safety anchor: retrying one recovered answer must preserve its source without releasing the rest of the queue.
     assert!(!restored.maybe_send_next_queued_input());
     let answer = restored
         .input_queue

@@ -89,6 +89,7 @@ impl ChatWidget {
         }
     }
 
+    // Merge-safety anchor: a preparation failure holds the follow-ups already queued behind this image, not later submissions.
     pub(crate) fn finish_images_prepared(
         &mut self,
         id: uuid::Uuid,
