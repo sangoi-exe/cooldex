@@ -368,6 +368,40 @@ async fn manual_interrupt_restores_pending_steer_mention_bindings_to_composer() 
 }
 
 #[tokio::test]
+async fn interrupted_answers_stay_separate_from_ordinary_edits() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "A");
+    chat.input_queue.pending_steers.push_back(PendingSteer {
+        source: UserMessageSource::QuestionAnswer,
+        ..pending_steer("answer without an envelope")
+    });
+    chat.input_queue
+        .queued_user_messages
+        .push_back(UserMessage::from("ordinary").into());
+    chat.input_queue
+        .queued_user_messages
+        .push_back(QueuedUserMessage {
+            source: UserMessageSource::QuestionAnswer,
+            ..QueuedUserMessage::from(UserMessage::from("queued answer"))
+        });
+    handle_turn_interrupted(&mut chat, "A");
+    assert_eq!(chat.composer_text_with_pending(), "ordinary");
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        ["answer without an envelope", "queued answer"]
+    );
+    assert!(
+        chat.input_queue
+            .queued_user_messages
+            .iter()
+            .all(|message| message.source == UserMessageSource::QuestionAnswer)
+    );
+    assert!(!chat.maybe_send_next_queued_input());
+    assert_no_submit_op(&mut ops);
+}
+
+#[tokio::test]
 async fn manual_interrupt_restores_pending_steers_before_queued_messages() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());

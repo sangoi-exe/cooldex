@@ -1834,9 +1834,19 @@ impl App {
         (active_thread_id != primary_thread_id).then_some((active_thread_id, primary_thread_id))
     }
 
+    #[cfg(test)]
     pub(super) fn replay_thread_snapshot(
         &mut self,
+        snapshot: ThreadEventSnapshot,
+        resume_restored_queue: bool,
+    ) {
+        self.replay_activated_thread_snapshot(snapshot, None, resume_restored_queue);
+    }
+
+    pub(super) fn replay_activated_thread_snapshot(
+        &mut self,
         mut snapshot: ThreadEventSnapshot,
+        activated_owner: Option<&str>,
         resume_restored_queue: bool,
     ) {
         let mut reasoning_replay = reasoning_replay::ReasoningReplay::new(&mut snapshot);
@@ -1912,6 +1922,13 @@ impl App {
                 .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let running_owner = activated_owner.filter(|owner| {
+            snapshot
+                .input_state
+                .as_ref()
+                .and_then(ThreadInputState::running_input_owner)
+                == Some(*owner)
+        });
         let mut recovered_input = snapshot
             .input_state
             .as_ref()
@@ -1964,6 +1981,16 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
+        // Merge-safety anchor: historical completions may clear the widget, but cannot retire an omitted owner still bound to the live channel.
+        if let Some(owner) = running_owner
+            && let Some(id) = self.active_thread_id
+            && self.chat_widget.thread_id() == Some(id)
+            && self.can_restore_running_input(id)
+            && (!self.chat_widget.is_agent_turn_running()
+                || self.chat_widget.last_turn_id().is_none())
+        {
+            self.chat_widget.restore_running_input_owner(owner);
+        }
         let model_selection_pending =
             self.model_selection_pending_for_thread(self.chat_widget.thread_id());
         self.chat_widget

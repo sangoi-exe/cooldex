@@ -200,6 +200,7 @@ async fn command_start_before_message_completion_does_not_duplicate_preamble() -
                 &app_server,
                 thread_id,
                 snapshot,
+                /*activated_owner*/ None,
                 /*resume_restored_queue*/ false,
             )?;
             while let Ok(event) = app_events.try_recv() {

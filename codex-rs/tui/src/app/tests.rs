@@ -1750,6 +1750,151 @@ async fn replay_only_thread_keeps_restored_queue_visible() {
     );
 }
 
+// Merge-safety anchor: a same-channel return must not let historical completion release an omitted live owner's queue.
+#[tokio::test]
+async fn cached_side_return_keeps_the_live_owner_until_its_own_terminal() -> Result<()> {
+    for (loaded_history, owner_on_return, outcome) in [
+        (false, Some("A"), TurnStatus::Completed),
+        (true, Some("A"), TurnStatus::Interrupted),
+        (true, Some("C"), TurnStatus::Completed),
+        (true, None, TurnStatus::Completed),
+    ] {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let id = external_writer_fork_tests::saved_conversation(&app)?;
+        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        let session = Box::pin(server.resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            app.resume_model_settings(),
+        ))
+        .await?
+        .session;
+        assert!(session.rollout_path.is_some());
+        let (mut before, _tx, _rx, _submitted) =
+            Box::pin(make_chatwidget_manual_with_sender()).await;
+        before.handle_thread_session(session.clone());
+        before.handle_server_notification(turn_started_notification(id, "A"), None);
+        before.apply_external_edit("follow-up".into());
+        before.handle_key_event(KeyCode::Tab.into());
+        before.apply_external_edit("draft".into());
+        app.agents_overview
+            .input_states
+            .insert(id, before.capture_thread_input_state().unwrap());
+        let turns = if loaded_history {
+            vec![test_turn("B", TurnStatus::Completed, vec![])]
+        } else {
+            Vec::new()
+        };
+        app.enqueue_primary_thread_session(session, turns).await?;
+        let parked = app.agents_overview.input_states.remove(&id).unwrap();
+        app.restore_session_draft(id, parked, None).await;
+        assert_eq!(app.chat_widget.last_turn_id(), Some("A"));
+        let side = ThreadId::new();
+        app.thread_event_channels.insert(
+            side,
+            ThreadEventChannel::new_with_session(
+                8,
+                test_thread_session(side, app.config.cwd.to_path_buf()),
+                Vec::new(),
+            ),
+        );
+        app.side_threads.insert(side, SideThreadState::new(id));
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+        assert_eq!(app.active_thread_id, Some(side));
+        match owner_on_return {
+            Some("C") => {
+                app.enqueue_thread_notification(id, turn_started_notification(id, "C"))
+                    .await?
+            }
+            None => {
+                app.enqueue_thread_notification(
+                    id,
+                    turn_completed_notification(id, "A", outcome.clone()),
+                )
+                .await?
+            }
+            _ => {}
+        }
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
+        assert_eq!(app.active_thread_id, Some(id));
+        if let Some(owner) = owner_on_return {
+            for foreign in [None, Some(if owner == "C" { "A" } else { "foreign" })] {
+                if let Some(other) = foreign {
+                    app.enqueue_thread_notification(
+                        id,
+                        turn_completed_notification(id, other, TurnStatus::Completed),
+                    )
+                    .await?;
+                    app.drain_active_thread_events(&mut tui).await?;
+                }
+                assert_eq!(
+                    app.active_turn_id_for_thread(id).await.as_deref(),
+                    Some(owner)
+                );
+                assert_eq!(app.chat_widget.last_turn_id(), Some(owner));
+                assert!(app.chat_widget.is_agent_turn_running());
+                assert!(app.chat_widget.is_task_running_for_test());
+                assert_eq!(app.chat_widget.queued_user_message_texts(), ["follow-up"]);
+                assert!(
+                    !std::iter::from_fn(|| ops.try_recv().ok())
+                        .any(|op| matches!(op, Op::UserTurn { .. }))
+                );
+                assert!(
+                    !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                        event,
+                        AppEvent::CodexOp(Op::UserTurn { .. })
+                            | AppEvent::SubmitThreadOp {
+                                op: Op::UserTurn { .. },
+                                ..
+                            }
+                            | AppEvent::ReleasePickerInput { .. }
+                    ))
+                );
+            }
+            app.enqueue_thread_notification(
+                id,
+                turn_completed_notification(id, owner, outcome.clone()),
+            )
+            .await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
+        assert_eq!(app.active_turn_id_for_thread(id).await, None);
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        let sent = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::CodexOp(Op::UserTurn { items, .. })
+                | AppEvent::SubmitThreadOp {
+                    op: Op::UserTurn { items, .. },
+                    ..
+                } => Some(items),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if outcome == TurnStatus::Interrupted {
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "follow-up\ndraft"
+            );
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(
+                sent,
+                [vec![UserInput::Text {
+                    text: "follow-up".into(),
+                    text_elements: vec![]
+                }]]
+            );
+        }
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn replay_thread_snapshot_keeps_queue_when_running_state_only_comes_from_snapshot() {
     let (mut app, _app_event_rx, _op_rx) = make_test_app_with_channels().await;
@@ -7160,6 +7305,7 @@ async fn snapshot_thread_switch_discards_queued_previous_history() -> Result<()>
             active_reasoning_item: None,
             input_state: None,
         },
+        /*activated_owner*/ None,
         /*resume_restored_queue*/ false,
     )?;
     assert_eq!(app.pending_thread_switch_resets, 1);

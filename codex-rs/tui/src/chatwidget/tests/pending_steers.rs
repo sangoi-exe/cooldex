@@ -136,7 +136,6 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             task_running: false,
             agent_turn_running: false,
             input_turn_id: None,
-            input_interrupted: false,
         }),
         ThreadInputStateRestoreMode {
             preserve_in_flight_turn: true,
@@ -150,6 +149,97 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
     assert_eq!(
         chat.input_queue.pending_steers,
         VecDeque::from([expected_pending])
+    );
+}
+
+#[tokio::test]
+async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
+    let (mut chat, mut events, mut ops) = make_chatwidget_manual(None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.codex_op_target = CodexOpTarget::AppEvent;
+    let history = |text: &str| {
+        UserMessageHistoryRecord::Override(UserMessageHistoryOverride {
+            text: text.into(),
+            text_elements: vec![],
+        })
+    };
+    let rejected = |text: &str| PendingSteer {
+        history_record: history(text),
+        ..pending_steer("wire steer")
+    };
+    chat.input_queue
+        .pending_steers
+        .push_back(rejected("earlier rejected"));
+    assert!(chat.enqueue_rejected_steer());
+    let uncertain = PendingSteer {
+        client_id: "archived-submission".into(),
+        ..pending_steer("uncertain")
+    };
+    chat.input_queue.pending_steers.push_back(uncertain.clone());
+    chat.input_queue
+        .queued_user_messages
+        .push_back(UserMessage::from("wire queued").into());
+    chat.input_queue
+        .queued_user_message_history_records
+        .push_back(history("earlier queued"));
+    chat.retire_archived_input();
+    handle_turn_started(&mut chat, "B");
+    chat.input_queue
+        .pending_steers
+        .push_back(rejected("later rejected"));
+    assert!(chat.enqueue_rejected_steer());
+    let live = pending_steer("still pending");
+    chat.input_queue.pending_steers.push_back(live.clone());
+    chat.input_queue
+        .queued_user_messages
+        .push_back(UserMessage::from("later queued").into());
+    chat.input_queue
+        .queued_user_message_history_records
+        .push_back(history("later history"));
+    let mode = chat.effective_collaboration_mode();
+    chat.hold_picker_input(
+        PickerInputOrigin {
+            backend_id: crate::backend_id::BackendId::new(),
+            thread_id,
+            model: mode.model().to_string(),
+            effort: mode.reasoning_effort(),
+        },
+        false,
+    );
+    chat.reconcile_recovered_messages(&[uncertain.client_id]);
+    assert_eq!(
+        chat.composer_text_with_pending(),
+        "earlier rejected\nearlier queued"
+    );
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        ["wire steer", "later queued"]
+    );
+    assert_eq!(chat.input_queue.pending_steers, VecDeque::from([live]));
+    assert_eq!(
+        chat.input_queue.rejected_steer_history_records,
+        VecDeque::from([history("later rejected")])
+    );
+    assert_eq!(
+        chat.input_queue.queued_user_message_history_records,
+        VecDeque::from([history("later history")])
+    );
+    assert!(chat.input_queue.queued_user_messages[0].picker_held);
+    assert_eq!(
+        chat.input_queue
+            .picker_input_release
+            .as_ref()
+            .unwrap()
+            .rejected,
+        1
+    );
+    assert_no_submit_op(&mut ops);
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::CodexOp(Op::UserTurn { .. }) | AppEvent::ReleasePickerInput { .. }
+        ))
     );
 }
 

@@ -937,6 +937,16 @@ impl App {
         Ok((AppRunControl::Continue, None))
     }
 
+    pub(super) fn can_restore_running_input(&self, thread_id: ThreadId) -> bool {
+        self.thread_event_channels
+            .get(&thread_id)
+            .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live)
+            && !self.agent_navigation.is_parent_owned(thread_id)
+            && !self.chat_widget.is_external_writer_view()
+            && !self.chat_widget.has_provider_error()
+            && !self.chat_widget.has_misalignment_policy_violation()
+    }
+
     pub(super) async fn restore_session_draft(
         &mut self,
         thread_id: ThreadId,
@@ -946,10 +956,7 @@ impl App {
         // Merge-safety anchor: a same-thread picker draft may bypass the overview map. Reconcile it against the attached page before releasing anything.
         let (writable, running, confirmed) =
             if let Some(channel) = self.thread_event_channels.get(&thread_id) {
-                let writable = channel.attachment() == ThreadEventAttachment::Live
-                    && !self.agent_navigation.is_parent_owned(thread_id)
-                    && !self.chat_widget.is_external_writer_view()
-                    && !self.chat_widget.has_provider_error();
+                let writable = self.can_restore_running_input(thread_id);
                 let mut store = channel.store.lock().await;
                 let confirmed = ThreadEventStore::settle_replay_input(
                     store.turns.iter(),

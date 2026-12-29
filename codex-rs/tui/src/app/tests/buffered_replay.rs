@@ -1233,6 +1233,7 @@ async fn archived_optimistic_echo_settles_once_without_redelivering_the_queue() 
     );
 }
 
+// Merge-safety anchor: a late receipt releases only the archived edits, not a later turn's queued input.
 #[tokio::test]
 async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt() -> Result<()> {
     for (steer, immediate) in [(false, true), (false, false), (true, true), (true, false)] {
@@ -1312,24 +1313,43 @@ async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt
             );
             assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
             assert!(!app.chat_widget.maybe_send_next_queued_input());
-            app.enqueue_thread_notification(
-                id,
-                ServerNotification::ItemCompleted(ItemCompletedNotification::new(
-                    id.to_string(),
-                    "A".into(),
-                    receipt(&client_user_message_id),
-                    None,
-                    0,
-                )),
-            )
-            .await?;
+            app.enqueue_thread_notification(id, turn_started_notification(id, "B"))
+                .await?;
             app.drain_active_thread_events(&mut tui).await?;
+            app.chat_widget
+                .apply_external_edit("later follow-up".into());
+            app.chat_widget
+                .handle_key_event(KeyEvent::from(KeyCode::Tab));
+            app.chat_widget.apply_external_edit("draft".into());
+            for _ in 0..2 {
+                app.enqueue_thread_notification(
+                    id,
+                    ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                        id.to_string(),
+                        "A".into(),
+                        receipt(&client_user_message_id),
+                        None,
+                        0,
+                    )),
+                )
+                .await?;
+                app.drain_active_thread_events(&mut tui).await?;
+                assert_eq!(
+                    app.chat_widget.queued_user_message_texts(),
+                    ["later follow-up"]
+                );
+                assert_eq!(
+                    app.chat_widget.composer_text_with_pending(),
+                    "follow-up\ndraft"
+                );
+            }
+        } else {
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "follow-up\ndraft"
+            );
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
         }
-        assert_eq!(
-            app.chat_widget.composer_text_with_pending(),
-            "follow-up\ndraft"
-        );
-        assert!(app.chat_widget.queued_user_message_texts().is_empty());
         assert!(
             !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
         );
@@ -1339,6 +1359,37 @@ async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt
                 AppEvent::CodexOp(Op::UserTurn { .. }) | AppEvent::ReleasePickerInput { .. }
             ))
         );
+        if !immediate {
+            app.enqueue_thread_notification(
+                id,
+                turn_completed_notification(id, "B", TurnStatus::Completed),
+            )
+            .await?;
+            app.drain_active_thread_events(&mut tui).await?;
+            let submitted = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AppEvent::CodexOp(Op::UserTurn { items, .. }) => Some(items),
+                    AppEvent::ReleasePickerInput { .. } => panic!("unexpected picker release"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                submitted,
+                vec![vec![UserInput::Text {
+                    text: "later follow-up".into(),
+                    text_elements: vec![]
+                }]]
+            );
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "follow-up\ndraft"
+            );
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
+            assert!(
+                !std::iter::from_fn(|| ops.try_recv().ok())
+                    .any(|op| matches!(op, Op::UserTurn { .. }))
+            );
+        }
         server.shutdown().await?;
     }
     Ok(())
@@ -1500,6 +1551,52 @@ async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Re
         assert!(
             !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
         );
+        if receipt && status == TurnStatus::Interrupted {
+            app.chat_widget.apply_external_edit("new turn".into());
+            app.chat_widget
+                .handle_key_event(KeyEvent::from(KeyCode::Enter));
+            let _ = next_user_turn_op(&mut ops);
+            app.chat_widget
+                .handle_server_notification(turn_started_notification(id, "B"), None);
+            app.chat_widget.apply_external_edit("new steer".into());
+            app.chat_widget
+                .handle_key_event(KeyEvent::from(KeyCode::Enter));
+            let _ = next_user_turn_op(&mut ops);
+            let pending = app.chat_widget.capture_thread_input_state().unwrap();
+            assert_eq!(pending.pending_steers.len(), 1);
+            assert!(pending.recovered_queue);
+            let interruption = turn_completed_notification(id, "B", TurnStatus::Interrupted);
+            app.chat_widget
+                .handle_server_notification(interruption.clone(), None);
+            let mut parked = ThreadEventStore::new(4);
+            parked.input_state = Some(pending);
+            parked.push_notification(interruption);
+            for offscreen in [false, true] {
+                if offscreen {
+                    app.restore_session_draft(id, parked.input_state.take().unwrap(), None)
+                        .await;
+                }
+                let recovered = app.chat_widget.capture_thread_input_state().unwrap();
+                assert!(recovered.recovered_queue);
+                assert!(recovered.pending_steers.is_empty());
+                assert_eq!(app.chat_widget.composer_text_with_pending(), "new steer");
+                assert_eq!(app.chat_widget.queued_user_message_texts(), ["follow-up"]);
+                assert!(!app.chat_widget.maybe_send_next_queued_input());
+                app.chat_widget
+                    .handle_server_notification(turn_started_notification(id, "C"), None);
+                app.chat_widget
+                    .handle_key_event(KeyEvent::from(KeyCode::Esc));
+                app.chat_widget.handle_server_notification(
+                    turn_completed_notification(id, "C", TurnStatus::Interrupted),
+                    None,
+                );
+                assert!(
+                    !std::iter::from_fn(|| ops.try_recv().ok())
+                        .any(|op| matches!(op, Op::UserTurn { .. }))
+                );
+                assert_eq!(app.chat_widget.queued_user_message_texts(), ["follow-up"]);
+            }
+        }
     }
     Ok(())
 }
