@@ -37,8 +37,15 @@ impl ThreadInputState {
         self.rejected_steer_history_records
             .truncate(release.rejected);
         let mut retained = 0;
-        self.queued_user_messages.retain(|message| {
+        self.queued_user_messages.retain_mut(|message| {
             if message.picker_held || matches!(message.delivery, MessageDelivery::Unconfirmed(_)) {
+                if let MessageDelivery::Retry {
+                    rejected_before: Some(count),
+                    ..
+                } = &mut message.delivery
+                {
+                    *count = (*count).min(release.rejected);
+                }
                 retained += 1;
                 true
             } else {

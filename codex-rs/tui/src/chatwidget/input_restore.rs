@@ -294,14 +294,14 @@ impl ChatWidget {
                 .remove(index)
                 .unwrap_or(UserMessageHistoryRecord::UserMessageText);
             // Merge-safety anchor: keep each original retry ID until writable selection. Answers and picker boundaries must stay separate.
-            if matches!(message.delivery, MessageDelivery::Retry(_))
+            if let MessageDelivery::Retry { batch, .. } = message.delivery
                 && message.source == UserMessageSource::Prompt
             {
                 let count = queue
                     .iter()
                     .skip(index)
                     .take_while(|next| {
-                        matches!(next.delivery, MessageDelivery::Retry(_))
+                        matches!(next.delivery, MessageDelivery::Retry { batch: next_batch, .. } if next_batch == batch)
                             && next.source == UserMessageSource::Prompt
                             && next.picker_held == message.picker_held
                     })
@@ -317,6 +317,30 @@ impl ChatWidget {
                         ));
                     }
                     (message.user_message, record) = merge_user_messages_with_history_record(group);
+                }
+            }
+            if let MessageDelivery::Retry {
+                batch,
+                rejected_before: Some(_),
+                ..
+            } = message.delivery
+            {
+                // Only an actual dequeue releases this batch. A remaining answer
+                // can still be acknowledged, but cannot interrupt a later edit.
+                for entry in queue {
+                    match &mut entry.delivery {
+                        MessageDelivery::Deferred(owner) if *owner == batch => {
+                            entry.delivery = MessageDelivery::Unsent;
+                        }
+                        MessageDelivery::Retry {
+                            batch: owner,
+                            rejected_before,
+                            ..
+                        } if *owner == batch => {
+                            *rejected_before = None;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Some((message, record))

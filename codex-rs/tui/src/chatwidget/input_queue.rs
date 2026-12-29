@@ -123,7 +123,7 @@ impl InputQueueState {
         if let Some(index) = self
             .queued_user_messages
             .iter()
-            .position(|item| matches!(item.delivery, MessageDelivery::Retry(_)))
+            .position(|item| matches!(item.delivery, MessageDelivery::Retry { .. }))
         {
             return Some(NextInput::Queued(index));
         }

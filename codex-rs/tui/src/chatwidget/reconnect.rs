@@ -65,10 +65,6 @@ impl ChatWidget {
     ) {
         let running = self.turn_lifecycle.agent_turn_running;
         let reconnect_pending = input.as_ref().is_some_and(|input| input.reconnect_pending);
-        let idle = input.as_ref().map_or_else(
-            || !self.input_queue.user_turn_pending_start && !running,
-            |input| !input.user_turn_pending_start && !input.agent_turn_running,
-        );
         if let Some(mut input) = input {
             // Navigation can continue an unresolved recovery while new steers are in flight.
             let needs_receipts = reconnect_pending || input.has_unconfirmed_messages();
@@ -114,7 +110,7 @@ impl ChatWidget {
             );
         }
         if !confirmed_message_ids.is_empty() {
-            self.apply_receipts(confirmed_message_ids, idle);
+            self.reconcile_recovered_messages(confirmed_message_ids);
         }
         if reconnect_pending
             && let Some(message) = self
@@ -138,13 +134,7 @@ impl ChatWidget {
     }
 
     pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
-        let idle =
-            !self.input_queue.user_turn_pending_start && !self.turn_lifecycle.agent_turn_running;
-        self.apply_receipts(confirmed_message_ids, idle);
-    }
-
-    fn apply_receipts(&mut self, confirmed_message_ids: &[String], idle: bool) {
-        self.input_queue.queue_recovery().confirm(idle, |id| {
+        self.input_queue.queue_recovery().confirm(|id| {
             confirmed_message_ids
                 .iter()
                 .any(|confirmed| confirmed == id)

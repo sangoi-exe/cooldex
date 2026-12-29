@@ -169,6 +169,96 @@ async fn interrupted_answer_receipt_releases_only_its_own_hold() {
 }
 
 #[tokio::test]
+async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
+    for (early, second_interrupt) in [(true, false), (false, false), (false, true)] {
+        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.apply_external_edit("uncertain opener".into());
+        chat.handle_key_event(KeyCode::Enter.into());
+        let Op::UserTurn {
+            client_user_message_id: opener,
+            items: opening,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        chat.retire_archived_input();
+        assert!(chat.input_queue.has_unconfirmed_messages());
+        handle_turn_started(&mut chat, "A");
+        assert!(chat.submit_user_message_with_history_record(
+            UserMessage::from("wire rejection"),
+            rejected_history(),
+        ));
+        let _ = next_submit_op(&mut ops);
+        assert!(chat.enqueue_rejected_steer(None));
+        chat.apply_external_edit("first queued".into());
+        chat.handle_key_event(KeyCode::Tab.into());
+        chat.apply_external_edit("selected".into());
+        chat.handle_key_event(KeyCode::Enter.into());
+        let Op::UserTurn {
+            client_user_message_id: selected,
+            items,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        chat.handle_key_event(KeyCode::Esc.into());
+        next_interrupt_op(&mut ops);
+        handle_turn_interrupted(&mut chat, "A");
+        assert_no_submit_op(&mut ops);
+
+        // An uncertain opener blocks automatic release, not an explicit new turn.
+        start_explicit_turn(&mut chat, &mut ops);
+        chat.apply_external_edit("later queued".into());
+        chat.handle_key_event(KeyCode::Tab.into());
+        if early {
+            chat.on_committed_user_message(&items, Some(&selected), false, "A", "first-steer");
+        }
+        if second_interrupt {
+            chat.apply_external_edit("later rejected".into());
+            chat.handle_key_event(KeyCode::Enter.into());
+            let _ = next_submit_op(&mut ops);
+            assert!(chat.enqueue_rejected_steer(None));
+            chat.apply_external_edit("second selected".into());
+            chat.handle_key_event(KeyCode::Enter.into());
+            let _ = next_submit_op(&mut ops);
+            chat.handle_key_event(KeyCode::Esc.into());
+            next_interrupt_op(&mut ops);
+            handle_turn_interrupted(&mut chat, "B");
+        } else {
+            handle_turn_completed(&mut chat, "B", None);
+        }
+        if !early {
+            chat.on_committed_user_message(&items, Some(&selected), false, "A", "first-steer");
+        }
+        assert_no_submit_op(&mut ops);
+        assert_eq!(chat.composer_text_with_pending(), "");
+        chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
+        assert_eq!(
+            chat.composer_text_with_pending(),
+            "original rejected edit\nfirst queued"
+        );
+        let expected: &[&str] = if second_interrupt {
+            &["second selected", "later rejected", "later queued"]
+        } else {
+            &["later queued"]
+        };
+        for &text in expected {
+            let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+                unreachable!()
+            };
+            assert_matches!(items.as_slice(), [UserInput::Text { text: sent, .. }] if sent == text);
+            assert_no_submit_op(&mut ops);
+            handle_turn_started(&mut chat, text);
+            handle_turn_completed(&mut chat, text, None);
+        }
+        assert_no_submit_op(&mut ops);
+    }
+}
+
+#[tokio::test]
 async fn retried_inline_side_steer_stays_literal() {
     for (rejected, after_answer) in [(true, false), (false, false), (false, true)] {
         let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
