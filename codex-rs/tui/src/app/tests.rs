@@ -739,6 +739,7 @@ async fn enqueue_primary_thread_session_replays_buffered_approval_after_attach()
         },
         session_lifecycle::ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     Box::pin(app.select_agent_thread(&mut tui, &mut app_server, thread_id)).await?;
@@ -1088,7 +1089,8 @@ async fn reset_thread_event_state_aborts_listener_tasks() {
         .await
         .expect("listener task should report it started");
 
-    app.reset_thread_event_state().await;
+    app.reset_thread_event_state(crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker)
+        .await;
 
     assert_eq!(
         app.thread_event_listener_tasks
@@ -3457,6 +3459,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
             resumed,
             crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         while app_event_rx.try_recv().is_ok() {}
@@ -7334,6 +7337,7 @@ async fn app_server_thread_replacement_clears_previous_transcript_before_replay(
         },
         session_lifecycle::ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
 
@@ -8563,6 +8567,7 @@ async fn remote_resume_current_cwd_rejection_snapshot() -> Result<()> {
                 thread_id: ThreadId::new(),
                 cwd: None,
             },
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
 
@@ -8608,6 +8613,7 @@ async fn remote_exec_resume_current_cwd_is_rejected() -> Result<()> {
                 thread_id: ThreadId::new(),
                 cwd: None,
             },
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
 
@@ -8649,6 +8655,7 @@ async fn in_app_resume_session_cwd_without_metadata_is_non_fatal() -> Result<()>
                 thread_id: ThreadId::new(),
                 cwd: None,
             },
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
 
@@ -8733,6 +8740,7 @@ async fn remote_resume_keeps_server_only_cwd_out_of_local_config() -> Result<()>
             thread_id: ThreadId::from_string(&thread_id)?,
             cwd: None,
         },
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     ))
     .await?;
 
@@ -8924,7 +8932,12 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
         );
         assert_eq!(app.chat_widget.config_ref().cwd.as_path(), active_cwd);
         let control = app
-            .activate_prepared_session(&mut tui, app_server, prepared)
+            .activate_prepared_session(
+                &mut tui,
+                app_server,
+                prepared,
+                crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+            )
             .await?;
 
         assert!(matches!(control, AppRunControl::Continue));
@@ -9060,8 +9073,13 @@ async fn remembered_current_cwd_stays_at_launch_across_in_app_resumes() -> Resul
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
     for target_session in targets {
-        let control =
-            Box::pin(app.resume_target_session(&mut tui, &mut app_server, target_session)).await?;
+        let control = Box::pin(app.resume_target_session(
+            &mut tui,
+            &mut app_server,
+            target_session,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        ))
+        .await?;
 
         assert!(matches!(control, AppRunControl::Continue));
         assert!(!crate::session_resume::cwds_differ(

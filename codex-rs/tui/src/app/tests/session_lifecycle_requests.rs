@@ -38,6 +38,212 @@ use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
+// Merge-safety anchor: failed dashboard forks leave the original queue live, not parked for replay.
+#[tokio::test]
+async fn refused_overview_fork_keeps_the_source_queue_live() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.config.cwd = app.config.codex_home.join("failure");
+    std::fs::create_dir_all(&app.config.cwd)?;
+    set_test_initial_prompt(&mut app, String::new());
+    app.chat_widget.initial_user_message = None;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, requests, proxy) = record_queued_turns(&app.config).await?;
+    let started = server.start_thread(&app.config).await?;
+    let source = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    app.chat_widget
+        .set_queue_autosend_suppressed(/*suppressed*/ true);
+    app.chat_widget.queue_user_message_with_options(
+        "source only".into(),
+        crate::bottom_pane::QueuedInputAction::Plain,
+        Vec::new(),
+    );
+    app.chat_widget
+        .set_queue_autosend_suppressed(/*suppressed*/ false);
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkAgentsOverviewThread { thread_id: source },
+    ))
+    .await?;
+    assert!(!app.agents_overview.input_states.contains_key(&source));
+    assert!(recorded_params(&requests, "thread/fork").is_empty());
+    let mut ready = None;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, AppEvent::ForkAgentsOverviewThreadReady { .. }) {
+            assert!(ready.replace(event).is_none());
+        } else {
+            assert!(!matches!(
+                event,
+                AppEvent::CodexOp(AppCommand::UserTurn { .. })
+            ));
+        }
+    }
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        ready.expect("dashboard fork continuation"),
+    ))
+    .await?;
+    let forks = recorded_params(&requests, "thread/fork");
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0]["threadId"], source.to_string());
+    assert_eq!(forks[0]["cwd"], app.config.cwd.display().to_string());
+    assert!(app.config.cwd.ends_with("failure"));
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert!(!app.chat_widget.fork_in_progress);
+    assert!(!app.agents_overview.input_states.contains_key(&source));
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["source only"]
+    );
+    assert!(app.chat_widget.maybe_send_next_queued_input());
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let starts = recorded_params(&requests, "turn/start");
+    assert_eq!(starts.len(), 1);
+    assert!(recorded_params(&requests, "turn/steer").is_empty());
+    let turn: codex_app_server_protocol::TurnStartParams =
+        serde_json::from_value(starts[0].clone())?;
+    assert_eq!(turn.thread_id, source.to_string());
+    assert_eq!(
+        turn.input,
+        vec![UserInput::Text {
+            text: "source only".into(),
+            text_elements: Vec::new()
+        }]
+    );
+    // The refusal also arms one unsubscribe failure. No departure should have attempted it.
+    assert!(recorded_params(&requests, "thread/unsubscribe").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+// Merge-safety anchor: an unsuccessful interactive resume cannot resurrect a submitted turn on named return.
+#[tokio::test]
+async fn failed_picker_then_named_return_does_not_resend_the_source_queue() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    set_test_initial_prompt(&mut app, String::new());
+    app.chat_widget.initial_user_message = None;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, requests, proxy) = record_queued_turns(&app.config).await?;
+    let started = server.start_thread(&app.config).await?;
+    let source = started.session.thread_id;
+    let cwd = started.session.cwd.to_path_buf();
+    let item = serde_json::from_str(
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved history"}]}"#,
+    )?;
+    server.thread_inject_items(source, vec![item]).await?;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    while events.try_recv().is_ok() {}
+    app.chat_widget
+        .set_queue_autosend_suppressed(/*suppressed*/ true);
+    for (text, action) in [
+        ("/resume", crate::bottom_pane::QueuedInputAction::ParseSlash),
+        ("send once", crate::bottom_pane::QueuedInputAction::Plain),
+    ] {
+        assert!(
+            app.chat_widget
+                .queue_user_message_with_options(text.into(), action, Vec::new())
+        );
+    }
+    app.chat_widget
+        .set_queue_autosend_suppressed(/*suppressed*/ false);
+    app.chat_widget.maybe_send_next_queued_input();
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(std::mem::take(&mut app.pending_open_resume_picker));
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["send once"]
+    );
+    assert!(recorded_params(&requests, "turn/start").is_empty());
+    let missing = ThreadId::new();
+    let target = SessionTarget {
+        backend_id: server.backend_id(),
+        thread_id: missing,
+        path: None,
+        cwd: Some(cwd.clone()),
+    };
+    Box::pin(app.apply_resume_picker_selection(
+        &mut tui,
+        &mut server,
+        SessionSelection::Resume(target),
+    ))
+    .await?;
+    assert!(
+        recorded_params(&requests, "thread/resume")
+            .iter()
+            .any(|params| params["threadId"] == missing.to_string())
+    );
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert!(!app.agents_overview.input_states.contains_key(&source));
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let starts = recorded_params(&requests, "turn/start");
+    assert_eq!(starts.len(), 1);
+    let turn: codex_app_server_protocol::TurnStartParams =
+        serde_json::from_value(starts[0].clone())?;
+    assert_eq!(turn.thread_id, source.to_string());
+    assert_eq!(turn.cwd.as_deref(), Some(cwd.as_path()));
+    assert_eq!(
+        turn.input,
+        vec![UserInput::Text {
+            text: "send once".into(),
+            text_elements: Vec::new()
+        }]
+    );
+    for notification in [
+        turn_started_notification(source, "queue-turn"),
+        turn_completed_notification(source, "queue-turn", TurnStatus::Completed),
+    ] {
+        app.enqueue_thread_notification(source, notification)
+            .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+    }
+    assert!(!app.chat_widget.is_user_turn_pending_or_running());
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(!app.agents_overview.blank_sessions.contains_key(&source));
+    app.chat_widget
+        .apply_external_edit("unrelated draft".into());
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "unrelated draft"
+    );
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::NewSessionInCurrentWorktree { name: None },
+    ))
+    .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_ne!(app.active_thread_id.expect("fresh attachment"), source);
+    assert!(!app.thread_event_channels.contains_key(&source));
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ResumeSessionByIdOrName(source.to_string()),
+    ))
+    .await?;
+    app.drain_active_thread_events(&mut tui).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert!(
+        recorded_params(&requests, "thread/resume")
+            .iter()
+            .any(|params| params["threadId"] == source.to_string())
+    );
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert_eq!(recorded_params(&requests, "turn/start"), starts);
+    assert!(recorded_params(&requests, "turn/steer").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn overview_fork_delivers_trust_only_to_the_attached_fork() -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
@@ -1300,6 +1506,7 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
             thread_id,
             cwd: None,
         },
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     assert_eq!(recorded_params(&requests, "thread/resume").len(), 1);
@@ -1323,6 +1530,7 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HistoryCapabilities {
     Current,
+    AcceptQueuedTurn,
     RecencySortUnsupported,
     PaginationUnsupported,
     DynamicToolsUnsupported,
@@ -1340,6 +1548,19 @@ pub(super) enum HistoryCapabilities {
     ConfigReadUnknownVoice,
     VoiceCatalogCustom,
     VoiceCatalogUnavailable,
+}
+
+// Record real submissions without sending them to a provider; the test owns the terminal notification.
+pub(super) async fn record_queued_turns(config: &Config) -> Result<RecordingAppServer> {
+    start_recording_app_server_with_history(
+        config,
+        HistoryCapabilities::AcceptQueuedTurn,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+        crate::app_server_session::ThreadParamsMode::Embedded,
+        LoaderOverrides::without_managed_config_for_tests(),
+    )
+    .await
 }
 
 /// Returns and resets `(thread/loaded/list, thread/read)` request counts.
@@ -1563,7 +1784,14 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                             RealtimeRequestBehavior::AcceptSpeech
                                 | RealtimeRequestBehavior::AcceptSpeechAndStallStop
                         ) && request.method == "thread/realtime/appendSpeech");
-                    let response = if fake_realtime_response {
+                    let response = if history_capabilities == HistoryCapabilities::AcceptQueuedTurn
+                        && request.method == "turn/start"
+                    {
+                        JSONRPCMessage::Response(JSONRPCResponse {
+                            id: request_id,
+                            result: serde_json::json!({"turn": test_turn("queue-turn", TurnStatus::InProgress, Vec::new())}),
+                        })
+                    } else if fake_realtime_response {
                         JSONRPCMessage::Response(JSONRPCResponse {
                             id: request_id,
                             result: serde_json::json!({}),
@@ -6132,6 +6360,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads_for_target(
                             thread_id: root_thread_id,
                             cwd: None,
                         },
+                        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
                     )
                     .await?;
 
@@ -6609,7 +6838,13 @@ async fn provider_error_preserves_partial_history_notice() -> Result<()> {
                 thread_id,
                 cwd: None,
             };
-            Box::pin(app.resume_target_session(&mut tui, &mut server, target)).await?;
+            Box::pin(app.resume_target_session(
+                &mut tui,
+                &mut server,
+                target,
+                crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+            ))
+            .await?;
         }
         assert!(app.chat_widget.has_provider_error());
         let notice = std::iter::from_fn(|| events.try_recv().ok())

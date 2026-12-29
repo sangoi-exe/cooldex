@@ -25,6 +25,16 @@ pub(super) enum ThreadAttachPresentation {
     SessionLineage,
 }
 
+/// How much input survives disposal of the outgoing channels. This is independent
+/// of how the incoming thread is presented: a named resume and a picker choice
+/// show the same lineage but only the picker parks the whole session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutgoingInput {
+    QuestionsAndPicker,
+    Displayed,
+    Session,
+}
+
 pub(super) struct PreparedFreshSession {
     pub(super) started: AppServerStartedThread,
     pub(super) config: Config,
@@ -833,7 +843,7 @@ impl App {
         Ok(tui.clear_for_thread_switch()?)
     }
 
-    pub(super) async fn reset_thread_event_state(&mut self) {
+    pub(super) async fn reset_thread_event_state(&mut self, outgoing: OutgoingInput) {
         self.pending_model_default_selection = None;
         let voice_owner = self.voice_owner_thread_id();
         let mut previous_pending = std::mem::take(&mut self.pending_app_server_requests);
@@ -875,7 +885,17 @@ impl App {
         let retained =
             |id: &ThreadId| Some(*id) == voice_owner || self.side_threads.contains_key(id);
         for (id, channel) in &self.thread_event_channels {
+            let displayed = self.active_thread_id == Some(*id);
+            let preserve = outgoing == OutgoingInput::Session
+                || (displayed && outgoing == OutgoingInput::Displayed);
             if retained(id) || self.agents_overview.removed_threads.contains(id) {
+                // A retained side still needs its receiver as well as the dashboard's return state.
+                if preserve
+                    && displayed
+                    && let Some(input) = channel.store.lock().await.input_state.clone()
+                {
+                    self.agents_overview.input_states.insert(*id, input);
+                }
                 continue;
             }
             let mut store = channel.store.lock().await;
@@ -884,7 +904,10 @@ impl App {
                     .questions
                     .take()
                     .and_then(crate::bottom_pane::QuestionState::into_drafts);
-                if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
+                if preserve {
+                    input.questions = drafts;
+                    self.agents_overview.input_states.insert(*id, input);
+                } else if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
                     saved.questions = drafts;
                 } else if let Some(mut held) = input.into_held_picker_input() {
                     held.questions = drafts;
@@ -1207,7 +1230,7 @@ impl App {
             trust,
         } = prepared;
         let trust_cwd = started.session.cwd.to_path_buf();
-        if let Some(thread_id) = self.current_displayed_thread_id()
+        let outgoing = if let Some(thread_id) = self.current_displayed_thread_id()
             && let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id)
         {
             if let Some(channel) = self.thread_event_channels.get(&thread_id)
@@ -1215,10 +1238,10 @@ impl App {
             {
                 blank.session = session.clone();
             }
-            if let Some(input) = self.chat_widget.capture_thread_input_state() {
-                self.agents_overview.input_states.insert(thread_id, input);
-            }
-        }
+            OutgoingInput::Displayed
+        } else {
+            OutgoingInput::QuestionsAndPicker
+        };
         self.detach_current_thread_for_navigation(app_server, Some(started.session.thread_id))
             .await;
         self.local_settings = local_settings;
@@ -1252,6 +1275,7 @@ impl App {
                 started,
                 presentation,
                 initial_user_message,
+                outgoing,
             )
             .await
         {
@@ -1274,6 +1298,7 @@ impl App {
         started: AppServerStartedThread,
         presentation: ThreadAttachPresentation,
         initial_user_message: Option<crate::chatwidget::UserMessage>,
+        outgoing: OutgoingInput,
     ) -> Result<()> {
         // Initial messages are for freshly attached primary threads only. Thread switches and
         // resume/fork flows pass `None` so they cannot replay old history and then auto-submit a new
@@ -1285,7 +1310,6 @@ impl App {
             }
             self.active_thread_rx = Some(receiver);
         }
-        self.store_active_thread_receiver().await;
         self.reset_transcript_state_after_clear();
         tui.clear_pending_history_lines();
         let presentation = match presentation {
@@ -1299,6 +1323,12 @@ impl App {
                 presentation
             }
         };
+        // Merge-safety anchor: a failed selection or clear leaves the live widget
+        // authoritative. Only now can its settled receiver replace any saved copy.
+        self.store_active_thread_receiver().await;
+        if let Some(id) = self.active_thread_id {
+            self.agents_overview.input_states.remove(&id);
+        }
         self.pending_thread_switch_resets += 1;
         self.app_event_tx.send(
             if matches!(presentation, ThreadAttachPresentation::FreshWithDraft) {
@@ -1307,7 +1337,7 @@ impl App {
                 AppEvent::ResetTranscriptForThreadSwitch
             },
         );
-        self.reset_thread_event_state().await;
+        self.reset_thread_event_state(outgoing).await;
         let init = self.chatwidget_init_for_forked_or_resumed_thread(
             tui,
             self.config.clone(),
@@ -1474,6 +1504,7 @@ impl App {
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         target_session: SessionTarget,
+        outgoing: OutgoingInput,
     ) -> Result<AppRunControl> {
         if let Err(error) = target_session.ensure_backend(app_server.backend_id()) {
             self.add_session_picker_error(error.to_string());
@@ -1512,7 +1543,7 @@ impl App {
         let thread_id = target_session.thread_id;
         let switching = self.current_displayed_thread_id() != Some(thread_id);
         let control = self
-            .activate_prepared_session(tui, app_server, prepared)
+            .activate_prepared_session(tui, app_server, prepared, outgoing)
             .await?;
         if switching
             && matches!(control, AppRunControl::Continue)
@@ -1530,6 +1561,7 @@ impl App {
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         prepared: super::resume_preparation::PreparedResume,
+        outgoing: OutgoingInput,
     ) -> Result<AppRunControl> {
         let super::resume_preparation::PreparedResume {
             backend_id,
@@ -1560,11 +1592,11 @@ impl App {
                         channel.attachment() == ThreadEventAttachment::ReplayOnly
                     }));
         // Merge-safety anchor: a same-ID replacement still parks ordinary input before replay so the new page can settle pending receipts.
-        if retain_input && let Some(input) = self.chat_widget.capture_thread_input_state() {
-            self.agents_overview
-                .input_states
-                .insert(resumed_thread_id, input);
-        }
+        let outgoing = if retain_input {
+            OutgoingInput::Displayed
+        } else {
+            outgoing
+        };
         self.detach_current_thread_for_navigation(app_server, Some(resumed_thread_id))
             .await;
         self.local_settings = local_settings;
@@ -1582,6 +1614,7 @@ impl App {
                 resumed,
                 ThreadAttachPresentation::SessionLineage,
                 /*initial_user_message*/ None,
+                outgoing,
             )
             .await
         {

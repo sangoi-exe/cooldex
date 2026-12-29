@@ -4,6 +4,7 @@
 
 use super::App;
 use super::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
+use super::session_lifecycle::OutgoingInput;
 use crate::app_event::AgentsOverviewAction;
 use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
@@ -417,7 +418,8 @@ impl App {
                     self.store_active_thread_receiver().await;
                 }
             }
-            self.reset_thread_event_state().await;
+            self.reset_thread_event_state(OutgoingInput::QuestionsAndPicker)
+                .await;
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,
                 self.config.clone(),

@@ -635,7 +635,16 @@ impl App {
         }
         let attach_widget = App::replace_chat_widget_with_app_server_thread;
         let (lineage, message) = (ThreadAttachPresentation::SessionLineage, None);
-        if let Err(error) = attach_widget(self, tui, started, lineage, message).await {
+        if let Err(error) = attach_widget(
+            self,
+            tui,
+            started,
+            lineage,
+            message,
+            session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        )
+        .await
+        {
             return self.working_directory_error(format!("Could not restore session: {error}"));
         }
         // Merge-safety anchor: a destination notice is published only after its widget replaces the source.

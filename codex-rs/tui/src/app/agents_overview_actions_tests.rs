@@ -677,6 +677,7 @@ async fn hidden_task_stays_hidden_through_activity_and_seed_until_explicit_resum
             path: None,
             cwd: None,
         },
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     assert_eq!(

@@ -120,6 +120,7 @@ sandbox = "unelevated"
             thread_id: saved.session.thread_id,
             cwd: Some(source.path().to_path_buf()),
         },
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     assert_eq!(app.chat_widget.thread_id(), Some(saved.session.thread_id));

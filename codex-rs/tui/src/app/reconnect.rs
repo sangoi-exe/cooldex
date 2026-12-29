@@ -524,12 +524,6 @@ impl App {
             *replacement.store.lock().await = store;
             *channel = replacement;
         }
-        if thread.is_none()
-            && let Some(id) = displayed
-            && let Some(input) = input.clone()
-        {
-            self.agents_overview.input_states.insert(id, input);
-        }
         if let Some(mut started) = thread {
             let id = started.session.thread_id;
             if pending_displayed_profile.is_none()
@@ -596,6 +590,13 @@ impl App {
                 self.schedule_recap_check(id, Instant::now());
             }
         } else {
+            // A reactivated receiver already owns the input. Only an unavailable
+            // conversation without a receiver needs a saved copy for a later return.
+            if let Some(id) = displayed
+                && let Some(input) = input.clone()
+            {
+                self.agents_overview.input_states.insert(id, input);
+            }
             self.active_thread_id = None;
             self.active_thread_rx = None;
             self.primary_thread_id = None;

@@ -90,17 +90,30 @@ async fn async_answer_source_reaches_steer_and_fallback_start() -> Result<()> {
     Ok(())
 }
 
+enum FreshPicker {
+    Confirmed,
+    AfterFailedResume,
+    ReceiptBeforeDisposal,
+    ReceiptAfterDisposal,
+}
+
 enum PickerSelection {
     LeaveBeforeRelease,
     ConfirmOffscreen,
     StayOnOrigin,
-    FreshInCurrentCheckout,
+    FreshInCurrentCheckout(FreshPicker),
     CancelPendingCheckout,
 }
 
 // Merge-safety anchor: a selection ahead of picker release must not dispatch a held edit before departure.
 async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<()> {
     let queued_text = "queued for the origin";
+    let interrupted = matches!(
+        selection,
+        PickerSelection::FreshInCurrentCheckout(
+            FreshPicker::ReceiptBeforeDisposal | FreshPicker::ReceiptAfterDisposal
+        )
+    );
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     set_test_initial_prompt(&mut app, String::new());
     app.chat_widget.initial_user_message = None;
@@ -128,7 +141,7 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         .await?;
     let started = server.start_thread(&origin_config).await?;
     let thread_id = started.session.thread_id;
-    if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+    if matches!(selection, PickerSelection::FreshInCurrentCheckout(_)) {
         let saved_item = serde_json::from_str(
             r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved picker history"}]}"#,
         )?;
@@ -148,6 +161,57 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
     let mut tui = crate::tui::test_support::make_test_tui()?;
     while events.try_recv().is_ok() {}
 
+    if matches!(
+        selection,
+        PickerSelection::FreshInCurrentCheckout(FreshPicker::AfterFailedResume)
+    ) {
+        let missing = SessionTarget {
+            backend_id: server.backend_id(),
+            thread_id: ThreadId::new(),
+            path: None,
+            cwd: Some(app.config.cwd.to_path_buf()),
+        };
+        let missing_id = missing.thread_id.to_string();
+        Box::pin(app.apply_resume_picker_selection(
+            &mut tui,
+            &mut server,
+            SessionSelection::Resume(missing),
+        ))
+        .await?;
+        assert!(
+            session_lifecycle_requests::recorded_params(&requests, "thread/resume")
+                .iter()
+                .any(|params| params["threadId"] == missing_id)
+        );
+        assert_eq!(app.active_thread_id, Some(thread_id));
+        assert!(!app.agents_overview.input_states.contains_key(&thread_id));
+    }
+    let older = if interrupted {
+        let receipt = intercept_picker_submission(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            thread_id,
+            "older",
+            "older opener",
+        )
+        .await?;
+        app.chat_widget.retire_archived_input();
+        assert!(
+            app.chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .has_unconfirmed_messages()
+        );
+        app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "active"))
+            .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        Some(receipt)
+    } else {
+        None
+    };
+
     app.chat_widget
         .set_queue_autosend_suppressed(/*suppressed*/ true);
     Box::pin(app.handle_event(
@@ -163,15 +227,14 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
     app.chat_widget
         .restore_user_message_to_composer(queued_text.into());
     app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    assert_eq!(
-        app.chat_widget.queued_user_message_texts(),
+    let expected_queue = if interrupted {
+        vec!["older opener", queued_text]
+    } else {
         vec![queued_text]
-    );
+    };
+    assert_eq!(app.chat_widget.queued_user_message_texts(), expected_queue);
     Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::SettingsSelectionSettled)).await?;
-    assert_eq!(
-        app.chat_widget.queued_user_message_texts(),
-        vec![queued_text]
-    );
+    assert_eq!(app.chat_widget.queued_user_message_texts(), expected_queue);
     assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
 
@@ -208,14 +271,8 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     }
     let departure = match selection {
-        PickerSelection::FreshInCurrentCheckout => {
+        PickerSelection::FreshInCurrentCheckout(_) => {
             assert!(!app.agents_overview.blank_sessions.contains_key(&thread_id));
-            app.chat_widget
-                .restore_user_message_to_composer("unrelated draft".into());
-            assert_eq!(
-                app.chat_widget.composer_text_with_pending(),
-                "unrelated draft"
-            );
             AppEvent::NewSessionInCurrentWorktree { name: None }
         }
         PickerSelection::CancelPendingCheckout => {
@@ -245,7 +302,7 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
             app.admit_foreground_switch(server.backend_id(), departure, &events)
                 .is_none()
         );
-    } else {
+    } else if !interrupted {
         app.app_event_tx.send(departure);
     }
     if matches!(selection, PickerSelection::ConfirmOffscreen) {
@@ -276,6 +333,74 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
     )
     .await?;
     assert!(app.pending_model_default_selection.is_none());
+    let mut late_receipt = None;
+    if interrupted {
+        let (_, posted) = drive_picker_events(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            &mut other_backend,
+            thread_id,
+            &mut exercised_other_backend,
+        )
+        .await?;
+        assert_eq!(posted, 0);
+        assert!(
+            app.chat_widget
+                .picker_input_matches(&crate::chatwidget::PickerInputOrigin {
+                    backend_id: server.backend_id(),
+                    thread_id,
+                    model: "gpt-5.6-terra".into(),
+                    effort: Some(ReasoningEffortConfig::High),
+                })
+        );
+        let receipt = intercept_picker_submission(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            thread_id,
+            "active",
+            "selected steer",
+        )
+        .await?;
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        assert!(matches!(
+            next_picker_command(&mut app, &mut events, &mut tui, &mut server, thread_id).await?,
+            AppCommand::Interrupt
+        ));
+        app.enqueue_thread_notification(
+            thread_id,
+            turn_completed_notification(thread_id, "active", TurnStatus::Interrupted),
+        )
+        .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            vec!["selected steer", "older opener", queued_text]
+        );
+        if matches!(
+            selection,
+            PickerSelection::FreshInCurrentCheckout(FreshPicker::ReceiptBeforeDisposal)
+        ) {
+            app.enqueue_thread_notification(thread_id, receipt).await?;
+            app.drain_active_thread_events(&mut tui).await?;
+            assert_eq!(app.chat_widget.queued_user_message_texts(), expected_queue);
+        } else {
+            late_receipt = Some(receipt);
+        }
+        app.app_event_tx
+            .send(AppEvent::NewSessionInCurrentWorktree { name: None });
+    }
+    if matches!(selection, PickerSelection::FreshInCurrentCheckout(_)) {
+        app.chat_widget
+            .restore_user_message_to_composer("unrelated draft".into());
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "unrelated draft"
+        );
+    }
     let (deferred_release, posted_turns) = drive_picker_events(
         &mut app,
         &mut events,
@@ -286,14 +411,14 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         &mut exercised_other_backend,
     )
     .await?;
-    if !matches!(selection, PickerSelection::ConfirmOffscreen) {
+    if !interrupted && !matches!(selection, PickerSelection::ConfirmOffscreen) {
         assert!(
             deferred_release,
             "selection must precede the confirmed release"
         );
     }
     let destination = match selection {
-        PickerSelection::FreshInCurrentCheckout => {
+        PickerSelection::FreshInCurrentCheckout(_) => {
             let fresh = app.active_thread_id.expect("fresh thread attached");
             assert_ne!(fresh, thread_id);
             assert_ne!(fresh, other);
@@ -314,13 +439,13 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         }));
 
         app.app_event_tx.send(
-            if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+            if matches!(selection, PickerSelection::FreshInCurrentCheckout(_)) {
                 AppEvent::SelectAgentsOverviewThread { thread_id }
             } else {
                 AppEvent::SelectAgentThread(thread_id)
             },
         );
-        drive_picker_events(
+        let (_, posted) = drive_picker_events(
             &mut app,
             &mut events,
             &mut tui,
@@ -330,52 +455,162 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
             &mut exercised_other_backend,
         )
         .await?;
+        if interrupted {
+            assert_eq!(posted, 0);
+        }
     }
     assert_eq!(app.active_thread_id, Some(thread_id));
-    if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+    if matches!(selection, PickerSelection::FreshInCurrentCheckout(_)) {
         assert_eq!(app.chat_widget.composer_text_with_pending(), "");
     }
-    assert!(
-        exercised_other_backend,
-        "the actual origin release was checked against the other backend"
-    );
+    if let Some(older) = older {
+        assert_eq!(app.chat_widget.current_model(), "gpt-5.6-terra");
+        assert_eq!(
+            app.chat_widget.current_reasoning_effort(),
+            Some(ReasoningEffortConfig::High)
+        );
+        for receipt in late_receipt.into_iter().chain([older]) {
+            assert!(
+                app.chat_widget
+                    .capture_thread_input_state()
+                    .unwrap()
+                    .has_unconfirmed_messages()
+            );
+            assert_eq!(app.chat_widget.queued_user_message_texts(), expected_queue);
+            app.enqueue_thread_notification(thread_id, receipt).await?;
+            let (_, posted) = drive_picker_events(
+                &mut app,
+                &mut events,
+                &mut tui,
+                &mut server,
+                &mut other_backend,
+                thread_id,
+                &mut exercised_other_backend,
+            )
+            .await?;
+            assert_eq!(posted, 0);
+        }
+        assert_eq!(app.chat_widget.composer_text_with_pending(), queued_text);
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        let state = app.chat_widget.capture_thread_input_state().unwrap();
+        assert!(!state.has_unconfirmed_messages());
+        assert!(state.pending_steers.is_empty());
+    } else {
+        assert!(
+            exercised_other_backend,
+            "the actual origin release was checked against the other backend"
+        );
+    }
     assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/start").is_empty());
     assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/steer").is_empty());
     let turns = session_lifecycle_requests::recorded_params(&requests, "turn/start");
-    assert_eq!(turns.len(), 1);
     assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
-    let turn: codex_app_server_protocol::TurnStartParams =
-        serde_json::from_value(turns[0].clone())?;
-    assert_eq!(turn.thread_id, thread_id.to_string());
-    assert_eq!(turn.cwd.as_deref(), Some(origin_cwd.as_path()));
-    assert_eq!(turn.model.as_deref(), Some("gpt-5.6-terra"));
-    assert_eq!(turn.effort, Some(ReasoningEffortConfig::High));
-    assert_eq!(
-        turn.input,
-        vec![UserInput::Text {
-            text: queued_text.into(),
-            text_elements: Vec::new()
-        }]
-    );
-    let mode = turn.collaboration_mode.expect("confirmed Default mode");
-    assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Default);
-    assert_eq!(mode.model(), "gpt-5.6-terra");
-    assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
-    assert_eq!(
-        app.transcript_cells
-            .iter()
-            .filter(
-                |cell| lines_to_single_string(&cell.display_lines(/*width*/ 100))
-                    .contains(queued_text)
-            )
-            .count(),
-        1
-    );
+    if interrupted {
+        assert!(turns.is_empty());
+    } else {
+        assert_eq!(turns.len(), 1);
+        let turn: codex_app_server_protocol::TurnStartParams =
+            serde_json::from_value(turns[0].clone())?;
+        assert_eq!(turn.thread_id, thread_id.to_string());
+        assert_eq!(turn.cwd.as_deref(), Some(origin_cwd.as_path()));
+        assert_eq!(turn.model.as_deref(), Some("gpt-5.6-terra"));
+        assert_eq!(turn.effort, Some(ReasoningEffortConfig::High));
+        assert_eq!(
+            turn.input,
+            vec![UserInput::Text {
+                text: queued_text.into(),
+                text_elements: Vec::new()
+            }]
+        );
+        let mode = turn.collaboration_mode.expect("confirmed Default mode");
+        assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Default);
+        assert_eq!(mode.model(), "gpt-5.6-terra");
+        assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
+        assert_eq!(
+            app.transcript_cells
+                .iter()
+                .filter(
+                    |cell| lines_to_single_string(&cell.display_lines(/*width*/ 100))
+                        .contains(queued_text)
+                )
+                .count(),
+            1
+        );
+    }
     server.shutdown().await?;
     other_backend.shutdown().await?;
     proxy.await??;
     other_proxy.await??;
     Ok(())
+}
+
+// Intercept the opener, steer and interrupt so the fixture controls receipt and terminal order.
+async fn next_picker_command(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+    thread_id: ThreadId,
+) -> Result<AppCommand> {
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AppEvent::CodexOp(op @ (AppCommand::UserTurn { .. } | AppCommand::Interrupt)) => {
+                return Ok(op);
+            }
+            AppEvent::SubmitThreadOp {
+                thread_id: target,
+                op: op @ (AppCommand::UserTurn { .. } | AppCommand::Interrupt),
+            } => {
+                assert_eq!(target, thread_id);
+                return Ok(op);
+            }
+            event => {
+                Box::pin(app.handle_event(tui, server, event)).await?;
+            }
+        }
+    }
+    panic!("expected a posted turn or interrupt")
+}
+
+async fn intercept_picker_submission(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+    thread_id: ThreadId,
+    turn: &str,
+    text: &str,
+) -> Result<ServerNotification> {
+    app.chat_widget.apply_external_edit(text.into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let AppCommand::UserTurn {
+        items,
+        client_user_message_id,
+        ..
+    } = next_picker_command(app, events, tui, server, thread_id).await?
+    else {
+        panic!("expected a posted turn for {text}");
+    };
+    assert_eq!(
+        items,
+        [UserInput::Text {
+            text: text.into(),
+            text_elements: Vec::new()
+        }]
+    );
+    Ok(ServerNotification::ItemCompleted(
+        codex_app_server_protocol::ItemCompletedNotification::new(
+            thread_id.to_string(),
+            turn.into(),
+            ThreadItemPayload::UserMessage {
+                id: format!("{turn}-receipt"),
+                client_id: Some(client_user_message_id),
+                content: items,
+            },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
+    ))
 }
 
 async fn drive_picker_events(
@@ -442,7 +677,14 @@ async fn drive_picker_events(
             assert!(!*exercised_other_backend);
             assert_eq!(posted_turns, 0);
         }
-        if matches!(event, AppEvent::CodexOp(AppCommand::UserTurn { .. })) {
+        if matches!(
+            event,
+            AppEvent::CodexOp(AppCommand::UserTurn { .. })
+                | AppEvent::SubmitThreadOp {
+                    op: AppCommand::UserTurn { .. },
+                    ..
+                }
+        ) {
             posted_turns += 1;
         }
         Box::pin(app.handle_event(tui, server, event)).await?;
@@ -453,7 +695,34 @@ async fn drive_picker_events(
 #[tokio::test]
 async fn current_checkout_preserves_only_picker_input_until_nonblank_origin_returns() -> Result<()>
 {
-    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout).await
+    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout(
+        FreshPicker::Confirmed,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn failed_resume_does_not_hide_later_current_checkout_picker_input() -> Result<()> {
+    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout(
+        FreshPicker::AfterFailedResume,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn current_checkout_returns_picker_edit_after_retry_receipt_before_disposal() -> Result<()> {
+    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout(
+        FreshPicker::ReceiptBeforeDisposal,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn current_checkout_returns_picker_edit_after_retry_receipt_after_disposal() -> Result<()> {
+    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout(
+        FreshPicker::ReceiptAfterDisposal,
+    ))
+    .await
 }
 
 #[tokio::test]

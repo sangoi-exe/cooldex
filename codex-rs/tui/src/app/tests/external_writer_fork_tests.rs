@@ -356,6 +356,7 @@ async fn external_writer_fork_opens_editable_thread_without_taking_source_lease(
         original,
         crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     ))
     .await?;
     assert!(app.chat_widget.queued_user_message_texts().is_empty());

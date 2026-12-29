@@ -2521,7 +2521,13 @@ async fn check_provider_resume_retries(reopen_via: ProviderResumeRoute) -> Resul
             thread_id,
             cwd: None,
         };
-        Box::pin(app.resume_target_session(&mut tui, &mut server, target.clone())).await?;
+        Box::pin(app.resume_target_session(
+            &mut tui,
+            &mut server,
+            target.clone(),
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        ))
+        .await?;
         assert!(app.chat_widget.has_provider_error());
         assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
         let turns = app.thread_event_channels[&thread_id]
@@ -2577,8 +2583,13 @@ async fn check_provider_resume_retries(reopen_via: ProviderResumeRoute) -> Resul
                     .await?;
                 }
                 ProviderResumeRoute::SameThread => {
-                    Box::pin(app.resume_target_session(&mut tui, &mut server, target.clone()))
-                        .await?;
+                    Box::pin(app.resume_target_session(
+                        &mut tui,
+                        &mut server,
+                        target.clone(),
+                        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+                    ))
+                    .await?;
                 }
             }
             let input = app.chat_widget.capture_thread_input_state().unwrap();

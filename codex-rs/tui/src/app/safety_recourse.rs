@@ -81,9 +81,6 @@ pub(super) async fn continue_with_rewrite(
             "the fork boundary could not be verified"
         );
         app.config = config;
-        if let Some(input) = app.chat_widget.capture_thread_input_state() {
-            app.agents_overview.input_states.insert(thread_id, input);
-        }
         app.retain_subscriptions_for_fork();
         attached_fork = Some(fork_id);
         app.replace_chat_widget_with_app_server_thread(
@@ -91,6 +88,7 @@ pub(super) async fn continue_with_rewrite(
             started,
             ThreadAttachPresentation::SessionLineage,
             /*initial_user_message*/ None,
+            session_lifecycle::OutgoingInput::Displayed,
         )
         .await?;
         if let Some(selection) = &selected_profile {

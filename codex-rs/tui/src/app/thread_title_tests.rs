@@ -291,6 +291,7 @@ async fn check_thread_title_generation(scenario: TitleScenario) -> color_eyre::R
         started,
         ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     app.ensure_thread_channel(thread_id)

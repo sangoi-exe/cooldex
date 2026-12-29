@@ -158,12 +158,13 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 let thread_id = target_session.thread_id;
-                let switching_threads = self.current_displayed_thread_id() != Some(thread_id);
-                if switching_threads {
-                    self.capture_session_inputs().await;
-                }
                 if let AppRunControl::Exit(reason) = self
-                    .resume_target_session(tui, app_server, target_session)
+                    .resume_target_session(
+                        tui,
+                        app_server,
+                        target_session,
+                        session_lifecycle::OutgoingInput::Session,
+                    )
                     .await?
                 {
                     return Ok(AppRunControl::Exit(reason));

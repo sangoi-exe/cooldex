@@ -704,11 +704,6 @@ impl App {
                     if store.active_turn_id().is_some() {
                         previous_running_thread_ids.push(*thread_id);
                     }
-                    if let Some(input_state) = store.input_state.clone() {
-                        self.agents_overview
-                            .input_states
-                            .insert(*thread_id, input_state);
-                    }
                     let requests: Vec<_> = store
                         .pending_replay_requests()
                         .into_iter()
@@ -726,13 +721,6 @@ impl App {
                 {
                     previous_running_thread_ids.push(*thread_id);
                 }
-            }
-            if let Some(active_thread_id) = previous_displayed_thread_id
-                && let Some(input_state) = self.chat_widget.capture_thread_input_state()
-            {
-                self.agents_overview
-                    .input_states
-                    .insert(active_thread_id, input_state);
             }
             for (thread_id, requests) in previous_pending_requests {
                 self.agents_overview
@@ -807,6 +795,7 @@ impl App {
                     resumed,
                     presentation,
                     /*initial_user_message*/ None,
+                    session_lifecycle::OutgoingInput::Session,
                 )
                 .await
             {

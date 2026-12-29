@@ -461,7 +461,12 @@ impl App {
             }
             destination.set_picker_restore(restored);
             let control = self
-                .activate_prepared_session(tui, destination, prepared)
+                .activate_prepared_session(
+                    tui,
+                    destination,
+                    prepared,
+                    session_lifecycle::OutgoingInput::QuestionsAndPicker,
+                )
                 .await;
             destination.set_picker_restore(None);
             let control = control?;

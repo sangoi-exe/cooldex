@@ -90,6 +90,7 @@ async fn command_start_before_message_completion_does_not_duplicate_preamble() -
         started,
         super::super::session_lifecycle::ThreadAttachPresentation::Fresh,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     while app_events.try_recv().is_ok() {}

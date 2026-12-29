@@ -236,6 +236,7 @@ impl App {
                 started,
                 ThreadAttachPresentation::SessionLineage,
                 /*initial_user_message*/ None,
+                session_lifecycle::OutgoingInput::QuestionsAndPicker,
             )
             .await
         {

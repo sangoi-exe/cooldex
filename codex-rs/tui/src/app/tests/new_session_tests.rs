@@ -786,8 +786,13 @@ async fn provider_continuation_starts_current_provider_and_drafts_saved_referenc
             thread_id: source_id,
             cwd: None,
         };
-        app.resume_target_session(&mut tui, &mut server, target)
-            .await?;
+        app.resume_target_session(
+            &mut tui,
+            &mut server,
+            target,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        )
+        .await?;
         assert!(app.chat_widget.has_provider_error());
         let path = app.chat_widget.rollout_path().expect("saved history path");
         let original_history = std::fs::read(&path)?;

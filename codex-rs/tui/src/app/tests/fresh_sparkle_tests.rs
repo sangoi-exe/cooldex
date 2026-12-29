@@ -146,6 +146,7 @@ async fn only_a_confirmed_empty_new_task_shows_the_sparkle() -> Result<()> {
             thread,
             presentation,
             initial_message,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         assert_eq!(visible(&app.chat_widget), scenario == "fresh", "{scenario}");
@@ -174,6 +175,7 @@ async fn disconnected_sparkle_input_routed_by_app_consumes_the_opportunity_witho
                 started(model),
                 ThreadAttachPresentation::Fresh,
                 /*initial_user_message*/ None,
+                crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
             )
             .await?;
             assert_eq!(visible(&app.chat_widget), model == "gpt-6-astra");
@@ -232,6 +234,7 @@ async fn commands_can_precede_the_sparkle_but_inserted_or_typed_drafts_cannot() 
             thread,
             ThreadAttachPresentation::Fresh,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         assert!(!visible(&app.chat_widget));
@@ -315,6 +318,7 @@ async fn overlays_shortcuts_and_key_chords_leave_the_main_sparkle_untouched() ->
         started("gpt-6-astra"),
         ThreadAttachPresentation::Fresh,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     let keymap_config = toml::from_str("[global]\ntoggle_raw_output = [\"ctrl-x r\"]")?;
@@ -416,6 +420,7 @@ async fn only_confirmed_picker_model_changes_can_arm_the_sparkle() -> Result<()>
             thread,
             ThreadAttachPresentation::Fresh,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         assert!(!visible(&app.chat_widget));
@@ -475,6 +480,7 @@ async fn only_confirmed_picker_model_changes_can_arm_the_sparkle() -> Result<()>
                     started("gpt-5.5"),
                     ThreadAttachPresentation::Fresh,
                     /*initial_user_message*/ None,
+                    crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
                 )
                 .await?;
                 app.chat_widget.set_model("gpt-6-astra");
@@ -527,6 +533,7 @@ async fn astra_picker_confirms_the_model_at_application_after_an_automatic_updat
             thread,
             ThreadAttachPresentation::Fresh,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         if switches_away {
@@ -633,6 +640,7 @@ fn astra_picker_xhigh_applies_on_a_bounded_stack() -> Result<()> {
                     thread,
                     ThreadAttachPresentation::Fresh,
                     /*initial_user_message*/ None,
+                    crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
                 ))
                 .await?;
 
@@ -704,6 +712,7 @@ async fn session_only_astra_picker_shows_stars_only_on_an_untouched_task() -> Re
             thread,
             ThreadAttachPresentation::Fresh,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         assert!(!visible(&app.chat_widget));
@@ -783,6 +792,7 @@ async fn a_read_only_command_can_return_to_active_stars_but_mention_ends_them() 
         started("gpt-6-astra"),
         ThreadAttachPresentation::Fresh,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     assert!(visible(&app.chat_widget));

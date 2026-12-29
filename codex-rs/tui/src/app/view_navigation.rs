@@ -29,7 +29,52 @@ pub(super) enum Direction {
 
 struct ForegroundSwitch {
     source: Destination,
+    action: ForegroundAction,
     event: AppEvent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForegroundAction {
+    Depart,
+    Fork,
+    SubmitSide,
+    CloseSide,
+}
+
+impl ForegroundAction {
+    // Merge-safety anchor: classify at the first event that can commit a departure,
+    // before selecting a fork source or posting a higher-priority continuation.
+    fn for_event(event: &AppEvent) -> Option<Self> {
+        match event {
+            AppEvent::StartSide {
+                user_message: Some(_),
+                ..
+            } => Some(Self::SubmitSide),
+            AppEvent::SwitchSideConversation { close: true, .. } => Some(Self::CloseSide),
+            AppEvent::ForkCurrentSession { .. }
+            | AppEvent::ForkAgentsOverviewThread { .. }
+            | AppEvent::ForkAgentsOverviewThreadReady { .. } => Some(Self::Fork),
+            AppEvent::SelectAgentsOverviewThread { .. }
+            | AppEvent::NewAgentsOverviewSession { .. }
+            | AppEvent::NewAgentsOverviewWorktree { .. }
+            | AppEvent::AgentsOverviewWorktreeCreated(Ok(_))
+            | AppEvent::OpenResumePicker
+            | AppEvent::ResumeSessionByIdOrName(_)
+            | AppEvent::NewSession { .. }
+            | AppEvent::ClearUi { .. }
+            | AppEvent::ChooseNewSessionCheckout { .. }
+            | AppEvent::NewSessionInCurrentWorktree { .. }
+            | AppEvent::ChangeWorkingDirectory { .. }
+            | AppEvent::StartManagedWorktree { .. }
+            | AppEvent::ManagedWorktreeCreated(_)
+            | AppEvent::SelectAgentThread(_)
+            | AppEvent::SwitchSideConversation { close: false, .. }
+            | AppEvent::StartSide {
+                user_message: None, ..
+            } => Some(Self::Depart),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -245,25 +290,10 @@ impl App {
             }
             return Some(AppEvent::ReleasePickerInput { origin, kind });
         }
-        if !matches!(
-            event,
-            AppEvent::SelectAgentsOverviewThread { .. }
-                | AppEvent::NewAgentsOverviewSession { .. }
-                | AppEvent::AgentsOverviewWorktreeCreated(Ok(_))
-                | AppEvent::OpenResumePicker
-                | AppEvent::ResumeSessionByIdOrName(_)
-                | AppEvent::NewSession { .. }
-                | AppEvent::ClearUi { .. }
-                | AppEvent::ChooseNewSessionCheckout { .. }
-                | AppEvent::NewSessionInCurrentWorktree { .. }
-                | AppEvent::ForkCurrentSession { .. }
-                | AppEvent::SelectAgentThread(_)
-                | AppEvent::SwitchSideConversation { .. }
-                | AppEvent::StartSide { .. }
-        ) {
+        let Some(action) = ForegroundAction::for_event(&event) else {
             return Some(event);
-        }
-        if self.navigation.switch.is_none() && !self.switch_busy(&event, events) {
+        };
+        if self.navigation.switch.is_none() && !self.switch_busy(action, events) {
             return Some(event);
         }
         if let AppEvent::AgentsOverviewWorktreeCreated(Ok(checkout)) = event {
@@ -273,47 +303,63 @@ impl App {
             // Merge-safety anchor: completion can dispatch a queued slash command while a
             // side submission is waiting. Refuse the competing departure before it can
             // replace the only widget able to restore that submission.
-            let inline = |event: &AppEvent| {
-                matches!(
-                    event,
-                    AppEvent::StartSide {
-                        user_message: Some(_),
-                        ..
-                    }
-                )
+            let mut refused = ForegroundSwitch {
+                source,
+                action,
+                event,
             };
-            let mut refused = event;
-            if inline(&refused) && !inline(&pending.event) && pending.source == source {
-                std::mem::swap(&mut refused, &mut pending.event);
+            if action == ForegroundAction::SubmitSide
+                && pending.action != ForegroundAction::SubmitSide
+                && pending.source == source
+            {
+                std::mem::swap(&mut refused, pending);
             }
-            let kept_side = inline(&pending.event);
-            match refused {
-                AppEvent::StartSide { user_message, .. } => {
-                    self.restore_side_user_message(user_message)
-                }
-                AppEvent::ForkCurrentSession { .. } => self.chat_widget.fork_in_progress = false,
-                _ => {}
-            }
-            if kept_side {
+            let kept = pending.action;
+            self.cancel_foreground_switch(refused);
+            if kept == ForegroundAction::SubmitSide {
                 self.chat_widget.add_error_message(
                     "Another conversation change was skipped to keep the side message on its original conversation.".into(),
                 );
             }
         } else {
-            if matches!(event, AppEvent::ForkCurrentSession { .. }) {
+            if action == ForegroundAction::Fork {
                 self.chat_widget.fork_in_progress = true;
             }
-            self.navigation.switch = Some(Box::new(ForegroundSwitch { source, event }));
+            self.navigation.switch = Some(Box::new(ForegroundSwitch {
+                source,
+                action,
+                event,
+            }));
         }
         None
     }
 
+    fn cancel_foreground_switch(&mut self, refused: ForegroundSwitch) {
+        if refused.action == ForegroundAction::Fork {
+            self.chat_widget.fork_in_progress = self
+                .navigation
+                .switch
+                .as_ref()
+                .is_some_and(|pending| pending.action == ForegroundAction::Fork);
+        }
+        match refused.event {
+            AppEvent::StartSide {
+                parent_thread_id,
+                user_message,
+            } if self.current_displayed_thread_id() == Some(parent_thread_id) => {
+                self.restore_side_user_message(user_message);
+            }
+            AppEvent::ManagedWorktreeCreated(created) => self.decline_managed_worktree(*created),
+            _ => {}
+        }
+    }
+
     fn switch_busy(
         &self,
-        event: &AppEvent,
+        action: ForegroundAction,
         events: &tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     ) -> bool {
-        if matches!(event, AppEvent::SwitchSideConversation { close: true, .. }) {
+        if action == ForegroundAction::CloseSide {
             // Finish posted operations, but do not release another prompt from the closing side.
             return !events.is_empty();
         }
@@ -327,7 +373,7 @@ impl App {
     ) -> Option<AppEvent> {
         if let Some(pending) = self.navigation.switch.as_ref() {
             let same_source = self.displayed_conversation(backend) == Some(pending.source);
-            if same_source && !self.reconnect.offline && self.switch_busy(&pending.event, events) {
+            if same_source && !self.reconnect.offline && self.switch_busy(pending.action, events) {
                 return None;
             }
             let pending = self
@@ -338,12 +384,7 @@ impl App {
             if same_source && !self.reconnect.offline {
                 return Some(pending.event);
             }
-            if same_source && matches!(pending.event, AppEvent::ForkCurrentSession { .. }) {
-                self.chat_widget.fork_in_progress = false;
-            }
-            if same_source && let AppEvent::StartSide { user_message, .. } = pending.event {
-                self.restore_side_user_message(user_message);
-            }
+            self.cancel_foreground_switch(*pending);
         }
         if !self.reconnect.offline && self.foreground_busy(events) {
             return None;

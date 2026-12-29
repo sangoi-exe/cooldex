@@ -233,6 +233,7 @@ async fn safety_recourse_handles_a_policy_block() -> Result<()> {
             started,
             ThreadAttachPresentation::SessionLineage,
             /*initial_user_message*/ None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
         )
         .await?;
         let selected_model = "gpt-5.1";
@@ -480,6 +481,7 @@ stream_max_retries = 0
         started,
         ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     while app_event_rx.try_recv().is_ok() {}
@@ -884,6 +886,7 @@ computer_use = false
         started,
         ThreadAttachPresentation::SessionLineage,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     while app_event_rx.try_recv().is_ok() {}

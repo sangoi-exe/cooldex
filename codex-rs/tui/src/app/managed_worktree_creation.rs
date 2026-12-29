@@ -218,6 +218,19 @@ impl App {
         }
     }
 
+    // Merge-safety anchor: unlike a dashboard PendingWorktree, this completion
+    // does not own cleanup. A skipped switch must still account for the checkout.
+    pub(super) fn decline_managed_worktree(&mut self, created: ManagedWorktreeCreated) {
+        self.pending_managed_worktree_creation = false;
+        match created.result {
+            Ok((_, checkout)) => self.retained_worktree_error(
+                &checkout,
+                "The conversation change was canceled before switching worktrees.",
+            ),
+            Err(error) => self.working_directory_error(error),
+        }
+    }
+
     pub(super) async fn finish_managed_worktree(&mut self, created: ManagedWorktreeCreated) {
         self.pending_managed_worktree_creation = false;
         let (manager, checkout) = match created.result {

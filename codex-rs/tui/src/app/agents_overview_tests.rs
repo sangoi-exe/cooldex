@@ -2016,6 +2016,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
             thread_id: thread_ids[4],
             cwd: None,
         },
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     ))
     .await?;
     assert_eq!(app.primary_thread_id, Some(thread_ids[3]));
@@ -2997,7 +2998,9 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
             app.chat_widget.queued_user_message_texts(),
             vec!["Keep this on the source"]
         );
-        let retained = app.agents_overview.input_states[&source].clone();
+        // Merge-safety anchor: selecting the fork source consumes its parked input; only departure saves it again.
+        assert!(!app.agents_overview.input_states.contains_key(&source));
+        let retained = app.chat_widget.capture_thread_input_state().unwrap();
         let mut ready = None;
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(
@@ -3029,6 +3032,11 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
         assert_eq!(app.current_displayed_thread_id(), Some(source));
         assert_eq!(server.next_request_id(), RequestId::Integer(request + 1));
         assert!(!app.chat_widget.fork_in_progress);
+        assert!(!app.agents_overview.input_states.contains_key(&source));
+        assert_eq!(
+            app.chat_widget.capture_thread_input_state(),
+            Some(retained.clone())
+        );
         app.app_server_target = AppServerTarget::Embedded;
         Box::pin(app.handle_event(&mut tui, &mut server, ready.expect("fork continuation")))
             .await?;
@@ -3036,6 +3044,27 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
         assert_eq!(app.agents_overview.input_states[&source], retained);
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
         assert!(!app.chat_widget.fork_in_progress);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::CodexOp(AppCommand::UserTurn { .. })))
+        );
+        Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, source)).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(source));
+        assert!(!app.agents_overview.input_states.contains_key(&source));
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        let turns = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::CodexOp(AppCommand::UserTurn { items, .. }) => Some(items),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            turns,
+            vec![vec![codex_app_server_protocol::UserInput::Text {
+                text: "Keep this on the source".into(),
+                text_elements: Vec::new(),
+            }]]
+        );
         server.shutdown().await?;
     }
     Ok(())

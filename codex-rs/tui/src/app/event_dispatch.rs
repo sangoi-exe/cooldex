@@ -5,6 +5,7 @@
 
 use super::rate_limit_refresh::RateLimitReadStatus;
 use super::rate_limit_refresh::RateLimitRefreshOutcome;
+use super::session_lifecycle::OutgoingInput;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::app_event::RecapTrigger;
@@ -48,7 +49,7 @@ impl App {
             (event, None)
         };
         // Release the shortcut's input guard even when a fork is rejected below.
-        if matches!(event, AppEvent::ForkCurrentSession { .. }) {
+        if matches!(event, AppEvent::ForkCurrentSession { .. } | AppEvent::ForkAgentsOverviewThread { .. }) {
             self.chat_widget.fork_in_progress = false;
         }
         if self.reconnect.offline && matches!(event, AppEvent::Exit(ExitMode::ShutdownFirst)) {
@@ -580,7 +581,7 @@ impl App {
                 {
                     Ok(Some(target_session)) => {
                         return self
-                            .resume_target_session(tui, app_server, target_session)
+                            .resume_target_session(tui, app_server, target_session, OutgoingInput::QuestionsAndPicker)
                             .await;
                     }
                     Ok(None) => {
@@ -682,6 +683,7 @@ impl App {
                                     forked,
                                     ThreadAttachPresentation::SessionLineage,
                                     /*initial_user_message*/ None,
+                                    if from_agents_overview { OutgoingInput::Displayed } else { OutgoingInput::QuestionsAndPicker },
                                 )
                                 .await
                             {
@@ -2656,9 +2658,6 @@ impl App {
                 let control = self.select_agents_overview_thread(tui, app_server, thread_id).await;
                 match control {
                     Ok((AppRunControl::Continue, trust)) if self.current_displayed_thread_id() == Some(thread_id) => {
-                        if let Some(input) = self.chat_widget.capture_thread_input_state() {
-                            self.agents_overview.input_states.insert(thread_id, input);
-                        }
                         self.app_event_tx.send(AppEvent::ForkAgentsOverviewThreadReady { thread_id, trust });
                         return Ok(AppRunControl::Continue);
                     }
@@ -3535,7 +3534,8 @@ impl App {
             .send(AppEvent::ResetTranscriptForThreadSwitch);
         self.detach_current_thread_for_navigation(app_server, /*destination*/ None)
             .await;
-        self.reset_thread_event_state().await;
+        self.reset_thread_event_state(OutgoingInput::QuestionsAndPicker)
+            .await;
         let init = self.chatwidget_init_for_forked_or_resumed_thread(
             tui,
             self.config.clone(),

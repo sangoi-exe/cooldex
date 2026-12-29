@@ -619,6 +619,7 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
         (true, false, ArchivedOpener),
         (true, true, ArchivedOpener),
         (false, false, ArchivedOpenerAndLatePeer),
+        (true, false, ArchivedOpenerAndLatePeer),
     ] {
         let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -793,6 +794,7 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
         }
         if let Some(receipt) = peer {
             assert!(submissions().is_empty());
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "");
             assert!(
                 app.chat_widget
                     .capture_thread_input_state()
@@ -808,6 +810,9 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
                 .unwrap()
                 .has_unconfirmed_messages()
         );
+        if matches!(earlier, ArchivedOpenerAndLatePeer) {
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+        }
         let expected = if confirmed { vec![] } else { vec![items] };
         assert_eq!(submissions(), expected);
         assert!(
@@ -828,6 +833,111 @@ async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -
         server.shutdown().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn elected_retry_waits_for_post_esc_peer_across_live_and_grouped_receipts() {
+    enum Evidence {
+        OpenerFirst,
+        InterruptFirst,
+        SamePage,
+    }
+    for evidence in [
+        Evidence::OpenerFirst,
+        Evidence::InterruptFirst,
+        Evidence::SamePage,
+    ] {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let id = ThreadId::new();
+        app.chat_widget
+            .handle_thread_session_quiet(test_thread_session(id, app.config.cwd.to_path_buf()));
+        let mut submit = |app: &mut App, text: &str| {
+            app.chat_widget.apply_external_edit(text.into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let Op::UserTurn {
+                client_user_message_id,
+                items,
+                ..
+            } = next_user_turn_op(&mut ops)
+            else {
+                unreachable!()
+            };
+            (client_user_message_id, items)
+        };
+        let (opener, opening) = submit(&mut app, "uncertain opener");
+        app.chat_widget.retire_archived_input();
+        app.chat_widget
+            .handle_server_notification(turn_started_notification(id, "A"), None);
+        let (_, selected) = submit(&mut app, "selected steer");
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        let (peer, peer_items) = submit(&mut app, "unelected peer");
+        let receipt = |turn: &str, item: &str, client_id, content| {
+            ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                id.to_string(),
+                turn.into(),
+                ThreadItemPayload::UserMessage {
+                    id: item.into(),
+                    client_id: Some(client_id),
+                    content,
+                },
+                None,
+                0,
+            ))
+        };
+        let older = receipt("older", "opening", opener, opening);
+        let terminal = turn_completed_notification(id, "A", TurnStatus::Interrupted);
+        match evidence {
+            Evidence::SamePage => {
+                let mut parked = app.chat_widget.capture_thread_input_state().unwrap();
+                let page = [older, terminal]
+                    .map(|event| ThreadBufferedEvent::Notification(Box::new(event)));
+                ThreadEventStore::settle_replay_input(std::iter::empty(), page.iter(), &mut parked);
+                app.chat_widget.restore_thread_input_state(
+                    Some(parked),
+                    crate::chatwidget::ThreadInputStateRestoreMode {
+                        preserve_in_flight_turn: false,
+                    },
+                );
+                assert!(!app.chat_widget.maybe_send_next_queued_input());
+            }
+            Evidence::OpenerFirst | Evidence::InterruptFirst => {
+                let ordered = if matches!(evidence, Evidence::OpenerFirst) {
+                    [older, terminal]
+                } else {
+                    [terminal, older]
+                };
+                for notification in ordered {
+                    app.chat_widget
+                        .handle_server_notification(notification, None);
+                }
+            }
+        }
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        app.chat_widget
+            .handle_server_notification(receipt("A", "peer", peer, peer_items), None);
+        let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+            unreachable!()
+        };
+        assert_eq!(items, selected);
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                AppEvent::CodexOp(Op::UserTurn { .. })
+                    | AppEvent::SubmitThreadOp {
+                        op: Op::UserTurn { .. },
+                        ..
+                    }
+            ))
+        );
+    }
 }
 
 #[tokio::test]
@@ -1535,7 +1645,13 @@ async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt
                 app.config.cwd.to_path_buf(),
             ),
         };
-        Box::pin(app.activate_prepared_session(&mut tui, &mut server, prepared)).await?;
+        Box::pin(app.activate_prepared_session(
+            &mut tui,
+            &mut server,
+            prepared,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        ))
+        .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(id));
         if !immediate {
             assert_eq!(

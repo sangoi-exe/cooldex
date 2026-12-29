@@ -148,6 +148,7 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
         other,
         super::super::session_lifecycle::ThreadAttachPresentation::Fresh,
         /*initial_user_message*/ None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     )
     .await?;
     assert_eq!(app.voice_owner_thread_id(), Some(thread_id));

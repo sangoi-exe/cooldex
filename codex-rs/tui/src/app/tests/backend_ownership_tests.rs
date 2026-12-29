@@ -48,8 +48,13 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
                 if routed.backend_id == target.backend_id && routed.thread_id == target.thread_id
         ))
     );
-    app.resume_target_session(&mut tui, &mut server, target.clone())
-        .await?;
+    app.resume_target_session(
+        &mut tui,
+        &mut server,
+        target.clone(),
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+    )
+    .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
@@ -234,8 +239,13 @@ async fn auxiliary_picker_connection_preserves_backend_selection() -> Result<()>
     app.harness_overrides.cwd = Some(app.config.cwd.to_path_buf());
     let thread_id = target.thread_id;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.resume_target_session(&mut tui, &mut consumer, target)
-        .await?;
+    app.resume_target_session(
+        &mut tui,
+        &mut consumer,
+        target,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+    )
+    .await?;
     assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
     picker.shutdown().await?;
     consumer.shutdown().await?;
@@ -322,8 +332,13 @@ async fn prepared_resume_cannot_activate_through_another_backend() -> Result<()>
     };
     requests.lock().unwrap().clear();
     while events.try_recv().is_ok() {}
-    app.activate_prepared_session(&mut tui, &mut server, prepared)
-        .await?;
+    app.activate_prepared_session(
+        &mut tui,
+        &mut server,
+        prepared,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+    )
+    .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(active_thread));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
@@ -406,8 +421,13 @@ async fn prepared_fresh_and_resume_publish_trust_after_widget_replacement() -> R
             app.config.cwd.to_path_buf(),
         ),
     };
-    app.activate_prepared_session(&mut tui, &mut server, prepared)
-        .await?;
+    app.activate_prepared_session(
+        &mut tui,
+        &mut server,
+        prepared,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+    )
+    .await?;
     assert_eq!(app.current_displayed_thread_id(), Some(resumed_id));
     let resumed_notices = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {

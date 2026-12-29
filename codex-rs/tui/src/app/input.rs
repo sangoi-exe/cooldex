@@ -461,8 +461,14 @@ impl App {
                     thread_id,
                     cwd: None,
                 };
-                if let Ok(AppRunControl::Exit(_)) =
-                    self.resume_target_session(tui, app_server, target).await
+                if let Ok(AppRunControl::Exit(_)) = self
+                    .resume_target_session(
+                        tui,
+                        app_server,
+                        target,
+                        session_lifecycle::OutgoingInput::QuestionsAndPicker,
+                    )
+                    .await
                 {
                     self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
                 }

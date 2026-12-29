@@ -12,11 +12,25 @@ pub(super) async fn navigate_with_key(
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     key: KeyEvent,
 ) -> Result<String> {
+    let source = app.current_displayed_thread_id();
+    app.handle_tui_event(
+        tui,
+        backends.session_at_mut(backends.displayed),
+        TuiEvent::Key(key),
+    )
+    .await?;
+    finish_navigation(app, tui, backends, events, source).await
+}
+
+async fn finish_navigation(
+    app: &mut App,
+    tui: &mut crate::tui::Tui,
+    backends: &mut BackendSessions,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    source: Option<ThreadId>,
+) -> Result<String> {
     let mut history = String::new();
     let slot = backends.displayed;
-    let source = app.current_displayed_thread_id();
-    app.handle_tui_event(tui, backends.session_at_mut(slot), TuiEvent::Key(key))
-        .await?;
     loop {
         app.record_conversation(backends.displayed_owner());
         if let Some(control) = app
@@ -32,7 +46,7 @@ pub(super) async fn navigate_with_key(
             }
         } else if let Ok(event) = events.try_recv() {
             if let AppEvent::InsertHistoryCell(cell) = &event {
-                history.push_str(&lines_to_single_string(&cell.display_lines(160)));
+                history.push_str(&lines_to_single_string(&cell.display_lines(512)));
             }
             if let Some(event) =
                 app.admit_foreground_switch(backends.displayed_owner(), event, events)
@@ -162,6 +176,252 @@ async fn inline_side_supersedes_a_posted_but_uncommitted_new_session() -> Result
     buffered_completion_before_switch(FocusSwitch::PostedNew).await
 }
 
+#[tokio::test]
+async fn inline_side_preempts_queued_directory_change_in_either_order() -> Result<()> {
+    for first in [false, true] {
+        side_against_departure(Departure::Directory, first).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_side_preempts_dashboard_fork_selection_and_ready_phase() -> Result<()> {
+    for first in [false, true] {
+        side_against_departure(Departure::Fork, first).await?;
+        side_against_departure(Departure::ForkReady, first).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_side_retains_completed_checkout_without_switching() -> Result<()> {
+    for first in [false, true] {
+        side_against_departure(Departure::Checkout, first).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_directory_change_does_not_replace_failed_side_edit() -> Result<()> {
+    side_against_departure(Departure::DirectoryWithFailedSide, false).await
+}
+
+#[derive(Clone, Copy)]
+enum Departure {
+    Directory,
+    DirectoryWithFailedSide,
+    Fork,
+    ForkReady,
+    Checkout,
+}
+
+async fn retain_side(
+    app: &mut App,
+    server: &mut AppServerSession,
+    source: ThreadId,
+) -> Result<ThreadId> {
+    let side = Box::pin(server.start_thread(&app.config)).await?;
+    let id = side.session.thread_id;
+    assert_ne!(id, source);
+    app.thread_event_channels.insert(
+        id,
+        ThreadEventChannel::new_with_session(
+            THREAD_EVENT_CHANNEL_CAPACITY,
+            side.session,
+            side.turns,
+        ),
+    );
+    app.side_threads.insert(id, SideThreadState::new(source));
+    app.sync_side_thread_ui();
+    Ok(id)
+}
+
+async fn side_against_departure(departure: Departure, departure_first: bool) -> Result<()> {
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let fixture = tempdir()?;
+    let failed = matches!(departure, Departure::DirectoryWithFailedSide);
+    // The recording proxy rejects a fork when its cwd ends in "failure".
+    let cwd = fixture
+        .path()
+        .join(if failed { "failure" } else { "source" });
+    let target = fixture.path().join("trusted");
+    std::fs::create_dir(&cwd)?;
+    std::fs::create_dir(&target)?;
+    app.config.cwd = cwd.clone().abs();
+    app.harness_overrides.cwd = Some(cwd.clone());
+    let (mut server, requests, proxy) =
+        Box::pin(session_lifecycle_requests::record_queued_turns(&app.config)).await?;
+    let started = Box::pin(server.start_thread(&app.config)).await?;
+    let source = started.session.thread_id;
+    let saved = serde_json::from_str(
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved source history"}]}"#,
+    )?;
+    server.thread_inject_items(source, vec![saved]).await?;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    app.record_conversation(server.backend_id());
+    assert_eq!(app.chat_widget.config_ref().cwd.as_path(), cwd);
+    assert!(app.chat_widget.can_change_working_directory(source));
+    assert!(
+        app.chat_widget
+            .rollout_path()
+            .as_deref()
+            .is_some_and(rollout_path_is_resumable)
+    );
+    assert!(!app.agents_overview.blank_sessions.contains_key(&source));
+    let destination = if failed {
+        source
+    } else {
+        retain_side(&mut app, &mut server, source).await?
+    };
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    requests.lock().unwrap().clear();
+    let mut competitor = match departure {
+        Departure::Directory | Departure::DirectoryWithFailedSide => {
+            app.enqueue_thread_notification(source, turn_started_notification(source, "running"))
+                .await?;
+            Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+            app.chat_widget.apply_external_edit("/cd ../trusted".into());
+            app.chat_widget.handle_key_event(KeyCode::Tab.into());
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                ["/cd ../trusted"]
+            );
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            app.enqueue_thread_notification(
+                source,
+                turn_completed_notification(source, "running", TurnStatus::Completed),
+            )
+            .await?;
+            if departure_first {
+                Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+                assert!(!events.is_empty());
+            }
+            None
+        }
+        Departure::Fork => Some(AppEvent::ForkAgentsOverviewThread { thread_id: source }),
+        Departure::ForkReady => Some(AppEvent::ForkAgentsOverviewThreadReady {
+            thread_id: source,
+            trust: None,
+        }),
+        Departure::Checkout => {
+            app.pending_managed_worktree_creation = true;
+            let manager = codex_worktree::WorktreeManager::new(
+                codex_worktree::WorktreeSettings::for_cli(&app.config.codex_home, None)
+                    .expect("test worktree settings"),
+            );
+            let checkout = codex_worktree::ManagedWorktree {
+                root: target.clone(),
+                cwd: target.clone(),
+                source_root: cwd.clone(),
+                source_cwd: cwd.clone(),
+                head_sha: "a".repeat(40),
+                branch: None,
+            };
+            Some(AppEvent::ManagedWorktreeCreated(Box::new(
+                crate::app_event::ManagedWorktreeCreated {
+                    source_thread_id: source,
+                    source_cwd: app.config.cwd.clone(),
+                    mode: crate::app_event::ManagedWorktreeMode::New,
+                    name: None,
+                    result: Ok((manager, checkout)),
+                },
+            )))
+        }
+    };
+    if departure_first && let Some(event) = competitor.take() {
+        app.app_event_tx.send(event);
+    }
+    app.chat_widget
+        .apply_external_edit("/side !literal S".into());
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
+        .await?;
+    if let Some(event) = competitor {
+        app.app_event_tx.send(event);
+    }
+    // The guard suppresses new keys, not a side submission already in the event queue.
+    app.chat_widget.fork_in_progress = matches!(departure, Departure::ForkReady);
+    let mut backends = BackendSessions::new(server);
+    let slot = backends.displayed;
+    let history = Box::pin(finish_navigation(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+        Some(source),
+    ))
+    .await?;
+    assert!(history.contains("Another conversation change was skipped to keep the side message on its original conversation."), "{history}");
+    if matches!(departure, Departure::Checkout) {
+        assert!(
+            history.contains(&format!("A checkout was retained at {}", target.display())),
+            "{history}"
+        );
+        assert!(!app.pending_managed_worktree_creation);
+    }
+    assert_eq!(app.current_displayed_thread_id(), Some(destination));
+    assert!(!app.chat_widget.fork_in_progress);
+    drain_app_events(
+        &mut app,
+        &mut tui,
+        backends.session_at_mut(slot),
+        &mut events,
+    )
+    .await?;
+    if failed {
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "!literal S");
+        assert!(recorded_params(&requests, "turn/start").is_empty());
+        let forks = recorded_params(&requests, "thread/fork");
+        assert_eq!(forks.len(), 1);
+        assert_eq!(forks[0]["cwd"], cwd.to_string_lossy().as_ref());
+    } else {
+        Box::pin(navigate_with_key(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL),
+        ))
+        .await?;
+        drain_app_events(
+            &mut app,
+            &mut tui,
+            backends.session_at_mut(slot),
+            &mut events,
+        )
+        .await?;
+        let turns = recorded_params(&requests, "turn/start");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["threadId"], destination.to_string());
+        assert_eq!(turns[0]["input"].as_array().unwrap().len(), 1);
+        assert_eq!(turns[0]["input"][0]["text"], "!literal S");
+        assert!(recorded_params(&requests, "thread/fork").is_empty());
+        assert!(app.chat_widget.composer_text_with_pending().is_empty());
+    }
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert_eq!(app.config.cwd.as_path(), cwd);
+    assert!(!app.chat_widget.fork_in_progress);
+    assert!(!app.navigation.switch_pending());
+    assert!(!app.pending_open_resume_picker);
+    assert!(app.pending_start_managed_worktree.is_none());
+    assert!(app.pending_working_directory_change.is_none());
+    assert!(app.pending_managed_worktree_created.is_none());
+    assert!(app.pending_managed_worktree_transition.is_none());
+    assert!(app.pending_managed_worktree_attach.is_none());
+    for method in [
+        "thread/start",
+        "thread/unsubscribe",
+        "thread/shellCommand",
+        "turn/steer",
+    ] {
+        assert!(recorded_params(&requests, method).is_empty(), "{method}");
+    }
+    backends.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
 // Merge-safety anchor: prove the same source operation at the server, not just an empty composer on arrival.
 #[derive(Clone, Copy)]
 enum FocusSwitch {
@@ -207,22 +467,7 @@ async fn buffered_completion_before_switch(switch: FocusSwitch) -> Result<()> {
         | FocusSwitch::ToggleAfterCompletion
         | FocusSwitch::SideCommand
         | FocusSwitch::Competing(_)
-        | FocusSwitch::PostedNew => {
-            let side = Box::pin(server.start_thread(&app.config)).await?;
-            let id = side.session.thread_id;
-            assert_ne!(id, source);
-            app.thread_event_channels.insert(
-                id,
-                ThreadEventChannel::new_with_session(
-                    THREAD_EVENT_CHANNEL_CAPACITY,
-                    side.session,
-                    side.turns,
-                ),
-            );
-            app.side_threads.insert(id, SideThreadState::new(source));
-            app.sync_side_thread_ui();
-            id
-        }
+        | FocusSwitch::PostedNew => retain_side(&mut app, &mut server, source).await?,
     };
     app.enqueue_thread_notification(source, turn_started_notification(source, "running"))
         .await?;
@@ -393,6 +638,7 @@ async fn deferred_worktree_start_checks_the_source_before_back() -> Result<()> {
         current,
         crate::app::session_lifecycle::ThreadAttachPresentation::Fresh,
         None,
+        crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
     ))
     .await?;
     drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
