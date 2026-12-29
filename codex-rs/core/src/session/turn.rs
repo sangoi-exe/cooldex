@@ -2200,7 +2200,7 @@ async fn run_sampling_request(
         let err = match sampling_result {
             Ok(exit) => {
                 return Ok(SamplingOutcome::Finished(
-                    cause.finish(exit, &sampling_input),
+                    cause.finish(exit),
                     notify_messages,
                 ));
             }
@@ -2248,7 +2248,7 @@ async fn run_sampling_request(
                 AttemptExit::Cutoff
             };
             return Ok(SamplingOutcome::Finished(
-                cause.finish(exit, &sampling_input),
+                cause.finish(exit),
                 notify_messages,
             ));
         }
@@ -2416,18 +2416,16 @@ struct AttemptContinuation {
 }
 
 impl AttemptContinuation {
-    fn finish(self, exit: AttemptExit, input: &SamplingInput) -> SamplingRequestResult {
-        // Merge-safety anchor: a steer joining a mailbox interruption has not yet
-        // survived its prompt hook. A close or reconnect cannot supersede a final.
+    fn finish(self, exit: AttemptExit) -> SamplingRequestResult {
+        // Merge-safety anchor: only handled work can supersede a final before prompt
+        // inspection. A signal joining a drain has not yet survived its hook.
         let continuation = match exit {
             _ if self.independent => SamplingContinuation::Independent,
             AttemptExit::Completed => SamplingContinuation::InspectPending,
-            _ if !self.draining_for_mailbox || input.other_preempt.is_cancelled() => {
-                SamplingContinuation::Independent
-            }
             AttemptExit::Cutoff if self.retained_final => SamplingContinuation::InspectPending,
+            _ if self.draining_for_mailbox => SamplingContinuation::MailboxCutoff,
             AttemptExit::Cutoff | AttemptExit::RetryWithGuidance => {
-                SamplingContinuation::MailboxCutoff
+                SamplingContinuation::Independent
             }
         };
         SamplingRequestResult {

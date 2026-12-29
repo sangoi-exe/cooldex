@@ -2239,17 +2239,28 @@ async fn blocked_steer_with_buffered_sse_final_preserves_stop() -> anyhow::Resul
     Ok(())
 }
 
-// Merge-safety anchor: a blocked prompt cannot turn a successful Lite final into unfinished work or release its deferred mail.
-#[test_case("original answer"; "visible_final")]
-#[test_case(""; "empty_final")]
+// Merge-safety anchor: a blocked prompt cannot supersede an admitted Lite final or release deferred mail, even on close without completion.
+#[test_case("original answer", false; "visible_final")]
+#[test_case("", false; "empty_final")]
+#[test_case("original answer", true; "close_visible_final")]
+#[test_case("", true; "close_empty_final")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocked_steer_during_lite_final_preserves_stop(answer: &str) -> anyhow::Result<()> {
+async fn blocked_steer_during_lite_final_preserves_stop(
+    answer: &str,
+    close: bool,
+) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut added = ev_message_item_added("final", "");
     added["item"]["phase"] = json!("final_answer");
     let mut done = ev_message_item_done("final", answer);
     done["item"]["phase"] = json!("final_answer");
-    let completed = ev_completed_with_tokens("original", /*total_tokens*/ 42);
+    let mut drain = vec![json!({"type": "response.interrupt.accepted", "response_id": "original"})];
+    if !close {
+        drain.push(ev_completed_with_tokens(
+            "original", /*total_tokens*/ 42,
+        ));
+    }
+    let last_event = drain.last().expect("interrupt acknowledgement").clone();
     let server = responses::start_websocket_server(vec![vec![
         vec![ev_response_created("warm"), ev_completed("warm")],
         vec![
@@ -2258,14 +2269,11 @@ async fn blocked_steer_during_lite_final_preserves_stop(answer: &str) -> anyhow:
             ev_output_text_delta(answer),
             done.clone(),
         ],
-        vec![
-            json!({"type": "response.interrupt.accepted", "response_id": "original"}),
-            completed.clone(),
-        ],
+        drain,
     ]])
     .await;
     let mut item_gate = server.observe_response_event(&done);
-    let release_completion = server.gate_response_event(&completed);
+    let release_drain = server.gate_response_event(&last_event);
     let test = refusal_at_response_boundary(/*hold_post_request*/ false)
         .with_model("gpt-5.4")
         .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = true)
@@ -2295,15 +2303,15 @@ async fn blocked_steer_during_lite_final_preserves_stop(answer: &str) -> anyhow:
         json!({"type": "response.interrupt", "response_id": "original", "mode": "discard_partial_items"})
     );
     submit_queue_only_agent_mail(&test.codex, "deferred update").await;
-    release_completion
-        .send(())
-        .expect("complete the Lite drain");
+    release_drain.send(()).expect("finish the Lite drain");
     assert_hook_refusal(routed).await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TokenCount(count)
-            if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42))
-    })
-    .await;
+    if !close {
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TokenCount(count)
+                if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42))
+        })
+        .await;
+    }
     let turn_id = assert_boundary_stop(&test, (!answer.is_empty()).then_some(answer)).await?;
     assert_eq!(
         test.codex

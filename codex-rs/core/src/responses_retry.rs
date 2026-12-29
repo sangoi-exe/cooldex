@@ -12,6 +12,7 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use codex_client::RetryOperation;
 use codex_features::Feature;
+use codex_history::ResponseItemEnvelope;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -117,7 +118,8 @@ async fn handle_response_stream_error_inner(
 ) -> Result<SamplingRetry, CodexErr> {
     let turn_context = &step_context.turn;
     // Merge-safety anchor: a reconnect notice is not new model input. Only an actual
-    // guidance insertion requires another request despite a retained final.
+    // guidance insertion requires another request despite a retained final. Keep
+    // that guidance outside maintenance until its first ordinary dispatch.
     let guidance_recorded = if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
     {
@@ -127,10 +129,12 @@ async fn handle_response_stream_error_inner(
                 .content_filter_guidance()
                 .to_string(),
         };
-        sess.record_conversation_items(
+        sess.record_continuation_items(
             turn_context,
             model_info,
-            &[ContextualUserFragment::into(guidance)],
+            vec![ResponseItemEnvelope::new(ContextualUserFragment::into(
+                guidance,
+            ))],
         )
         .await;
         true

@@ -472,13 +472,13 @@ pub(crate) async fn handle_output_item_done(
                 .executed_tool_calls
                 .observe_non_dispatched_call(&item);
             record_completed_response_item(&ctx.sess, &ctx.step_context, &item).await;
-            ctx.sess
-                .record_conversation_items(
-                    &ctx.step_context.turn,
-                    &ctx.step_context.settings.model_info,
-                    &[tool_search_response(error.call_id, Vec::new()).into()],
-                )
-                .await;
+            // Even a ready result belongs after the model's complete call batch, in call order.
+            output.tool_future = Some(Box::pin(std::future::ready(Ok(InFlightOutput {
+                envelope: ResponseItemEnvelope::new(
+                    tool_search_response(error.call_id, Vec::new()).into(),
+                ),
+                human_answer: false,
+            }))));
             output.needs_follow_up = true;
         }
     }

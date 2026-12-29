@@ -59,6 +59,7 @@ use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_custom_tool_call_with_namespace;
+use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::ev_tool_search_call;
@@ -67,6 +68,7 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::namespace_child_tool;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
+use core_test_support::responses::start_websocket_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::test_codex::test_codex;
@@ -1089,6 +1091,105 @@ async fn fractional_search_limit_records_one_matching_result_before_follow_up() 
             .inputs_of_type("function_call_output")
             .is_empty()
     );
+    Ok(())
+}
+
+// Merge-safety anchor: an inline conversion failure used to split the response prefix and force a full resend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_search_keeps_mixed_tool_batch_incremental() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let plan = |id: &str| {
+        let mut call = ev_function_call(
+            id,
+            "update_plan",
+            r#"{"plan":[{"step":"Check results","status":"in_progress"}]}"#,
+        );
+        call["item"]["id"] = json!(format!("fc_{id}"));
+        call
+    };
+    let mut search =
+        ev_tool_search_call("search", &json!({"query": "custom payload", "limit": 1.5}));
+    search["item"]["id"] = json!("ts_search");
+    let server = start_websocket_server(vec![vec![
+        vec![ev_response_created("warm"), ev_completed("warm")],
+        vec![
+            ev_response_created("batch"),
+            plan("first"),
+            search,
+            plan("last"),
+            ev_completed("batch"),
+        ],
+        vec![
+            ev_response_created("answer"),
+            ev_assistant_message("msg", "done"),
+            ev_completed("answer"),
+        ],
+    ]])
+    .await;
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_contributor(Arc::new(DeferredCustomTool));
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            configure_search_capable_model(config);
+            config.update_plan_enabled = true;
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    test.submit_turn("Update the plan before and after searching")
+        .await?;
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let stored = history
+        .items
+        .iter()
+        .filter_map(|item| {
+            let RolloutItem::ResponseItem(entry) = item else {
+                return None;
+            };
+            let call_id = match &entry.item {
+                ResponseItem::FunctionCall { call_id, .. }
+                | ResponseItem::ToolSearchCall {
+                    call_id: Some(call_id),
+                    ..
+                }
+                | ResponseItem::FunctionCallOutput {
+                    call_id: Some(call_id),
+                    ..
+                }
+                | ResponseItem::ToolSearchOutput {
+                    call_id: Some(call_id),
+                    ..
+                } => call_id,
+                _ => return None,
+            };
+            Some((entry.item.item_type(), call_id.as_str()))
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        ("function_call", "first"),
+        ("tool_search_call", "search"),
+        ("function_call", "last"),
+        ("function_call_output", "first"),
+        ("tool_search_output", "search"),
+        ("function_call_output", "last"),
+    ];
+    assert_eq!(stored, expected);
+
+    let frames = server.single_connection();
+    assert_eq!(frames.len(), 3);
+    let follow_up = frames[2].body_json();
+    assert_eq!(follow_up["previous_response_id"], "batch");
+    let delta = follow_up["input"].as_array().expect("incremental input");
+    assert_eq!(delta.len(), 3);
+    for (item, (kind, id)) in delta.iter().zip(&expected[3..]) {
+        assert_eq!(item["type"], *kind);
+        assert_eq!(item["call_id"], *id);
+    }
+    assert_eq!(delta[1]["tools"], json!([]));
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
     Ok(())
 }
 

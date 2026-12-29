@@ -620,9 +620,16 @@ async fn mailbox_preemption_delivers_mail_on_first_request_after_compaction() ->
 enum LiteExit {
     Disconnect,
     ContentFilter,
+    ContentFilterBudget,
     BufferedTool,
     Interrupted,
     ModelContinuation,
+}
+
+impl LiteExit {
+    fn content_filter(self) -> bool {
+        matches!(self, Self::ContentFilter | Self::ContentFilterBudget)
+    }
 }
 
 fn lite_drain_events(exit: LiteExit) -> Vec<Value> {
@@ -630,7 +637,7 @@ fn lite_drain_events(exit: LiteExit) -> Vec<Value> {
     let mut drain = vec![json!({"type": "response.interrupt.accepted", "response_id": "first"})];
     match exit {
         LiteExit::Disconnect => {}
-        LiteExit::ContentFilter => drain.push(json!({
+        LiteExit::ContentFilter | LiteExit::ContentFilterBudget => drain.push(json!({
             "type": "response.incomplete",
             "response": {"id": "first", "incomplete_details": {"reason": "content_filter"}},
         })),
@@ -652,30 +659,38 @@ fn lite_drain_events(exit: LiteExit) -> Vec<Value> {
 // Merge-safety anchor: the Lite interrupt and its cancelled calls do not independently authorize sampling ahead of mail after rollover.
 #[test_case(LiteExit::Disconnect; "plain_close")]
 #[test_case(LiteExit::ContentFilter; "authorized_retry")]
+#[test_case(LiteExit::ContentFilterBudget; "authorized_retry_without_note_or_summary")]
 #[test_case(LiteExit::BufferedTool; "buffered_tool")]
 #[test_case(LiteExit::Interrupted; "interrupted_completion")]
 #[test_case(LiteExit::ModelContinuation; "independent_model_continuation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lite_mailbox_exit_preserves_rollover_delivery(exit: LiteExit) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
-    let reconnect = matches!(exit, LiteExit::Disconnect | LiteExit::ContentFilter);
+    let reconnect = exit == LiteExit::Disconnect || exit.content_filter();
+    let budget = exit == LiteExit::ContentFilterBudget;
     // Without a terminal usage report, the charged commentary must cross the limit on its own.
     let commentary = "Checking the worker result. ".repeat(if reconnect { 3_000 } else { 1 });
     let mut boundary = responses::ev_assistant_message("boundary", &commentary);
     boundary["item"]["phase"] = json!("commentary");
     let mut first = mailbox_initial_responses(&boundary);
     first.push(lite_drain_events(exit));
-    let handoff = vec![vec![
-        responses::ev_assistant_message("note", "Continue with the worker updates."),
-        responses::ev_completed("handoff"),
-    ]];
-    let mut after_drain = vec![vec![
-        json!({
-            "type": "response.output_item.done",
-            "item": {"type": "compaction", "encrypted_content": "COMPACT_SUMMARY"}
-        }),
-        responses::ev_completed("compact"),
-    ]];
+    let mut handoff = Vec::new();
+    let mut after_drain = Vec::new();
+    if !budget {
+        handoff.push(responses::ev_assistant_message(
+            "note",
+            "Continue with the worker updates.",
+        ));
+        after_drain.push(vec![
+            json!({
+                "type": "response.output_item.done",
+                "item": {"type": "compaction", "encrypted_content": "COMPACT_SUMMARY"}
+            }),
+            responses::ev_completed("compact"),
+        ]);
+    }
+    handoff.push(responses::ev_completed("handoff"));
+    let handoff = vec![handoff];
     if exit == LiteExit::ModelContinuation {
         after_drain.push(vec![
             responses::ev_response_created("independent"),
@@ -698,16 +713,16 @@ async fn lite_mailbox_exit_preserves_rollover_delivery(exit: LiteExit) -> anyhow
     let release = server.gate_response_event(&boundary);
     let config_server = responses::start_mock_server().await;
     let test = lite_mailbox_test(&server)
-        .with_config(|config| {
+        .with_config(move |config| {
             config.model_auto_compact_token_limit = Some(20_000);
             config.model_auto_compact_token_limit_scope = AutoCompactTokenLimitScope::Total;
             config.model_post_turn_compact_threshold_percent = 0;
             config.token_budget = None;
-            for feature in [
-                Feature::AsyncCompaction,
-                Feature::TokenBudget,
-                Feature::WakeOnAgentMessages,
-            ] {
+            config
+                .features
+                .set_enabled(Feature::TokenBudget, budget)
+                .unwrap();
+            for feature in [Feature::AsyncCompaction, Feature::WakeOnAgentMessages] {
                 config.features.disable(feature).unwrap();
             }
         })
@@ -723,7 +738,7 @@ async fn lite_mailbox_exit_preserves_rollover_delivery(exit: LiteExit) -> anyhow
                 panic!("{event:?}")
             }
             EventMsg::StreamError(error) => {
-                assert!(exit == LiteExit::ContentFilter);
+                assert!(exit.content_filter());
                 assert!(
                     error
                         .additional_details
@@ -755,7 +770,7 @@ fn assert_lite_rollover_requests(
     exit: LiteExit,
     commentary: &str,
 ) -> anyhow::Result<()> {
-    let reconnect = matches!(exit, LiteExit::Disconnect | LiteExit::ContentFilter);
+    let reconnect = exit == LiteExit::Disconnect || exit.content_filter();
     assert_eq!(connections.len(), 2 + usize::from(reconnect));
     let [warmup, opener, interrupt, same_socket @ ..] = connections[0].as_slice() else {
         panic!("expected a warmup, opener and interrupt")
@@ -777,12 +792,6 @@ fn assert_lite_rollover_requests(
     };
     let synthesis = handoff.body_json();
     assert!(synthesis["input"].to_string().contains(commentary));
-    assert_eq!(
-        synthesis["input"]
-            .to_string()
-            .contains("<content_filter_guidance>"),
-        exit == LiteExit::ContentFilter
-    );
     if exit == LiteExit::BufferedTool {
         let pair = synthesis["input"]
             .as_array()
@@ -801,28 +810,26 @@ fn assert_lite_rollover_requests(
     } else {
         same_socket
     };
-    let [compact, ordinary @ ..] = after_drain else {
-        panic!("missing foreground compaction")
-    };
-    assert!(
-        compact.body_json()["input"]
-            .as_array()
-            .expect("compact input")
-            .iter()
-            .any(|item| item["type"] == "compaction_trigger")
-    );
+    let (summaries, ordinary) =
+        after_drain.split_at(usize::from(exit != LiteExit::ContentFilterBudget));
+    if let [compact] = summaries {
+        assert!(
+            compact.body_json()["input"]
+                .as_array()
+                .expect("compact input")
+                .iter()
+                .any(|item| item["type"] == "compaction_trigger")
+        );
+    }
     assert_eq!(
         ordinary.len(),
         1 + usize::from(exit == LiteExit::ModelContinuation)
     );
     let (delivery, independent) = ordinary.split_last().expect("ordinary delivery");
-    for (request, kind) in [
-        (opener, "turn"),
-        (handoff, "pre_compact_handoff"),
-        (compact, "compaction"),
-    ]
-    .into_iter()
-    .chain(ordinary.iter().map(|request| (request, "turn")))
+    for (request, kind) in [(opener, "turn"), (handoff, "pre_compact_handoff")]
+        .into_iter()
+        .chain(summaries.iter().map(|request| (request, "compaction")))
+        .chain(ordinary.iter().map(|request| (request, "turn")))
     {
         let metadata: Value = serde_json::from_str(
             request.body_json()["client_metadata"]["x-codex-turn-metadata"]
@@ -831,17 +838,58 @@ fn assert_lite_rollover_requests(
         )?;
         assert_eq!(metadata["request_kind"], kind);
     }
-    for earlier in [warmup, opener, handoff, compact]
+    for earlier in [warmup, opener, handoff]
         .into_iter()
+        .chain(summaries)
         .chain(independent)
     {
         let input = earlier.body_json()["input"].to_string();
+        assert!(!input.contains("<content_filter_guidance>"));
         for message in WORKER_UPDATES {
             assert!(!input.contains(message));
         }
     }
     assert_worker_updates(delivery);
+    assert_rollover_guidance(delivery, exit);
     Ok(())
+}
+
+// Merge-safety anchor: the actual developer guidance belongs to ordinary recovery, not the summary or its synthetic note.
+fn assert_rollover_guidance(delivery: &responses::WebSocketRequest, exit: LiteExit) {
+    let body = delivery.body_json();
+    let input = body["input"].as_array().expect("delivery input");
+    assert_eq!(
+        body["input"]
+            .to_string()
+            .matches("<content_filter_guidance>")
+            .count(),
+        usize::from(exit.content_filter())
+    );
+    if exit.content_filter() {
+        assert!(input.iter().any(|item| {
+            item["role"] == "developer"
+                && item["content"][0]["type"] == "input_text"
+                && item["content"][0]["text"].as_str().is_some_and(|text| {
+                    text.strip_prefix("<content_filter_guidance>")
+                        .and_then(|body| body.strip_suffix("</content_filter_guidance>"))
+                        .is_some_and(|body| !body.trim().is_empty())
+                })
+        }));
+    }
+    if exit == LiteExit::ContentFilterBudget {
+        assert!(input.iter().any(|item| {
+            item["role"] == "developer"
+                && item["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
+        }));
+        assert!(!input.iter().any(|item| {
+            item["type"] == "compaction"
+                || item["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(responses::CONTINUATION_NOTE_PREFIX))
+        }));
+    }
 }
 
 fn assert_worker_updates(request: &responses::WebSocketRequest) {

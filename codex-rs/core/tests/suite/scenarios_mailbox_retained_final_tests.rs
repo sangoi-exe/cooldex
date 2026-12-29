@@ -4,6 +4,7 @@ use super::super::text;
 use super::*;
 use codex_core::StartIfIdleSubmission;
 use codex_core::TurnInput;
+use codex_core::TurnStartOptions;
 use codex_core::UserMessageAdmission;
 use codex_core::UserMessageAdmissionError;
 use codex_core::UserMessageRouting;
@@ -25,11 +26,18 @@ const DELIVERED: &str = "Worker updates received.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Exit {
     RefusedSteer,
+    RefusedHeartbeat,
     AcceptedSteer,
     Close,
     Retry,
     Guidance,
     SearchFeedback,
+}
+
+impl Exit {
+    fn keeps_connection(self) -> bool {
+        matches!(self, Self::RefusedHeartbeat | Self::SearchFeedback)
+    }
 }
 
 fn install_hooks(home: &Path) {
@@ -70,7 +78,7 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
         final_item,
     ];
     match exit {
-        Exit::RefusedSteer | Exit::AcceptedSteer => {
+        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::AcceptedSteer => {
             let mut terminal = responses::ev_completed("first");
             terminal["type"] = json!("response.incomplete");
             terminal["response"]["status"] = json!("incomplete");
@@ -114,7 +122,7 @@ async fn join_steer(
         .installed_turn_id()
         .await
         .expect("draining opener");
-    let request = TurnInputRequest::new(TurnInput::UserInput {
+    let mut request = TurnInputRequest::new(TurnInput::UserInput {
         client_id: Some("late-steer".into()),
         content: vec![text(if exit == Exit::AcceptedSteer {
             ACCEPTED
@@ -122,6 +130,12 @@ async fn join_steer(
             REFUSED
         })],
     });
+    if exit == Exit::RefusedHeartbeat {
+        request = request.on_start(TurnStartOptions {
+            turn_trigger: Some("automation_heartbeat_scheduled".into()),
+            ..Default::default()
+        });
+    }
     let mode = TurnInputMode::Steer {
         expected_turn_id: turn_id.clone(),
     };
@@ -170,6 +184,7 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
 }
 
 #[test_case(Exit::RefusedSteer, ORIGINAL; "refused_joined_steer")]
+#[test_case(Exit::RefusedHeartbeat, ORIGINAL; "refused_joined_heartbeat")]
 #[test_case(Exit::AcceptedSteer, ORIGINAL; "accepted_joined_steer")]
 #[test_case(Exit::Close, ORIGINAL; "close_visible_final")]
 #[test_case(Exit::Close, ""; "close_empty_final")]
@@ -187,10 +202,16 @@ async fn retained_final_requires_real_work_to_reopen(
     boundary["item"]["phase"] = json!("commentary");
     let mut first = mailbox_initial_responses(&boundary);
     let drain = drain_after_final(exit, answer);
-    let terminal = matches!(exit, Exit::RefusedSteer | Exit::AcceptedSteer)
-        .then(|| drain.last().expect("interrupted completion").clone());
+    let terminal = matches!(
+        exit,
+        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::AcceptedSteer
+    )
+    .then(|| drain.last().expect("interrupted completion").clone());
     first.push(drain);
-    let deferred = matches!(exit, Exit::RefusedSteer | Exit::Close | Exit::Retry);
+    let deferred = matches!(
+        exit,
+        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::Close | Exit::Retry
+    );
     let mut next = Vec::new();
     if deferred {
         next.push(vec![
@@ -204,7 +225,7 @@ async fn retained_final_requires_real_work_to_reopen(
         responses::ev_assistant_message("delivered", DELIVERED),
         responses::ev_completed("delivery"),
     ]);
-    let connections = if exit == Exit::SearchFeedback {
+    let connections = if exit.keeps_connection() {
         first.extend(next);
         vec![first]
     } else {
@@ -286,7 +307,7 @@ fn assert_delivery(connections: &[Vec<responses::WebSocketRequest>], exit: Exit,
             "type": "response.interrupt", "response_id": "first", "mode": "discard_partial_items"
         })
     );
-    let next = if exit == Exit::SearchFeedback {
+    let next = if exit.keeps_connection() {
         assert_eq!(connections.len(), 1);
         tail
     } else {
