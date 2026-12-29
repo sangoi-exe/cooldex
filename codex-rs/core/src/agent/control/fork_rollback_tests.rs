@@ -217,18 +217,21 @@ enum SuffixPair {
     ReusedAfterCut,
 }
 
-#[test_case::test_case(SuffixPair::Raw; "raw output loses original call")]
-#[test_case::test_case(SuffixPair::Crossing; "suffix output loses checkpoint call")]
-#[test_case::test_case(SuffixPair::Earlier; "earlier raw pair survives")]
-#[test_case::test_case(SuffixPair::Filtered; "ordinary fork filters both raw entries")]
-#[test_case::test_case(SuffixPair::DiscardedThenReused; "later cut removes orphan before id reuse")]
-#[test_case::test_case(SuffixPair::ReusedAfterCut; "second cut removes reused call")]
+#[test_case::test_case(SuffixPair::Raw, "reused"; "raw output loses original call")]
+#[test_case::test_case(SuffixPair::Crossing, "reused"; "suffix output loses checkpoint call")]
+#[test_case::test_case(SuffixPair::Earlier, "reused"; "earlier raw pair survives")]
+#[test_case::test_case(SuffixPair::Filtered, "reused"; "ordinary fork filters both raw entries")]
+#[test_case::test_case(SuffixPair::DiscardedThenReused, "reused"; "later cut removes orphan before id reuse")]
+#[test_case::test_case(SuffixPair::ReusedAfterCut, "reused"; "second cut removes reused call")]
+#[test_case::test_case(SuffixPair::Raw, ""; "raw empty id output loses its call")]
+#[test_case::test_case(SuffixPair::Filtered, ""; "ordinary fork filters raw empty id pair")]
+#[test_case::test_case(SuffixPair::Earlier, ""; "intact empty id pairs survive")]
 #[tokio::test]
-async fn fork_checks_original_suffix_pair(case: SuffixPair) {
+async fn fork_checks_original_suffix_pair(case: SuffixPair, provider: &str) {
     use SuffixPair::*;
     let output = |text: &str| ResponseItem::FunctionCallOutput {
         id: Some(ResponseItemId::new("output")),
-        call_id: Some("reused".into()),
+        call_id: Some(provider.into()),
         name: Some("spawn_agent".into()),
         namespace: None,
         output: FunctionCallOutputPayload::from_text(text.into()),
@@ -243,7 +246,7 @@ async fn fork_checks_original_suffix_pair(case: SuffixPair) {
     let mut replacement = vec![ordered(user_message("first"), 0)];
     let mut suffix: Vec<codex_history::ResponseItemEnvelope> = Vec::new();
     if matches!(case, Crossing | Earlier) {
-        suffix.push(spawn_agent_call("reused").into());
+        suffix.push(spawn_agent_call(provider).into());
         suffix.push(output("closed").into());
     }
     let (call_order, queued_order) = match case {
@@ -251,7 +254,7 @@ async fn fork_checks_original_suffix_pair(case: SuffixPair) {
         ReusedAfterCut => (4, 3),
         _ => (2, 1),
     };
-    suffix.push(ordered(spawn_agent_call("reused"), call_order));
+    suffix.push(ordered(spawn_agent_call(provider), call_order));
     if case == Crossing {
         replacement.append(&mut suffix);
     }
@@ -259,7 +262,7 @@ async fn fork_checks_original_suffix_pair(case: SuffixPair) {
     let mut records = vec![RolloutItem::Compacted(Box::new(checkpoint))];
     if case == ReusedAfterCut {
         records.extend([
-            RolloutItem::ResponseItem(ordered(spawn_agent_call("reused"), 2)),
+            RolloutItem::ResponseItem(ordered(spawn_agent_call(provider), 2)),
             RolloutItem::ResponseItem(ordered(user_message("previous queue"), 1)),
             fork_rollback(1),
         ]);
@@ -274,7 +277,7 @@ async fn fork_checks_original_suffix_pair(case: SuffixPair) {
         records.extend([
             fork_rollback(1),
             rollout_response_item(user_message("fresh")),
-            rollout_response_item(spawn_agent_call("reused")),
+            rollout_response_item(spawn_agent_call(provider)),
             rollout_response_item(output("fresh")),
         ]);
     }
@@ -293,14 +296,14 @@ async fn fork_checks_original_suffix_pair(case: SuffixPair) {
             .iter()
             .filter_map(|item| match item {
                 RolloutItem::ResponseItem(entry) => match &entry.item {
-                    ResponseItem::FunctionCall { call_id, .. } if call_id == "reused" => {
+                    ResponseItem::FunctionCall { call_id, .. } if call_id == provider => {
                         Some("call")
                     }
                     ResponseItem::FunctionCallOutput {
                         call_id: Some(id),
                         output,
                         ..
-                    } if id == "reused" => output.text_content(),
+                    } if id == provider => output.text_content(),
                     _ => None,
                 },
                 _ => None,
@@ -344,10 +347,39 @@ fn attributed_turn(id: &str) -> (RolloutItem, RolloutItem) {
     )
 }
 
-#[test_case::test_case(false; "mail only debtor cannot transfer debt")]
-#[test_case::test_case(true; "mixed debtor retains a counting user")]
+fn user_text(item: &ResponseItem) -> Option<&str> {
+    let ResponseItem::Message { role, content, .. } = item else {
+        return None;
+    };
+    match content.as_slice() {
+        [ContentItem::InputText { text }] if role == "user" => Some(text),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LegacyProjection {
+    Attribution,
+    Mixed,
+    Masked,
+    Unattributed,
+    OlderBase,
+    MixedWithBase,
+    SameBase,
+}
+
+#[test_case::test_case(LegacyProjection::Attribution; "mail only debtor cannot transfer debt")]
+#[test_case::test_case(LegacyProjection::Mixed; "mixed debtor retains a counting user")]
+#[test_case::test_case(LegacyProjection::Masked; "newer attribution masks missing base")]
+#[test_case::test_case(LegacyProjection::Unattributed; "absent attribution masks missing base")]
+#[test_case::test_case(LegacyProjection::OlderBase; "older physical base cannot replace selected base")]
+#[test_case::test_case(LegacyProjection::MixedWithBase; "mixed debtor preserves selected base")]
+#[test_case::test_case(LegacyProjection::SameBase; "mail only debtor leaves effective base unchanged")]
 #[tokio::test]
-async fn fork_checks_sanitized_legacy_debtor(mixed: bool) {
+async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
+    use LegacyProjection::*;
+    let mixed = matches!(case, Mixed | MixedWithBase);
+    let newer = matches!(case, Masked | OlderBase | MixedWithBase | SameBase);
     let mut records = Vec::new();
     for id in ["z", "a", "b", "t"] {
         if id == "t" {
@@ -357,10 +389,24 @@ async fn fork_checks_sanitized_legacy_debtor(mixed: bool) {
             .unwrap();
             records.push(RolloutItem::Compacted(Box::new(legacy)));
         }
-        let (start, complete) = attributed_turn(id);
+        let (mut start, complete) = attributed_turn(id);
+        if case == Unattributed {
+            start = RolloutItem::EventMsg(EventMsg::TurnStarted(fork_turn_start(id)));
+        }
         records.push(start);
         if matches!(id, "z" | "a") || (id == "b" && mixed) {
             records.push(rollout_response_item(user_message(id)));
+        }
+        if (id == "z" && matches!(case, OlderBase | MixedWithBase | SameBase))
+            || (id == "a" && matches!(case, Masked | Unattributed | OlderBase | MixedWithBase))
+        {
+            // Both markerless replacements lack window IDs. A's preimage omits Z.
+            let mut base: CompactedItem = serde_json::from_value(serde_json::json!({
+                "message": "physical",
+            }))
+            .unwrap();
+            base.replacement_history = Some(vec![user_message(id).into()]);
+            records.push(RolloutItem::Compacted(Box::new(base)));
         }
         if matches!(id, "b" | "t") {
             let mail = InterAgentCommunication::new(
@@ -378,14 +424,17 @@ async fn fork_checks_sanitized_legacy_debtor(mixed: bool) {
         records.push(complete);
     }
     records.push(fork_rollback(2));
+    if newer {
+        records.push(attributed_turn("u").0);
+    }
     let fork = RollbackFork::new(records).await;
     let mut config = fork.harness.config.clone();
     config.features.disable(Feature::TokenBudget).unwrap();
     config.token_budget = None;
     config.prepare_token_budget_for_startup().unwrap();
     let prepared = fork.prepare(&config).await;
-    if mixed {
-        let history = prepared.expect("debtor retains its user");
+    if mixed || case == SameBase {
+        let history = prepared.expect("unchanged legacy selection");
         assert!(!history.get_rollout_items().iter().any(|item| matches!(
             item,
             RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -395,18 +444,32 @@ async fn fork_checks_sanitized_legacy_debtor(mixed: bool) {
                 })
         )));
         let child = fork.start(config, history).await;
+        let latest = if newer { "u" } else { "a" };
         assert_eq!(
             child
                 .session
-                .recovered_turn_start_options("a")
+                .recovered_turn_start_options(latest)
                 .await
-                .root_turn_id
-                .as_deref(),
-            Some("root-a")
+                .root_turn_id,
+            Some(format!("root-{latest}"))
         );
+        if newer {
+            let turn = child.session.new_default_turn().await;
+            let input = child
+                .session
+                .clone_history()
+                .await
+                .for_prompt(
+                    &turn.model_info().input_modalities,
+                    child.session.services.image_store.as_ref(),
+                )
+                .await;
+            let users = input.iter().filter_map(user_text).collect::<Vec<_>>();
+            assert_eq!(users, [if case == SameBase { "z" } else { "a" }]);
+        }
         child.shutdown_and_wait().await.unwrap();
     } else {
-        let error = prepared.expect_err("accepted a residual debit transferred from b to a");
+        let error = prepared.expect_err("accepted a changed legacy selection");
         assert!(error.to_string().contains("boundary_mismatch"), "{error}");
     }
     fork.finish().await;
@@ -456,13 +519,6 @@ async fn fork_legacy_rollback_restores_counted_turn_attribution(cuts: &[u32]) {
     let history = fork.prepare(&config).await.expect("prepare legacy fork");
     let items = history.get_rollout_items();
     let legacy = items.iter().position(|item| matches!(item, RolloutItem::Compacted(record) if record.replacement_history.is_none())).expect("preserve legacy rebuild");
-    let user_text = |item: &ResponseItem| match item {
-        ResponseItem::Message { role, content, .. } if role == "user" => match content.as_slice() {
-            [ContentItem::InputText { text }] => Some(text.clone()),
-            _ => None,
-        },
-        _ => None,
-    };
     assert_eq!(
         items[..legacy]
             .iter()

@@ -56,29 +56,33 @@ fn call_keys(item: &ResponseItem) -> impl Iterator<Item = CallKey<'_>> {
         ClassifiedToolItem::Call(id) => Some(CallKey::Provider(id)),
         _ => None,
     };
-    let exec = native_call_key(item);
+    let exec = provider.and_then(|_| native_call_key(item));
     provider.into_iter().chain(exec)
 }
 
 fn native_call_key(item: &ResponseItem) -> Option<CallKey<'_>> {
     let call_id = crate::tools::code_mode::exec_call_id(item)?;
     let id = item.id()?;
-    (!call_id.is_empty() && !id.is_empty()).then_some(CallKey::Exec(call_id, id))
+    (!id.is_empty()).then_some(CallKey::Exec(call_id, id))
 }
 
 fn output_key(envelope: &ResponseItemEnvelope) -> Option<CallKey<'_>> {
     let ClassifiedToolItem::Output(id) = classified_identity(&envelope.item) else {
         return None;
     };
+    Some(output_source(envelope, id))
+}
+
+fn output_source<'a>(envelope: &'a ResponseItemEnvelope, id: ToolIdentity<'a>) -> CallKey<'a> {
     if id.kind == PairKind::Custom
         && let Some(source) = envelope
             .metadata
             .as_ref()
             .and_then(|m| m.exec_source_item_id.as_ref())
     {
-        return Some(CallKey::Exec(id.call_id, source));
+        return CallKey::Exec(id.call_id, source);
     }
-    Some(CallKey::Provider(id))
+    CallKey::Provider(id)
 }
 
 /// The first retained output of a missing call brings that call back exactly once.
@@ -228,11 +232,16 @@ struct ResultOccurrence {
 
 // Merge-safety anchor: a tagged notification still belongs to its closed yield.
 // Only first results close intervals, but a private retry removes every owned output.
-fn result_occurrences(items: &[ResponseItemEnvelope]) -> impl Iterator<Item = ResultOccurrence> {
+fn result_occurrences(
+    items: &[ResponseItemEnvelope],
+    classify: fn(&ResponseItem) -> ClassifiedToolItem<'_>,
+) -> impl Iterator<Item = ResultOccurrence> {
     let mut calls: HashMap<ToolIdentity<'_>, CallOccurrences> = HashMap::new();
     let mut native = HashMap::new();
-    items.iter().enumerate().filter_map(move |(index, entry)| {
-        match classified_identity(&entry.item) {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, entry)| match classify(&entry.item) {
             ClassifiedToolItem::Call(id) => {
                 let occurrences = calls.entry(id).or_default();
                 occurrences.open.insert(index);
@@ -244,7 +253,7 @@ fn result_occurrences(items: &[ResponseItemEnvelope]) -> impl Iterator<Item = Re
             }
             ClassifiedToolItem::Output(id) => {
                 let occurrences = calls.get_mut(&id)?;
-                let call = match output_key(entry)? {
+                let call = match output_source(entry, id) {
                     key @ CallKey::Exec(..) => *native.get(&key)?,
                     CallKey::Provider(_) => {
                         occurrences.open.first().copied().or_else(|| {
@@ -259,8 +268,7 @@ fn result_occurrences(items: &[ResponseItemEnvelope]) -> impl Iterator<Item = Re
                 })
             }
             _ => None,
-        }
-    })
+        })
 }
 
 /// Identify original dependents before removal can rematch an output to another call.
@@ -268,20 +276,20 @@ pub(crate) fn orphaned_results(
     items: &[ResponseItemEnvelope],
     removed: impl Fn(usize) -> bool,
 ) -> impl Iterator<Item = usize> {
-    result_occurrences(items)
+    result_occurrences(items, stored_identity)
         .filter(move |pair| removed(pair.call) && !removed(pair.output))
         .map(|pair| pair.output)
 }
 
 fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {
-    result_occurrences(items)
+    result_occurrences(items, classified_identity)
         .filter(|pair| pair.first)
         .map(|pair| (pair.call, pair.output))
         .collect()
 }
 
 pub(crate) fn remove_front_custom_call(items: &mut Vec<ResponseItemEnvelope>) {
-    let outputs: Vec<_> = result_occurrences(items)
+    let outputs: Vec<_> = result_occurrences(items, classified_identity)
         .filter(|pair| pair.call == 0)
         .map(|pair| pair.output)
         .collect();
@@ -445,40 +453,53 @@ enum ClassifiedToolItem<'a> {
 }
 
 fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
+    match stored_identity(item) {
+        ClassifiedToolItem::Call(id) if id.call_id.is_empty() => {
+            ClassifiedToolItem::UnsupportedCall
+        }
+        ClassifiedToolItem::Output(id) if id.call_id.is_empty() => {
+            ClassifiedToolItem::UnsupportedOutput
+        }
+        other => other,
+    }
+}
+
+// Merge-safety anchor: normalization pairs every present ID, even an empty one.
+// Stored dependencies are not proof that a call is a valid recovery landmark.
+fn stored_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
     match item {
-        ResponseItem::FunctionCall { call_id, .. } => identity(call_id, PairKind::Function).map_or(
-            ClassifiedToolItem::UnsupportedCall,
-            ClassifiedToolItem::Call,
-        ),
-        ResponseItem::LocalShellCall { call_id, .. } => call_id
-            .as_deref()
-            .and_then(|call_id| identity(call_id, PairKind::Function))
-            .map_or(
-                ClassifiedToolItem::UnsupportedCall,
-                ClassifiedToolItem::Call,
-            ),
-        ResponseItem::CustomToolCall { call_id, .. } => identity(call_id, PairKind::Custom).map_or(
-            ClassifiedToolItem::UnsupportedCall,
-            ClassifiedToolItem::Call,
-        ),
+        ResponseItem::FunctionCall { call_id, .. }
+        | ResponseItem::LocalShellCall {
+            call_id: Some(call_id),
+            ..
+        } => ClassifiedToolItem::Call(ToolIdentity {
+            kind: PairKind::Function,
+            call_id,
+        }),
+        ResponseItem::LocalShellCall { call_id: None, .. } => ClassifiedToolItem::UnsupportedCall,
+        ResponseItem::CustomToolCall { call_id, .. } => ClassifiedToolItem::Call(ToolIdentity {
+            kind: PairKind::Custom,
+            call_id,
+        }),
         ResponseItem::ToolSearchCall {
             execution: server_execution,
             ..
         } if server_execution == "server" => ClassifiedToolItem::NonTool,
-        ResponseItem::ToolSearchCall { call_id, .. } => call_id
-            .as_deref()
-            .and_then(|call_id| identity(call_id, PairKind::ToolSearch))
-            .map_or(
-                ClassifiedToolItem::UnsupportedCall,
-                ClassifiedToolItem::Call,
-            ),
+        ResponseItem::ToolSearchCall {
+            call_id: Some(call_id),
+            ..
+        } => ClassifiedToolItem::Call(ToolIdentity {
+            kind: PairKind::ToolSearch,
+            call_id,
+        }),
+        ResponseItem::ToolSearchCall { call_id: None, .. } => ClassifiedToolItem::UnsupportedCall,
         ResponseItem::FunctionCallOutput {
             call_id: Some(call_id),
             ..
-        } => identity(call_id, PairKind::Function).map_or(
-            ClassifiedToolItem::UnsupportedOutput,
-            ClassifiedToolItem::Output,
-        ),
+        } => ClassifiedToolItem::Output(ToolIdentity {
+            kind: PairKind::Function,
+            call_id,
+        }),
         ResponseItem::FunctionCallOutput {
             call_id: None,
             name: Some(name),
@@ -487,22 +508,26 @@ fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
         ResponseItem::FunctionCallOutput { call_id: None, .. } => {
             ClassifiedToolItem::UnsupportedOutput
         }
-        ResponseItem::CustomToolCallOutput { call_id, .. } => identity(call_id, PairKind::Custom)
-            .map_or(
-                ClassifiedToolItem::UnsupportedOutput,
-                ClassifiedToolItem::Output,
-            ),
+        ResponseItem::CustomToolCallOutput { call_id, .. } => {
+            ClassifiedToolItem::Output(ToolIdentity {
+                kind: PairKind::Custom,
+                call_id,
+            })
+        }
         ResponseItem::ToolSearchOutput {
             execution: server_execution,
             ..
         } if server_execution == "server" => ClassifiedToolItem::NonTool,
-        ResponseItem::ToolSearchOutput { call_id, .. } => call_id
-            .as_deref()
-            .and_then(|call_id| identity(call_id, PairKind::ToolSearch))
-            .map_or(
-                ClassifiedToolItem::UnsupportedOutput,
-                ClassifiedToolItem::Output,
-            ),
+        ResponseItem::ToolSearchOutput {
+            call_id: Some(call_id),
+            ..
+        } => ClassifiedToolItem::Output(ToolIdentity {
+            kind: PairKind::ToolSearch,
+            call_id,
+        }),
+        ResponseItem::ToolSearchOutput { call_id: None, .. } => {
+            ClassifiedToolItem::UnsupportedOutput
+        }
         // Merge-safety anchor: configuration controls remain singleton non-tool boundaries.
         ResponseItem::AdditionalTools { .. }
         | ResponseItem::ConfigurationUpdate { .. }
@@ -516,13 +541,6 @@ fn classified_identity(item: &ResponseItem) -> ClassifiedToolItem<'_> {
         | ResponseItem::ContextCompaction { .. }
         | ResponseItem::Other => ClassifiedToolItem::NonTool,
     }
-}
-
-fn identity(call_id: &str, kind: PairKind) -> Option<ToolIdentity<'_>> {
-    if call_id.is_empty() {
-        return None;
-    }
-    Some(ToolIdentity { kind, call_id })
 }
 
 #[cfg(test)]
@@ -545,6 +563,39 @@ mod tests {
             entry.metadata.get_or_insert_default().exec_source_item_id = call.item.id().cloned();
         }
         entry
+    }
+
+    #[test]
+    fn empty_function_id_is_not_a_recovery_batch() {
+        let items = [
+            serde_json::from_value(json!({
+                "type": "function_call", "call_id": "", "name": "request_user_input", "arguments": "{}"
+            })).unwrap(),
+            serde_json::from_value(json!({
+                "type": "function_call_output", "call_id": "", "output": "answer"
+            })).unwrap(),
+        ];
+        assert!(matches!(
+            complete_trailing_tool_batch(&items),
+            Err("no_trailing_tool_outputs")
+        ));
+        assert_eq!(
+            dependency_safe_cut(&items.map(ResponseItemEnvelope::new), 1),
+            1
+        );
+    }
+
+    #[test]
+    fn stored_exec_dependency_uses_its_source_even_with_an_empty_provider_id() {
+        let first = exec("first", "");
+        let second = exec("second", "");
+        let items = [first, second.clone(), result("", Some(&second))];
+        assert_eq!(
+            orphaned_results(&items, |index| index == 1).collect::<Vec<_>>(),
+            [2]
+        );
+        assert!(first_result_pairs(&items).is_empty());
+        assert!(call_keys(&items[1]).next().is_none());
     }
 
     #[test]

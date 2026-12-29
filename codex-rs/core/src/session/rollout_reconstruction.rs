@@ -286,16 +286,42 @@ pub(crate) struct ForkProjection {
     pub(crate) legacy_debt: Option<LegacyDebt>,
 }
 
-pub(crate) struct LegacyDebt(Option<TurnAttribution>);
+pub(crate) struct LegacyDebt {
+    turn_attribution: Option<TurnAttribution>,
+    replacement_ordinal: Option<usize>,
+}
+
+// Sanitation preserves physical replacements in order, but shifts their record
+// indices. A legacy rebuild is not a replacement and window IDs need not be unique.
+fn replacement_ordinal(
+    items: &[RolloutItem],
+    selected: usize,
+    retained: impl Fn(usize) -> bool,
+) -> usize {
+    items[..selected]
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            matches!(item, RolloutItem::Compacted(record) if record.replacement_history.is_some())
+                && retained(*index)
+        })
+        .count()
+}
 
 impl LegacyDebt {
-    // Merge-safety anchor: losing a counting message can transfer a residual debit
-    // to another turn, even when there is no physical recovery checkpoint.
+    // Merge-safety anchor: losing a counting message can change the legacy
+    // rebuild's preimage even when a newer turn masks the transferred debit.
     pub(crate) fn validate(
         self,
         child: &[RolloutItem],
     ) -> Result<(), crate::state::PostCompactRecoveryFailureClass> {
-        if ContextManager::surviving_replay(child, None).turn_attribution != self.0 {
+        let surviving = ContextManager::surviving_replay(child, None);
+        let replacement = surviving
+            .history_checkpoint
+            .map(|base| replacement_ordinal(child, base.index, |_| true));
+        if surviving.turn_attribution != self.turn_attribution
+            || replacement != self.replacement_ordinal
+        {
             return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
         }
         Ok(())
@@ -350,10 +376,20 @@ pub(crate) fn fork_recovery(
         );
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
         if trace.affected {
-            if trace.retains_legacy_debt() {
-                legacy_debt = Some(LegacyDebt(surviving.turn_attribution));
-            }
+            let retains_debt = trace.retains_legacy_debt();
+            let selected = surviving.history_checkpoint.map(|base| base.index);
             *discarded = trace.project(items, source.as_ref())?;
+            if retains_debt {
+                if selected.is_some_and(|index| discarded.contains(&index)) {
+                    return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
+                }
+                legacy_debt = Some(LegacyDebt {
+                    turn_attribution: surviving.turn_attribution,
+                    replacement_ordinal: selected.map(|base| {
+                        replacement_ordinal(items, base, |index| !discarded.contains(&index))
+                    }),
+                });
+            }
             if let Some(source) = &mut source {
                 source.rollback_projected = true;
             }
