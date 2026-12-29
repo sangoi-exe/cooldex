@@ -89,9 +89,6 @@ impl ChatWidget {
                     },
                     ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                 });
-                input
-                    .queued_user_message_history_records
-                    .push_front(UserMessageHistoryRecord::UserMessageText);
                 if !needs_receipts {
                     input.hold_queued_input();
                 }
@@ -134,11 +131,13 @@ impl ChatWidget {
     }
 
     pub(super) fn reconcile_recovered_messages(&mut self, confirmed_message_ids: &[String]) {
-        self.input_queue.queue_recovery().confirm(|id| {
-            confirmed_message_ids
-                .iter()
-                .any(|confirmed| confirmed == id)
-        });
+        self.input_queue
+            .queue_recovery()
+            .confirm(/*disconnected*/ false, |id| {
+                confirmed_message_ids
+                    .iter()
+                    .any(|confirmed| confirmed == id)
+            });
         self.restore_interrupted_input_if_ready();
         self.refresh_pending_input_preview();
     }
@@ -163,9 +162,6 @@ impl ChatWidget {
                     ),
                     ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                 });
-            self.input_queue
-                .queued_user_message_history_records
-                .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.input_queue.clear_pending_start();
         self.input_queue.hold_pending_input();

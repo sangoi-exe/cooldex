@@ -103,9 +103,13 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
         compare_key: expected_compare_key,
         ..pending_steer("pending steer")
     };
-    let mut rejected_steers_queue = VecDeque::new();
-    rejected_steers_queue.push_back(UserMessage::from("already rejected"));
-    let mut queued_user_messages = VecDeque::new();
+    let mut queued_user_messages = VecDeque::from([QueuedUserMessage {
+        rejected: true,
+        ..QueuedUserMessage::new(
+            UserMessage::from("already rejected"),
+            QueuedInputAction::Literal,
+        )
+    }]);
     queued_user_messages.push_back(UserMessage::from("queued draft").into());
 
     chat.restore_thread_input_state(
@@ -120,11 +124,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             safety_buffering_prompt: None,
             safety_buffering_source: UserMessageSource::Prompt,
             pending_steers: VecDeque::from([expected_pending.clone()]),
-            rejected_steers_queue,
-            rejected_steer_sources: VecDeque::new(),
-            rejected_steer_history_records: VecDeque::new(),
             queued_user_messages,
-            queued_user_message_history_records: VecDeque::new(),
             reconnect_pending: false,
             user_turn_pending_start: false,
             pending_user_message_client_id: None,
@@ -178,10 +178,10 @@ async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
     chat.input_queue.pending_steers.push_back(uncertain.clone());
     chat.input_queue
         .queued_user_messages
-        .push_back(UserMessage::from("wire queued").into());
-    chat.input_queue
-        .queued_user_message_history_records
-        .push_back(history("earlier queued"));
+        .push_back(QueuedUserMessage {
+            history_record: history("earlier queued"),
+            ..QueuedUserMessage::from(UserMessage::from("wire queued"))
+        });
     chat.retire_archived_input();
     handle_turn_started(&mut chat, "B");
     chat.input_queue
@@ -192,10 +192,10 @@ async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
     chat.input_queue.pending_steers.push_back(live.clone());
     chat.input_queue
         .queued_user_messages
-        .push_back(UserMessage::from("later queued").into());
-    chat.input_queue
-        .queued_user_message_history_records
-        .push_back(history("later history"));
+        .push_back(QueuedUserMessage {
+            history_record: history("later history"),
+            ..QueuedUserMessage::from(UserMessage::from("later queued"))
+        });
     let mode = chat.effective_collaboration_mode();
     chat.hold_picker_input(
         PickerInputOrigin {
@@ -216,23 +216,12 @@ async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
         ["wire steer", "later queued"]
     );
     assert_eq!(chat.input_queue.pending_steers, VecDeque::from([live]));
-    assert_eq!(
-        chat.input_queue.rejected_steer_history_records,
-        VecDeque::from([history("later rejected")])
-    );
-    assert_eq!(
-        chat.input_queue.queued_user_message_history_records,
-        VecDeque::from([history("later history")])
-    );
-    assert!(chat.input_queue.queued_user_messages[0].picker_held);
-    assert_eq!(
-        chat.input_queue
-            .picker_input_release
-            .as_ref()
-            .unwrap()
-            .rejected,
-        1
-    );
+    let queue = &chat.input_queue.queued_user_messages;
+    assert_eq!(queue[0].history_record, history("later rejected"));
+    assert_eq!(queue[1].history_record, history("later history"));
+    assert!(queue[0].active_rejection());
+    assert!(queue.iter().all(|message| message.picker_held));
+    assert!(chat.input_queue.picker_input_release.is_some());
     assert_no_submit_op(&mut ops);
     assert!(
         !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(

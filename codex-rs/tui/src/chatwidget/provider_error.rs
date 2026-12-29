@@ -146,9 +146,6 @@ impl ChatWidget {
                             source: self.safety_buffering_source,
                             ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                         });
-                    self.input_queue
-                        .queued_user_message_history_records
-                        .push_front(UserMessageHistoryRecord::UserMessageText);
                 }
             } else if let Some(index) = self
                 .input_queue
@@ -157,15 +154,7 @@ impl ChatWidget {
                 .position(|steer| steer.client_id == client_id)
                 && let Some(steer) = self.input_queue.pending_steers.remove(index)
             {
-                self.input_queue
-                    .rejected_steers_queue
-                    .push_back(steer.user_message);
-                self.input_queue
-                    .rejected_steer_sources
-                    .push_back(steer.source);
-                self.input_queue
-                    .rejected_steer_history_records
-                    .push_back(steer.history_record);
+                self.input_queue.reject(steer);
             }
             self.update_task_running_state();
         }

@@ -84,11 +84,11 @@ pub(super) enum MessageDelivery {
     /// Image preparation was canceled, but the running turn can still complete before the interrupt.
     InterruptRequested(Option<String>),
     /// A receipt can cancel this ID until dequeue. Only before the first release
-    /// of the batch can it also restore the edits and rejected prefix from that cut.
+    /// of the batch can it also restore the edits covered by that cut.
     Retry {
         client_id: String,
         batch: usize,
-        rejected_before: Option<usize>,
+        released: bool,
     },
     Unconfirmed(Option<String>),
     /// An interrupted steer can still have a receipt in a history page that has not been reconciled yet.
@@ -119,6 +119,9 @@ impl MessageDelivery {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct QueuedUserMessage {
     pub(super) user_message: UserMessage,
+    // Merge-safety anchor: history and rejection order belong to the occurrence through every recovery.
+    pub(super) history_record: UserMessageHistoryRecord,
+    pub(super) rejected: bool,
     pub(super) prepared_images: Option<Vec<UserInput>>,
     pub(super) action: QueuedInputAction,
     pub(super) delivery: MessageDelivery,
@@ -131,8 +134,34 @@ impl QueuedUserMessage {
     pub(super) fn eligible_for_submission(&self) -> bool {
         matches!(
             self.delivery,
-            MessageDelivery::Unsent | MessageDelivery::Deferred(_) | MessageDelivery::Retry { .. }
+            MessageDelivery::Unsent | MessageDelivery::Retry { .. }
         )
+    }
+
+    pub(super) fn active_rejection(&self) -> bool {
+        self.rejected
+            && matches!(
+                self.delivery,
+                MessageDelivery::Unsent | MessageDelivery::Deferred(_)
+            )
+    }
+
+    // Merge-safety anchor: both typed and legacy reply envelopes stay separate from literal prompt groups.
+    pub(super) fn can_merge_with(&self, next: &Self) -> bool {
+        let same_group = match (&self.delivery, &next.delivery) {
+            (MessageDelivery::Retry { batch, .. }, MessageDelivery::Retry { batch: other, .. }) => {
+                batch == other
+            }
+            (MessageDelivery::Unsent, MessageDelivery::Unsent) => self.rejected && next.rejected,
+            _ => false,
+        };
+        same_group
+            && self.picker_held == next.picker_held
+            && [self, next].iter().all(|entry| {
+                entry.action == QueuedInputAction::Literal
+                    && entry.source == UserMessageSource::Prompt
+                    && crate::async_question_reply::parse(&entry.text).is_none()
+            })
     }
 
     pub(super) fn returns_to_editor(&self) -> bool {
@@ -142,6 +171,8 @@ impl QueuedUserMessage {
     pub(super) fn new(user_message: UserMessage, action: QueuedInputAction) -> Self {
         Self {
             user_message,
+            history_record: UserMessageHistoryRecord::UserMessageText,
+            rejected: false,
             prepared_images: None,
             action,
             delivery: MessageDelivery::Unsent,
@@ -175,25 +206,19 @@ pub(crate) enum PickerInputKind {
 pub(super) struct PickerInputRelease {
     pub(super) origin: PickerInputOrigin,
     pub(super) initial: bool,
-    pub(super) rejected: usize,
 }
 
 pub(super) fn hold_picker_input(
     origin: PickerInputOrigin,
     initial: bool,
-    rejected: usize,
     queued: &mut VecDeque<QueuedUserMessage>,
 ) -> Option<PickerInputRelease> {
     for message in queued.iter_mut() {
-        message.picker_held = message.eligible_for_submission();
+        message.picker_held |= message.eligible_for_submission()
+            || matches!(message.delivery, MessageDelivery::Deferred(_));
     }
-    (initial || rejected > 0 || queued.iter().any(|message| message.picker_held)).then_some(
-        PickerInputRelease {
-            origin,
-            initial,
-            rejected,
-        },
-    )
+    (initial || queued.iter().any(|message| message.picker_held))
+        .then_some(PickerInputRelease { origin, initial })
 }
 
 impl From<UserMessage> for QueuedUserMessage {
@@ -251,11 +276,7 @@ pub(crate) struct ThreadInputState {
     pub(super) safety_buffering_prompt: Option<UserMessage>,
     pub(super) safety_buffering_source: UserMessageSource,
     pub(crate) pending_steers: VecDeque<PendingSteer>,
-    pub(super) rejected_steers_queue: VecDeque<UserMessage>,
-    pub(super) rejected_steer_sources: VecDeque<UserMessageSource>,
-    pub(super) rejected_steer_history_records: VecDeque<UserMessageHistoryRecord>,
     pub(super) queued_user_messages: VecDeque<QueuedUserMessage>,
-    pub(super) queued_user_message_history_records: VecDeque<UserMessageHistoryRecord>,
     /// Reconcile delivery after transport recovery, not after a fork or ordinary thread switch.
     pub(crate) reconnect_pending: bool,
     pub(super) user_turn_pending_start: bool,
@@ -314,6 +335,18 @@ pub(crate) struct PendingSteer {
 }
 
 impl PendingSteer {
+    pub(super) fn into_queued(
+        self,
+        delivery: impl FnOnce(String) -> MessageDelivery,
+    ) -> QueuedUserMessage {
+        QueuedUserMessage {
+            delivery: delivery(self.client_id),
+            source: self.source,
+            history_record: self.history_record,
+            ..QueuedUserMessage::new(self.user_message, QueuedInputAction::Literal)
+        }
+    }
+
     pub(super) fn eligible_for_retry(&self) -> bool {
         !self.manual_hold
     }
@@ -983,14 +1016,16 @@ impl ChatWidget {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingRecovery {
+    Restore,
+    Continued,
+    Disconnected,
+}
+
 // Merge-safety anchor: live and parked recovery must choose the same entries, preserving receipt and history alignment. Neither disposition applies to future input.
 pub(super) struct QueueRecovery<'a> {
     pub(super) queue: &'a mut VecDeque<QueuedUserMessage>,
-    pub(super) history: &'a mut VecDeque<UserMessageHistoryRecord>,
-    pub(super) rejected: &'a mut VecDeque<UserMessage>,
-    pub(super) sources: &'a mut VecDeque<UserMessageSource>,
-    pub(super) records: &'a mut VecDeque<UserMessageHistoryRecord>,
-    pub(super) picker: Option<&'a mut PickerInputRelease>,
     pub(super) pending: &'a mut VecDeque<PendingSteer>,
     pub(super) elected: &'a mut Vec<String>,
 }
@@ -1015,6 +1050,13 @@ impl QueueRecovery<'_> {
 
     // Merge-safety anchor: both parked and live interruptions retain each elected ID until writable dequeue. A late receipt can still remove it.
     pub(super) fn interrupt(mut self) -> bool {
+        if self
+            .queue
+            .iter()
+            .any(|entry| matches!(entry.delivery, MessageDelivery::Unconfirmed(_)))
+        {
+            self.recover_pending(PendingRecovery::Continued);
+        }
         let elected = std::mem::take(self.elected);
         let (retry, discarded): (Vec<_>, _) = self
             .pending
@@ -1048,48 +1090,88 @@ impl QueueRecovery<'_> {
     }
 
     fn prepend(&mut self, steer: PendingSteer, batch: Option<usize>) {
-        let delivery = if let Some(batch) = batch {
-            MessageDelivery::Retry {
-                client_id: steer.client_id,
-                batch,
-                rejected_before: Some(self.rejected.len()),
-            }
-        } else if steer.manual_hold || steer.source == UserMessageSource::QuestionAnswer {
-            MessageDelivery::Held(Some(steer.client_id))
-        } else {
-            MessageDelivery::Interrupted(Some(steer.client_id))
-        };
-        self.queue.push_front(QueuedUserMessage {
-            delivery,
-            source: steer.source,
-            ..QueuedUserMessage::new(steer.user_message, QueuedInputAction::Literal)
-        });
-        self.history.push_front(steer.history_record);
+        let hold = steer.manual_hold || steer.source == UserMessageSource::QuestionAnswer;
+        self.queue
+            .push_front(steer.into_queued(|client_id| match batch {
+                Some(batch) => MessageDelivery::Retry {
+                    client_id,
+                    batch,
+                    released: false,
+                },
+                None if hold => MessageDelivery::Held(Some(client_id)),
+                None => MessageDelivery::Interrupted(Some(client_id)),
+            }));
     }
 
-    // A receipt can cancel the last retry before writable dequeue. Never substitute an unrelated edit.
-    pub(super) fn confirm(self, confirmed: impl Fn(&str) -> bool) {
+    // An older unresolved transmission blocks automatic delivery. Only the existing Esc election
+    // can keep its pending identity for a later interruption; never retry a new peer implicitly.
+    pub(super) fn recover_pending(&mut self, recovery: PendingRecovery) {
+        for _ in 0..self.pending.len() {
+            let steer = self.pending.pop_back().expect("original pending steer");
+            if recovery == PendingRecovery::Continued
+                && steer.eligible_for_retry()
+                && self.elected.contains(&steer.client_id)
+            {
+                self.pending.push_front(steer);
+                continue;
+            }
+            let manual = steer.manual_hold;
+            self.queue
+                .push_front(steer.into_queued(|id| match recovery {
+                    PendingRecovery::Disconnected => MessageDelivery::Unconfirmed(Some(id)),
+                    _ if manual => MessageDelivery::Held(Some(id)),
+                    PendingRecovery::Continued => MessageDelivery::Unconfirmed(Some(id)),
+                    PendingRecovery::Restore => MessageDelivery::Unsent,
+                }));
+        }
+    }
+
+    pub(super) fn confirm(mut self, disconnected: bool, confirmed: impl Fn(&str) -> bool) {
+        // Classify a late peer before a combined receipt page can remove the older uncertainty.
+        if !disconnected && !self.elected.is_empty() && self.queue.iter().any(|entry| {
+            matches!(&entry.delivery, MessageDelivery::Unconfirmed(Some(id)) if confirmed(id))
+        }) {
+            self.recover_pending(PendingRecovery::Continued);
+        }
         self.pending
             .retain(|pending| !confirmed(&pending.client_id));
-        let mut cancellations = HashMap::new();
-        let mut index = 0;
+        self.retain(|message| !message.delivery.receipt_id().is_some_and(&confirmed));
+    }
+
+    // Merge-safety anchor: neither a receipt nor disposal of the last controller is a writable release.
+    pub(super) fn retain(self, keep: impl Fn(&QueuedUserMessage) -> bool) {
+        let mut cancellations = HashSet::new();
         self.queue.retain(|message| {
-            if message.delivery.receipt_id().is_some_and(&confirmed) {
-                if let MessageDelivery::Retry {
-                    batch,
-                    rejected_before: Some(count),
-                    ..
-                } = message.delivery
-                {
-                    cancellations.insert(batch, count);
-                }
-                self.history.remove(index);
-                false
-            } else {
-                index += 1;
-                true
+            if keep(message) {
+                return true;
             }
+            if let MessageDelivery::Retry {
+                batch,
+                released: false,
+                ..
+            } = message.delivery
+            {
+                cancellations.insert(batch);
+            }
+            false
         });
+        self.cancel_unreleased(cancellations);
+    }
+
+    pub(super) fn remove_for_edit(self, index: usize) -> Option<QueuedUserMessage> {
+        let message = self.queue.remove(index)?;
+        if let MessageDelivery::Retry {
+            batch,
+            released: false,
+            ..
+        } = message.delivery
+        {
+            self.cancel_unreleased(HashSet::from([batch]));
+        }
+        Some(message)
+    }
+
+    fn cancel_unreleased(self, mut cancellations: HashSet<usize>) {
         if cancellations.is_empty() {
             return;
         }
@@ -1098,24 +1180,16 @@ impl QueueRecovery<'_> {
                 cancellations.remove(&batch);
             }
         }
-        // Reconcile a replay page as a unit. The latest canceled cut already
-        // includes every still-eligible edit from earlier interruptions.
-        if let Some((batch, rejected)) = cancellations.into_iter().max() {
-            self.mark_through(MessageDelivery::Interrupted, Some(batch), rejected);
+        if let Some(batch) = cancellations.into_iter().max() {
+            self.mark_through(MessageDelivery::Interrupted, Some(batch));
         }
     }
 
     fn mark(self, ordinary: fn(Option<String>) -> MessageDelivery) {
-        let rejected = self.rejected.len();
-        self.mark_through(ordinary, None, rejected);
+        self.mark_through(ordinary, None);
     }
 
-    fn mark_through(
-        self,
-        ordinary: fn(Option<String>) -> MessageDelivery,
-        batch: Option<usize>,
-        rejected: usize,
-    ) {
+    fn mark_through(self, ordinary: fn(Option<String>) -> MessageDelivery, batch: Option<usize>) {
         let disposition = |source, id| {
             if source == UserMessageSource::QuestionAnswer {
                 MessageDelivery::Held(id)
@@ -1131,7 +1205,10 @@ impl QueueRecovery<'_> {
                     .is_some_and(|order| order <= cut),
                 None => {
                     message.eligible_for_submission()
-                        || matches!(message.delivery, MessageDelivery::InterruptRequested(_))
+                        || matches!(
+                            message.delivery,
+                            MessageDelivery::InterruptRequested(_) | MessageDelivery::Deferred(_)
+                        )
                 }
             };
             if covered {
@@ -1139,37 +1216,7 @@ impl QueueRecovery<'_> {
                     message.source,
                     message.delivery.receipt_id().map(str::to_owned),
                 );
-                message.picker_held = false;
-            } else if let MessageDelivery::Retry {
-                rejected_before: Some(count),
-                ..
-            } = &mut message.delivery
-            {
-                *count = count.saturating_sub(rejected);
             }
-        }
-        if let Some(picker) = self.picker {
-            picker.rejected = picker.rejected.saturating_sub(rejected);
-        }
-        self.sources
-            .resize(self.rejected.len(), UserMessageSource::Prompt);
-        self.records.resize(
-            self.rejected.len(),
-            UserMessageHistoryRecord::UserMessageText,
-        );
-        for ((message, source), record) in self
-            .rejected
-            .drain(..rejected)
-            .zip(self.sources.drain(..rejected))
-            .zip(self.records.drain(..rejected))
-            .rev()
-        {
-            self.queue.push_front(QueuedUserMessage {
-                source,
-                delivery: disposition(source, None),
-                ..QueuedUserMessage::new(message, QueuedInputAction::Literal)
-            });
-            self.history.push_front(record);
         }
     }
 }
@@ -1209,22 +1256,15 @@ impl ThreadInputState {
                 delivery: MessageDelivery::Unconfirmed(Some(client_id)),
                 ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
             });
-            self.queued_user_message_history_records
-                .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.retire_turn_ownership();
         self.queue_recovery().mark(MessageDelivery::Interrupted);
         self.reconnect_pending = !self.pending_steers.is_empty() || self.has_unconfirmed_messages();
     }
 
-    fn queue_recovery(&mut self) -> QueueRecovery<'_> {
+    pub(super) fn queue_recovery(&mut self) -> QueueRecovery<'_> {
         QueueRecovery {
             queue: &mut self.queued_user_messages,
-            history: &mut self.queued_user_message_history_records,
-            rejected: &mut self.rejected_steers_queue,
-            sources: &mut self.rejected_steer_sources,
-            records: &mut self.rejected_steer_history_records,
-            picker: self.picker_input_release.as_mut(),
             pending: &mut self.pending_steers,
             elected: &mut self.retry_steer_ids,
         }
@@ -1286,7 +1326,9 @@ impl ThreadInputState {
             }
         }
         if !confirmed.is_empty() {
-            self.queue_recovery().confirm(|id| confirmed.contains(id));
+            let disconnected = self.reconnect_pending;
+            self.queue_recovery()
+                .confirm(disconnected, |id| confirmed.contains(id));
         }
         if let Some(status) = terminal {
             let interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;
@@ -1333,7 +1375,6 @@ impl ThreadInputState {
         self.picker_input_release = hold_picker_input(
             origin,
             release_initial && self.initial_user_message.is_some(),
-            self.rejected_steers_queue.len(),
             &mut self.queued_user_messages,
         );
     }

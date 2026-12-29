@@ -9,7 +9,7 @@ use crate::bottom_pane::KillBufferSnapshot;
 use crate::bottom_pane::MentionUsage;
 use crate::bottom_pane::ShellPrefixHandling;
 
-use super::input_queue::NextInput;
+use super::user_messages::PendingRecovery;
 use super::user_messages::remap_colliding_paste_placeholders;
 use super::*;
 
@@ -275,180 +275,64 @@ impl ChatWidget {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn pop_next_queued_user_message(
-        &mut self,
-    ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
-        self.pop_next_queued_user_message_with_limit(None)
-    }
-
-    pub(super) fn pop_next_queued_user_message_with_limit(
-        &mut self,
-        rejected_limit: Option<usize>,
-    ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
-        if let NextInput::Queued(index) = self.input_queue.next_input()? {
-            let queue = &mut self.input_queue.queued_user_messages;
-            let history = &mut self.input_queue.queued_user_message_history_records;
-            let mut message = queue.remove(index)?;
-            let mut record = history
-                .remove(index)
-                .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-            // Merge-safety anchor: keep each original retry ID until writable selection. Answers and picker boundaries must stay separate.
-            if let MessageDelivery::Retry { batch, .. } = message.delivery
-                && message.source == UserMessageSource::Prompt
-            {
-                let count = queue
-                    .iter()
-                    .skip(index)
-                    .take_while(|next| {
-                        matches!(next.delivery, MessageDelivery::Retry { batch: next_batch, .. } if next_batch == batch)
-                            && next.source == UserMessageSource::Prompt
-                            && next.picker_held == message.picker_held
-                    })
-                    .count();
-                if count > 0 {
-                    let mut group = vec![(message.user_message, record)];
-                    for next in queue.drain(index..index + count) {
-                        group.push((
-                            next.user_message,
-                            history
-                                .remove(index)
-                                .unwrap_or(UserMessageHistoryRecord::UserMessageText),
-                        ));
-                    }
-                    (message.user_message, record) = merge_user_messages_with_history_record(group);
-                }
-            }
-            if let MessageDelivery::Retry {
-                batch,
-                rejected_before: Some(_),
-                ..
-            } = message.delivery
-            {
-                // Only an actual dequeue releases this batch. A remaining answer
-                // can still be acknowledged, but cannot interrupt a later edit.
-                for entry in queue {
-                    match &mut entry.delivery {
-                        MessageDelivery::Deferred(owner) if *owner == batch => {
-                            entry.delivery = MessageDelivery::Unsent;
-                        }
-                        MessageDelivery::Retry {
-                            batch: owner,
-                            rejected_before,
-                            ..
-                        } if *owner == batch => {
-                            *rejected_before = None;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some((message, record))
-        } else {
-            // Reply envelopes must remain separate messages so other clients can read them.
-            let count = self
-                .input_queue
-                .rejected_steers_queue
-                .iter()
-                .position(|message| crate::async_question_reply::parse(&message.text).is_some())
-                .map(|index| index.max(/*other*/ 1))
-                .unwrap_or(self.input_queue.rejected_steers_queue.len());
-            // Merge-safety anchor: retry each question-editor answer separately, including plain fallbacks.
-            let answer_boundary = self
-                .input_queue
-                .rejected_steer_sources
-                .iter()
-                .take(self.input_queue.rejected_steers_queue.len())
-                .position(|source| *source == UserMessageSource::QuestionAnswer)
-                .map(|index| index.max(/*other*/ 1))
-                .unwrap_or(self.input_queue.rejected_steers_queue.len());
-            let count = count.min(answer_boundary);
-            let count = rejected_limit.map_or(count, |limit| count.min(limit));
-            if let Some(release) = self.input_queue.picker_input_release.as_mut() {
-                release.rejected = release.rejected.saturating_sub(count);
-            }
-            let rejected_messages = self
-                .input_queue
-                .rejected_steers_queue
-                .drain(..count)
-                .collect::<Vec<_>>();
-            let sources = self
-                .input_queue
-                .rejected_steer_sources
-                .drain(..count.min(self.input_queue.rejected_steer_sources.len()))
-                .collect::<Vec<_>>();
-            let source = if !rejected_messages.is_empty()
-                && sources.len() == rejected_messages.len()
-                && sources
-                    .iter()
-                    .all(|source| *source == UserMessageSource::QuestionAnswer)
-            {
-                UserMessageSource::QuestionAnswer
-            } else {
-                UserMessageSource::Prompt
-            };
-            let mut history_records = self
-                .input_queue
-                .rejected_steer_history_records
-                .drain(..count.min(self.input_queue.rejected_steer_history_records.len()))
-                .collect::<Vec<_>>();
-            history_records.resize(
-                rejected_messages.len(),
-                UserMessageHistoryRecord::UserMessageText,
+    pub(super) fn pop_next_queued_user_message(&mut self) -> Option<QueuedUserMessage> {
+        let index = self.input_queue.next_input()?;
+        let queue = &mut self.input_queue.queued_user_messages;
+        let mut message = queue.remove(index)?;
+        // Merge-safety anchor: keep each original retry ID until writable selection. Answers and picker boundaries must stay separate.
+        let count = queue
+            .iter()
+            .skip(index)
+            .take_while(|next| message.can_merge_with(next))
+            .count();
+        if count > 0 {
+            let mut group = vec![(message.user_message, message.history_record)];
+            group.extend(
+                queue
+                    .drain(index..index + count)
+                    .map(|entry| (entry.user_message, entry.history_record)),
             );
-            let (message, history_record) = merge_user_messages_with_history_record(
-                rejected_messages
-                    .into_iter()
-                    .zip(history_records)
-                    .collect::<Vec<_>>(),
-            );
-            Some((
-                QueuedUserMessage {
-                    source,
-                    ..QueuedUserMessage::new(message, QueuedInputAction::Literal)
-                },
-                history_record,
-            ))
+            (message.user_message, message.history_record) =
+                merge_user_messages_with_history_record(group);
         }
+        if let MessageDelivery::Retry {
+            batch,
+            released: false,
+            ..
+        } = message.delivery
+        {
+            // Only an actual dequeue releases this batch. Remaining answers still have independent receipts.
+            for entry in queue {
+                match &mut entry.delivery {
+                    MessageDelivery::Deferred(owner) if *owner == batch => {
+                        entry.delivery = MessageDelivery::Unsent;
+                    }
+                    MessageDelivery::Retry {
+                        batch: owner,
+                        released,
+                        ..
+                    } if *owner == batch => {
+                        *released = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(message)
     }
 
     pub(super) fn pop_latest_queued_composer_state(&mut self) -> Option<ThreadComposerState> {
-        if let Some(user_message) = self.input_queue.queued_user_messages.pop_back() {
-            let history_record = self
-                .input_queue
-                .queued_user_message_history_records
-                .pop_back()
-                .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-            let QueuedUserMessage {
-                user_message,
-                pending_pastes,
-                action,
-                ..
-            } = user_message;
-            Some(Self::composer_state_from_user_message(
-                user_message_for_restore(user_message, &history_record),
-                pending_pastes,
-                (action == QueuedInputAction::Literal).then_some(false),
-            ))
-        } else {
-            let user_message = self.input_queue.rejected_steers_queue.pop_back()?;
-            if let Some(release) = self.input_queue.picker_input_release.as_mut() {
-                release.rejected = release
-                    .rejected
-                    .min(self.input_queue.rejected_steers_queue.len());
-            }
-            self.input_queue.rejected_steer_sources.pop_back();
-            let history_record = self
-                .input_queue
-                .rejected_steer_history_records
-                .pop_back()
-                .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-            Some(Self::composer_state_from_user_message(
-                user_message_for_restore(user_message, &history_record),
-                Vec::new(),
-                Some(false),
-            ))
-        }
+        let queue = &self.input_queue.queued_user_messages;
+        let index = queue
+            .iter()
+            .rposition(|message| !message.active_rejection())
+            .or_else(|| queue.len().checked_sub(1))?;
+        let message = self.input_queue.queue_recovery().remove_for_edit(index)?;
+        Some(Self::composer_state_from_user_message(
+            user_message_for_restore(message.user_message, &message.history_record),
+            message.pending_pastes,
+            (message.action == QueuedInputAction::Literal).then_some(false),
+        ))
     }
 
     pub(crate) fn enqueue_rejected_steer(&mut self, client_id: Option<&str>) -> bool {
@@ -469,29 +353,7 @@ impl ChatWidget {
             );
             return false;
         };
-        if pending_steer.manual_hold {
-            self.input_queue
-                .queued_user_messages
-                .push_front(QueuedUserMessage {
-                    source: pending_steer.source,
-                    delivery: MessageDelivery::Held(None),
-                    ..QueuedUserMessage::new(pending_steer.user_message, QueuedInputAction::Literal)
-                });
-            self.input_queue
-                .queued_user_message_history_records
-                .push_front(pending_steer.history_record);
-            self.refresh_pending_input_preview();
-            return true;
-        }
-        self.input_queue
-            .rejected_steers_queue
-            .push_back(pending_steer.user_message);
-        self.input_queue
-            .rejected_steer_sources
-            .push_back(pending_steer.source);
-        self.input_queue
-            .rejected_steer_history_records
-            .push_back(pending_steer.history_record);
+        self.input_queue.reject(pending_steer);
         self.refresh_pending_input_preview();
         true
     }
@@ -588,27 +450,26 @@ impl ChatWidget {
         let mut pending_pastes = Vec::new();
         let mut used_paste_placeholders = HashSet::new();
         let queue = &mut self.input_queue.queued_user_messages;
-        let history = &mut self.input_queue.queued_user_message_history_records;
-        history.resize(queue.len(), UserMessageHistoryRecord::UserMessageText);
-        for _ in 0..queue.len() {
-            let message = queue.pop_front().expect("original queue entry");
-            let history_record = history.pop_front().expect("aligned queue history");
-            if !message.returns_to_editor() {
-                queue.push_back(message);
-                history.push_back(history_record);
-                continue;
+        // Restore rejected edits in their original FIFO, even when different receipts canceled their cuts.
+        for rejected in [true, false] {
+            for _ in 0..queue.len() {
+                let message = queue.pop_front().expect("original queue entry");
+                if message.rejected != rejected || !message.returns_to_editor() {
+                    queue.push_back(message);
+                    continue;
+                }
+                // Merge-safety anchor: a submitted model steer may start with a literal bang. Only the leading recovered occurrence owns the merged draft's shell intent.
+                if to_merge.is_empty() {
+                    shell_mode = (message.action == QueuedInputAction::Literal).then_some(false);
+                }
+                let (message, message_pastes) = remap_colliding_paste_placeholders(
+                    user_message_for_restore(message.user_message, &message.history_record),
+                    message.pending_pastes,
+                    &mut used_paste_placeholders,
+                );
+                pending_pastes.extend(message_pastes);
+                to_merge.push(message);
             }
-            // Merge-safety anchor: a submitted model steer may start with a literal bang. Only the leading recovered occurrence owns the merged draft's shell intent.
-            if to_merge.is_empty() {
-                shell_mode = (message.action == QueuedInputAction::Literal).then_some(false);
-            }
-            let (message, message_pastes) = remap_colliding_paste_placeholders(
-                user_message_for_restore(message.user_message, &history_record),
-                message.pending_pastes,
-                &mut used_paste_placeholders,
-            );
-            pending_pastes.extend(message_pastes);
-            to_merge.push(message);
         }
         let has_existing_message = !existing_message.text.is_empty()
             || !existing_message.local_images.is_empty()
@@ -738,14 +599,7 @@ impl ChatWidget {
             safety_buffering_prompt: self.safety_buffering_prompt.clone(),
             safety_buffering_source: self.safety_buffering_source,
             pending_steers: self.input_queue.pending_steers.clone(),
-            rejected_steers_queue: self.input_queue.rejected_steers_queue.clone(),
-            rejected_steer_sources: self.input_queue.rejected_steer_sources.clone(),
-            rejected_steer_history_records: self.input_queue.rejected_steer_history_records.clone(),
             queued_user_messages: self.input_queue.queued_user_messages.clone(),
-            queued_user_message_history_records: self
-                .input_queue
-                .queued_user_message_history_records
-                .clone(),
             reconnect_pending: false,
             user_turn_pending_start: self.input_queue.user_turn_pending_start,
             pending_user_message_client_id: self.input_queue.pending_user_message_client_id.clone(),
@@ -783,11 +637,15 @@ impl ChatWidget {
         let restored_task_running =
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
         if let Some(input_state) = input_state {
-            let needs_receipts =
-                input_state.reconnect_pending || input_state.has_unconfirmed_messages();
+            let recovery = if input_state.reconnect_pending {
+                PendingRecovery::Disconnected
+            } else if input_state.has_unconfirmed_messages() {
+                PendingRecovery::Continued
+            } else {
+                PendingRecovery::Restore
+            };
             // Merge-safety anchor: older uncertain input does not disconnect the running owner's elected steers.
-            let continued_election = needs_receipts
-                && !input_state.reconnect_pending
+            let continued_election = recovery == PendingRecovery::Continued
                 && input_state.running_input_owner().is_some();
             self.restore_question_state(input_state.questions);
             // Merge-safety anchor: primary attachment replays before restoring the draft; a matching start has already become the running owner.
@@ -829,58 +687,11 @@ impl ChatWidget {
             self.update_goal_status_indicator();
             self.refresh_model_dependent_surfaces();
             self.restore_composer_state(input_state.composer.unwrap_or_default());
-            let pending_steers = input_state.pending_steers;
-            let mut queued_user_messages = input_state.queued_user_messages;
-            let mut queued_user_message_history_records =
-                input_state.queued_user_message_history_records;
-            if preserve_in_flight_turn {
-                self.input_queue.pending_steers = pending_steers;
-            } else {
-                self.input_queue.pending_steers.clear();
-                for pending in pending_steers.into_iter().rev() {
-                    if continued_election
-                        && pending.eligible_for_retry()
-                        && self
-                            .input_queue
-                            .retry_steer_ids
-                            .contains(&pending.client_id)
-                    {
-                        self.input_queue.pending_steers.push_front(pending);
-                        continue;
-                    }
-                    queued_user_messages.push_front(QueuedUserMessage {
-                        source: pending.source,
-                        delivery: if needs_receipts {
-                            MessageDelivery::Unconfirmed(Some(pending.client_id))
-                        } else if pending.manual_hold {
-                            MessageDelivery::Held(Some(pending.client_id))
-                        } else {
-                            MessageDelivery::Unsent
-                        },
-                        ..QueuedUserMessage::new(pending.user_message, QueuedInputAction::Literal)
-                    });
-                    queued_user_message_history_records.push_front(pending.history_record);
-                }
+            self.input_queue.pending_steers = input_state.pending_steers;
+            self.input_queue.queued_user_messages = input_state.queued_user_messages;
+            if !preserve_in_flight_turn {
+                self.input_queue.queue_recovery().recover_pending(recovery);
             }
-            self.input_queue.rejected_steers_queue = input_state.rejected_steers_queue;
-            self.input_queue.rejected_steer_sources = input_state.rejected_steer_sources;
-            self.input_queue.rejected_steer_sources.resize(
-                self.input_queue.rejected_steers_queue.len(),
-                UserMessageSource::Prompt,
-            );
-            self.input_queue.rejected_steer_history_records =
-                input_state.rejected_steer_history_records;
-            self.input_queue.rejected_steer_history_records.resize(
-                self.input_queue.rejected_steers_queue.len(),
-                UserMessageHistoryRecord::UserMessageText,
-            );
-            self.input_queue.queued_user_messages = queued_user_messages;
-            self.input_queue.queued_user_message_history_records =
-                queued_user_message_history_records;
-            self.input_queue.queued_user_message_history_records.resize(
-                self.input_queue.queued_user_messages.len(),
-                UserMessageHistoryRecord::UserMessageText,
-            );
         } else {
             self.turn_lifecycle
                 .restore_running(/*running*/ false, Instant::now());

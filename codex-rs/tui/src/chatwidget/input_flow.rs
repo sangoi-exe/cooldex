@@ -4,7 +4,6 @@
 //! effects around taking composer input, submitting user turns, draining queued
 //! follow-ups, and restoring draft state across interrupts or thread switches.
 
-use super::input_queue::NextInput;
 use super::*;
 use crate::bottom_pane::prompt_args::parse_slash_name;
 use crate::bottom_pane::slash_commands::find_slash_command;
@@ -14,13 +13,11 @@ impl ThreadInputState {
     // the last receiver disappears. Keep those occurrences, not the old draft
     // or an unrelated queue. Uncertain deliveries still block automatic sends.
     pub(crate) fn into_held_picker_input(mut self) -> Option<Self> {
-        let release = self.picker_input_release.as_mut()?;
-        release.rejected = release.rejected.min(self.rejected_steers_queue.len());
+        let release = self.picker_input_release.as_ref()?;
         if !release.initial {
             self.initial_user_message = None;
         }
         if self.initial_user_message.is_none()
-            && release.rejected == 0
             && !self
                 .queued_user_messages
                 .iter()
@@ -32,26 +29,8 @@ impl ThreadInputState {
         self.startup_submission = None;
         self.pending_steers.clear();
         self.retry_steer_ids.clear();
-        self.rejected_steers_queue.truncate(release.rejected);
-        self.rejected_steer_sources.truncate(release.rejected);
-        self.rejected_steer_history_records
-            .truncate(release.rejected);
-        let mut retained = 0;
-        self.queued_user_messages.retain_mut(|message| {
-            if message.picker_held || matches!(message.delivery, MessageDelivery::Unconfirmed(_)) {
-                if let MessageDelivery::Retry {
-                    rejected_before: Some(count),
-                    ..
-                } = &mut message.delivery
-                {
-                    *count = (*count).min(release.rejected);
-                }
-                retained += 1;
-                true
-            } else {
-                self.queued_user_message_history_records.remove(retained);
-                false
-            }
+        self.queue_recovery().retain(|message| {
+            message.picker_held || matches!(message.delivery, MessageDelivery::Unconfirmed(_))
         });
         Some(self)
     }
@@ -70,11 +49,9 @@ impl ChatWidget {
             return;
         }
         let initial = release_initial && self.initial_user_message.is_some();
-        let rejected = self.input_queue.rejected_steers_queue.len();
         self.input_queue.picker_input_release = super::user_messages::hold_picker_input(
             origin,
             initial,
-            rejected,
             &mut self.input_queue.queued_user_messages,
         );
     }
@@ -85,7 +62,6 @@ impl ChatWidget {
                 Some(super::user_messages::PickerInputRelease {
                     origin: origin.clone(),
                     initial: false,
-                    rejected: 0,
                 });
         }
     }
@@ -128,14 +104,10 @@ impl ChatWidget {
     }
 
     fn next_picker_held_queue_turn(&self) -> bool {
-        let Some(release) = self.input_queue.picker_input_release.as_ref() else {
+        let Some(index) = self.input_queue.next_input() else {
             return false;
         };
-        let message = match self.input_queue.next_input() {
-            Some(NextInput::Rejected) => return release.rejected > 0,
-            Some(NextInput::Queued(index)) => &self.input_queue.queued_user_messages[index],
-            None => return false,
-        };
+        let message = &self.input_queue.queued_user_messages[index];
         message.picker_held
             && match message.action {
                 QueuedInputAction::Plain | QueuedInputAction::RunShell => {
@@ -154,15 +126,12 @@ impl ChatWidget {
         if self.initial_user_message.is_none() {
             release.initial = false;
         }
-        release.rejected = release
-            .rejected
-            .min(self.input_queue.rejected_steers_queue.len());
         let queued = self
             .input_queue
             .queued_user_messages
             .iter()
             .any(|message| message.picker_held);
-        if !release.initial && release.rejected == 0 && !queued {
+        if !release.initial && !queued {
             self.input_queue.picker_input_release = None;
             return false;
         }
@@ -336,17 +305,10 @@ impl ChatWidget {
             self.input_queue
                 .queued_user_messages
                 .push_back(QueuedUserMessage {
-                    user_message,
-                    prepared_images: None,
-                    action,
-                    delivery: MessageDelivery::Unsent,
                     pending_pastes,
                     source,
-                    picker_held: false,
+                    ..QueuedUserMessage::new(user_message, action)
                 });
-            self.input_queue
-                .queued_user_message_history_records
-                .push_back(UserMessageHistoryRecord::UserMessageText);
             self.refresh_pending_input_preview();
             if model_prompt && !should_run_now {
                 self.retire_questions(/*turn_id*/ None);
@@ -396,29 +358,20 @@ impl ChatWidget {
             if ready.is_none() && self.request_picker_input_release(PickerInputKind::Queued) {
                 break;
             }
-            let held_rejected = self
-                .input_queue
-                .picker_input_release
-                .as_ref()
-                .map_or(0, |release| release.rejected);
             if ready.is_some() && !self.next_picker_held_queue_turn() {
                 break;
             }
-            let limit = (ready.is_some() && held_rejected > 0).then_some(held_rejected);
-            let Some((queued_message, history_record)) =
-                self.pop_next_queued_user_message_with_limit(limit)
-            else {
+            let Some(queued_message) = self.pop_next_queued_user_message() else {
                 break;
             };
             match queued_message.action {
                 QueuedInputAction::Plain => {
-                    let source = queued_message.source;
                     submitted_follow_up = self
                         .submit_user_message_for_picker(
-                            queued_message.into_user_message(),
-                            history_record,
+                            queued_message.user_message,
+                            queued_message.history_record,
                             ShellEscapePolicy::Allow,
-                            source,
+                            queued_message.source,
                             None,
                             ready.as_deref_mut(),
                         )
@@ -428,6 +381,7 @@ impl ChatWidget {
                 QueuedInputAction::Literal => {
                     let QueuedUserMessage {
                         user_message,
+                        history_record,
                         prepared_images,
                         pending_pastes,
                         source,
@@ -539,16 +493,12 @@ impl ChatWidget {
 
     #[cfg(test)]
     pub(crate) fn queued_user_message_texts(&self) -> Vec<String> {
-        self.input_queue
-            .rejected_steers_queue
+        let queue = &self.input_queue.queued_user_messages;
+        queue
             .iter()
-            .map(|message| message.text.clone())
-            .chain(
-                self.input_queue
-                    .queued_user_messages
-                    .iter()
-                    .map(|message| message.text.clone()),
-            )
+            .filter(|entry| entry.active_rejection())
+            .chain(queue.iter().filter(|entry| !entry.active_rejection()))
+            .map(|entry| entry.text.clone())
             .collect()
     }
 }

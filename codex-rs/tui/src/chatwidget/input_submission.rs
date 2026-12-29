@@ -227,12 +227,10 @@ impl ChatWidget {
                     source,
                     prepared_images,
                     picker_held: ready.is_some(),
+                    history_record,
                     ..QueuedUserMessage::new(user_message, queued_action)
                 },
             );
-            self.input_queue
-                .queued_user_message_history_records
-                .insert(queue_index, history_record);
             self.refresh_pending_input_preview();
             if model_prompt {
                 self.retire_questions(/*turn_id*/ None);
@@ -252,11 +250,9 @@ impl ChatWidget {
                 .push_front(QueuedUserMessage {
                     source,
                     picker_held: ready.is_some(),
+                    history_record,
                     ..QueuedUserMessage::new(user_message, queued_action)
                 });
-            self.input_queue
-                .queued_user_message_history_records
-                .push_front(history_record);
             self.refresh_pending_input_preview();
             if model_prompt {
                 self.retire_questions(/*turn_id*/ None);

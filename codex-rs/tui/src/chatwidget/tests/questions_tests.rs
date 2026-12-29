@@ -355,7 +355,7 @@ async fn rejected_plain_question_answer_and_manual_input_retry_separately_in_ord
             chat.turn_lifecycle.finish();
             chat.update_task_running_state();
         }
-        assert!(chat.input_queue.rejected_steers_queue.is_empty());
+        assert!(chat.input_queue.queued_user_messages.is_empty());
     }
 }
 
@@ -1342,7 +1342,7 @@ async fn retried_question_answers_keep_separate_envelopes_and_order() {
                 assert!(chat.enqueue_rejected_steer(None));
             }
         }
-        while let Some((message, _)) = chat.pop_next_queued_user_message() {
+        while let Some(message) = chat.pop_next_queued_user_message() {
             retried.push(message.text.clone());
         }
         assert_eq!(retried, original);

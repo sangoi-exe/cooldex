@@ -226,9 +226,6 @@ impl ChatWidget {
                     source: self.safety_buffering_source,
                     ..QueuedUserMessage::new(prompt, crate::bottom_pane::QueuedInputAction::Literal)
                 });
-            self.input_queue
-                .queued_user_message_history_records
-                .push_front(super::UserMessageHistoryRecord::UserMessageText);
             self.refresh_pending_input_preview();
             return true;
         }

@@ -1027,31 +1027,18 @@ async fn parent_owned_thread_restores_pending_initial_prompt() {
 async fn parent_owned_thread_preserves_queued_input_before_draining() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ Some("gpt-5")).await;
     let queued_message = QueuedUserMessage {
-        user_message: UserMessage::from("keep this queued prompt"),
-        prepared_images: None,
-        action: QueuedInputAction::Plain,
-        delivery: MessageDelivery::Unsent,
         pending_pastes: vec![("[Image 1]".to_string(), "pasted contents".to_string())],
-        source: UserMessageSource::Prompt,
-        picker_held: false,
+        ..QueuedUserMessage::from(UserMessage::from("keep this queued prompt"))
     };
-    let history_record = UserMessageHistoryRecord::UserMessageText;
     chat.input_queue
         .queued_user_messages
         .push_back(queued_message.clone());
-    chat.input_queue
-        .queued_user_message_history_records
-        .push_back(history_record.clone());
     chat.set_parent_owned_thread();
 
     assert!(!chat.maybe_send_next_queued_input());
     assert_eq!(
         chat.input_queue.queued_user_messages,
         VecDeque::from([queued_message])
-    );
-    assert_eq!(
-        chat.input_queue.queued_user_message_history_records,
-        VecDeque::from([history_record])
     );
     assert_no_submit_op(&mut op_rx);
 }
@@ -2585,11 +2572,10 @@ async fn restore_thread_input_state_applies_running_state_policy() {
             history_record: pending_history.clone(),
             ..pending_steer("submitted to the interrupted turn")
         }]),
-        rejected_steers_queue: VecDeque::new(),
-        rejected_steer_sources: VecDeque::new(),
-        rejected_steer_history_records: VecDeque::new(),
-        queued_user_messages: VecDeque::from([UserMessage::from("already queued").into()]),
-        queued_user_message_history_records: VecDeque::from([queued_history.clone()]),
+        queued_user_messages: VecDeque::from([QueuedUserMessage {
+            history_record: queued_history.clone(),
+            ..QueuedUserMessage::from(UserMessage::from("already queued"))
+        }]),
         reconnect_pending: false,
         user_turn_pending_start: true,
         pending_user_message_client_id: None,
@@ -2675,8 +2661,12 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         vec!["submitted to the interrupted turn", "already queued"]
     );
     assert_eq!(
-        chat.input_queue.queued_user_message_history_records,
-        VecDeque::from([pending_history, queued_history])
+        chat.input_queue
+            .queued_user_messages
+            .iter()
+            .map(|entry| &entry.history_record)
+            .collect::<Vec<_>>(),
+        [&pending_history, &queued_history]
     );
     assert!(chat.maybe_send_next_queued_input());
     assert_matches!(next_submit_op(&mut op_rx), Op::UserTurn { .. });
@@ -3674,7 +3664,7 @@ async fn provider_error_recovers_only_the_rejected_steer() {
     );
 
     assert_eq!(chat.input_queue.pending_steers, VecDeque::from([accepted]));
-    assert!(chat.input_queue.rejected_steers_queue.is_empty());
+    assert!(chat.input_queue.preview().rejected_steers.is_empty());
     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
     assert_eq!(
         chat.input_queue.queued_user_messages[0].user_message,
