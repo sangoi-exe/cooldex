@@ -87,7 +87,7 @@ impl ChatWidget {
                     } else {
                         MessageDelivery::Unsent
                     },
-                    ..QueuedUserMessage::from(prompt)
+                    ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                 });
                 input
                     .queued_user_message_history_records
@@ -165,7 +165,7 @@ impl ChatWidget {
                     delivery: MessageDelivery::Unconfirmed(
                         self.input_queue.pending_user_message_client_id.clone(),
                     ),
-                    ..QueuedUserMessage::from(prompt)
+                    ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                 });
             self.input_queue
                 .queued_user_message_history_records

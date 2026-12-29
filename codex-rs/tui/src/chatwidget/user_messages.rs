@@ -205,6 +205,7 @@ pub(super) enum QueueDrain {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct ThreadComposerState {
     pub(super) text: String,
+    pub(super) shell_mode: Option<bool>,
     pub(super) local_images: Vec<LocalImageAttachment>,
     pub(super) remote_image_urls: Vec<String>,
     pub(super) text_elements: Vec<TextElement>,
@@ -296,6 +297,12 @@ pub(crate) struct PendingSteer {
     pub(super) history_record: UserMessageHistoryRecord,
     pub(super) source: UserMessageSource,
     pub(super) compare_key: PendingSteerCompareKey,
+}
+
+impl PendingSteer {
+    pub(super) fn eligible_for_retry(&self) -> bool {
+        !self.manual_hold
+    }
 }
 
 pub(crate) fn create_initial_user_message(
@@ -970,18 +977,21 @@ pub(super) struct QueueRecovery<'a> {
     pub(super) sources: &'a mut VecDeque<UserMessageSource>,
     pub(super) records: &'a mut VecDeque<UserMessageHistoryRecord>,
     pub(super) picker: Option<&'a mut PickerInputRelease>,
+    pub(super) pending: &'a mut VecDeque<PendingSteer>,
+    pub(super) elected: &'a mut Vec<String>,
 }
 
 impl QueueRecovery<'_> {
     pub(super) fn hold(self) {
-        self.mark(MessageDelivery::Held, None);
+        self.mark(MessageDelivery::Held);
     }
 
     pub(super) fn request_interrupt(self) {
-        self.mark(MessageDelivery::InterruptRequested, None);
+        self.mark(MessageDelivery::InterruptRequested);
     }
 
     pub(super) fn keep_uninterrupted_edits(self) {
+        self.elected.clear();
         for message in self.queue {
             if let MessageDelivery::InterruptRequested(id) = &mut message.delivery {
                 message.delivery = MessageDelivery::Held(id.take());
@@ -989,32 +999,43 @@ impl QueueRecovery<'_> {
         }
     }
 
-    pub(super) fn interrupt(self, discarded: Option<&mut VecDeque<PendingSteer>>) {
-        self.mark(MessageDelivery::Interrupted, discarded);
-    }
-
-    pub(super) fn return_discarded(&mut self, pending: &mut VecDeque<PendingSteer>) {
-        for steer in pending.drain(..).rev() {
-            let id = Some(steer.client_id);
-            self.queue.push_front(QueuedUserMessage {
-                delivery: if steer.manual_hold || steer.source == UserMessageSource::QuestionAnswer
-                {
-                    MessageDelivery::Held(id)
-                } else {
-                    MessageDelivery::Interrupted(id)
-                },
-                source: steer.source,
-                ..QueuedUserMessage::from(steer.user_message)
-            });
-            self.history.push_front(steer.history_record);
+    // Merge-safety anchor: both parked and live interruptions retain each elected ID until writable dequeue. A late receipt can still remove it.
+    pub(super) fn interrupt(mut self) -> bool {
+        let elected = std::mem::take(self.elected);
+        let (retry, discarded): (Vec<_>, _) = self
+            .pending
+            .drain(..)
+            .partition(|steer| steer.eligible_for_retry() && elected.contains(&steer.client_id));
+        for steer in discarded.into_iter().rev() {
+            self.prepend(steer, false);
         }
+        if retry.is_empty() {
+            self.mark(MessageDelivery::Interrupted);
+            return false;
+        }
+        for steer in retry.into_iter().rev() {
+            self.prepend(steer, true);
+        }
+        true
     }
 
-    fn mark(
-        mut self,
-        ordinary: fn(Option<String>) -> MessageDelivery,
-        discarded: Option<&mut VecDeque<PendingSteer>>,
-    ) {
+    fn prepend(&mut self, steer: PendingSteer, retry: bool) {
+        let delivery = if retry {
+            MessageDelivery::Retry(steer.client_id)
+        } else if steer.manual_hold || steer.source == UserMessageSource::QuestionAnswer {
+            MessageDelivery::Held(Some(steer.client_id))
+        } else {
+            MessageDelivery::Interrupted(Some(steer.client_id))
+        };
+        self.queue.push_front(QueuedUserMessage {
+            delivery,
+            source: steer.source,
+            ..QueuedUserMessage::new(steer.user_message, QueuedInputAction::Literal)
+        });
+        self.history.push_front(steer.history_record);
+    }
+
+    fn mark(self, ordinary: fn(Option<String>) -> MessageDelivery) {
         let disposition = |source, id| {
             if source == UserMessageSource::QuestionAnswer {
                 MessageDelivery::Held(id)
@@ -1032,9 +1053,6 @@ impl QueueRecovery<'_> {
                 );
                 message.picker_held = false;
             }
-        }
-        if let Some(pending) = discarded {
-            self.return_discarded(pending);
         }
         if let Some(picker) = self.picker {
             picker.rejected = 0;
@@ -1055,7 +1073,7 @@ impl QueueRecovery<'_> {
             self.queue.push_front(QueuedUserMessage {
                 source,
                 delivery: disposition(source, None),
-                ..QueuedUserMessage::from(message)
+                ..QueuedUserMessage::new(message, QueuedInputAction::Literal)
             });
             self.history.push_front(record);
         }
@@ -1112,13 +1130,13 @@ impl ThreadInputState {
             self.queued_user_messages.push_front(QueuedUserMessage {
                 source: self.safety_buffering_source,
                 delivery: MessageDelivery::Unconfirmed(Some(client_id)),
-                ..QueuedUserMessage::from(prompt)
+                ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
             });
             self.queued_user_message_history_records
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.retire_turn_ownership();
-        self.queue_recovery().interrupt(None);
+        self.queue_recovery().mark(MessageDelivery::Interrupted);
         self.reconnect_pending = !self.pending_steers.is_empty() || self.has_unconfirmed_messages();
     }
 
@@ -1130,6 +1148,8 @@ impl ThreadInputState {
             sources: &mut self.rejected_steer_sources,
             records: &mut self.rejected_steer_history_records,
             picker: self.picker_input_release.as_mut(),
+            pending: &mut self.pending_steers,
+            elected: &mut self.retry_steer_ids,
         }
     }
 
@@ -1161,7 +1181,6 @@ impl ThreadInputState {
         self.input_turn_id = None;
         self.task_running = false;
         self.agent_turn_running = false;
-        self.retry_steer_ids.clear();
         self.safety_buffering_prompt = None;
     }
 
@@ -1190,6 +1209,12 @@ impl ThreadInputState {
             }
         }
         if !confirmed.is_empty() {
+            let idle_retry = !self.user_turn_pending_start
+                && !self.agent_turn_running
+                && self
+                    .queued_user_messages
+                    .iter()
+                    .any(|message| matches!(message.delivery, MessageDelivery::Retry(_)));
             self.pending_steers
                 .retain(|pending| !confirmed.contains(pending.client_id.as_str()));
             remove_confirmed_messages(
@@ -1197,6 +1222,15 @@ impl ThreadInputState {
                 &mut self.queued_user_message_history_records,
                 |id| confirmed.contains(id),
             );
+            // A parked retry can be acknowledged after the interruption but before its first writable dequeue. Do not substitute an unrelated queued or rejected edit.
+            if idle_retry
+                && !self
+                    .queued_user_messages
+                    .iter()
+                    .any(|message| matches!(message.delivery, MessageDelivery::Retry(_)))
+            {
+                self.queue_recovery().mark(MessageDelivery::Interrupted);
+            }
         }
         if let Some(status) = terminal {
             let interrupted = *status == codex_app_server_protocol::TurnStatus::Interrupted;
@@ -1204,8 +1238,7 @@ impl ThreadInputState {
                 if self.reconnect_pending {
                     self.hold_queued_input();
                 } else {
-                    let mut discarded = std::mem::take(&mut self.pending_steers);
-                    self.queue_recovery().interrupt(Some(&mut discarded));
+                    self.queue_recovery().interrupt();
                 }
             }
             if self.user_turn_pending_start
@@ -1222,6 +1255,7 @@ impl ThreadInputState {
     // Merge-safety anchor: fork handoffs can carry local prompt input, never the original thread's question identities.
     pub(crate) fn for_fork(mut self) -> Self {
         self.questions = None;
+        self.retry_steer_ids.clear();
         self.input_turn_id = None;
         for message in &mut self.queued_user_messages {
             if matches!(

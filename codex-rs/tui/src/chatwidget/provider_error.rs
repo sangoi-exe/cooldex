@@ -144,7 +144,7 @@ impl ChatWidget {
                         .queued_user_messages
                         .push_front(QueuedUserMessage {
                             source: self.safety_buffering_source,
-                            ..QueuedUserMessage::from(prompt)
+                            ..QueuedUserMessage::new(prompt, QueuedInputAction::Literal)
                         });
                     self.input_queue
                         .queued_user_message_history_records

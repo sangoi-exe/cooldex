@@ -464,13 +464,146 @@ async fn unsupported_legacy_permissions_are_shown_without_exiting() -> Result<()
     Ok(())
 }
 
+fn acknowledge_steer(app: &mut App, id: ThreadId, op: Op) {
+    let Op::UserTurn {
+        client_user_message_id,
+        items,
+        ..
+    } = op
+    else {
+        panic!("expected a submitted steer");
+    };
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ItemCompleted(
+            codex_app_server_protocol::ItemCompletedNotification::new(
+                id.to_string(),
+                "turn".into(),
+                ThreadItemPayload::UserMessage {
+                    id: "user".into(),
+                    client_id: Some(client_user_message_id),
+                    content: items,
+                },
+                /*started_at_ms*/ None,
+                /*completed_at_ms*/ 0,
+            ),
+        ),
+        /*replay_kind*/ None,
+    );
+}
+
+// Merge-safety anchor: typed rejection identifies a specific steer even when an earlier receipt is outstanding.
+#[tokio::test]
+async fn typed_steer_rejection_recovers_only_the_rejected_submission() -> Result<()> {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudOperation;
+    use codex_app_server_protocol::ClientRequest;
+
+    let (mut app, _events, mut ops) = make_test_app_with_channels().await;
+    let id = ThreadId::new();
+    app.chat_widget
+        .handle_thread_session_quiet(test_thread_session(id, app.config.cwd.to_path_buf()));
+    app.ensure_thread_channel(id)
+        .store
+        .lock()
+        .await
+        .set_active_turn_id("turn".into());
+    app.chat_widget
+        .handle_server_notification(turn_started_notification(id, "turn"), None);
+    app.chat_widget.apply_external_edit("Earlier steer".into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let earlier = next_user_turn_op(&mut ops);
+    app.chat_widget.apply_external_edit("Rejected steer".into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let rejected = next_user_turn_op(&mut ops);
+    let Op::UserTurn {
+        client_user_message_id,
+        ..
+    } = &rejected
+    else {
+        panic!("expected a steer");
+    };
+
+    let (client, mut commands, _server_events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            user_turn_submission::try_submit_user_turn(&mut app, &mut server, id, &rejected),
+            async {
+                let command = commands.recv().await.expect("turn/steer request");
+                let CloudOperation::Request(request) = command.operation else {
+                    panic!("expected request");
+                };
+                let ClientRequest::TurnSteer { params, .. } = *request else {
+                    panic!("expected turn/steer");
+                };
+                assert_eq!(
+                    params.client_user_message_id.as_ref(),
+                    Some(client_user_message_id)
+                );
+                let error = AppServerTurnError {
+                    misalignment: None,
+                    message: "cannot steer a compact turn".into(),
+                    codex_error_info: Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable {
+                        turn_kind: AppServerNonSteerableTurnKind::Compact,
+                    }),
+                    additional_details: None,
+                };
+                command
+                    .response
+                    .send(Ok(Err(JSONRPCErrorError {
+                        code: -32602,
+                        message: error.message.clone(),
+                        data: Some(serde_json::to_value(error).unwrap()),
+                    })))
+                    .expect("steer is waiting for its response");
+            }
+        )
+    })
+    .await?;
+    assert!(result?);
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        ["Rejected steer"]
+    );
+    assert!(!app.chat_widget.enqueue_rejected_steer(Some("unknown")));
+    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 100).contains("Earlier steer"));
+    acknowledge_steer(&mut app, id, earlier);
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        ["Rejected steer"]
+    );
+    let preview = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    assert!(!preview.contains("Earlier steer"));
+    assert!(preview.contains("Messages to be submitted at end of turn"));
+    assert!(preview.contains("Rejected steer"));
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(id, "turn", TurnStatus::Completed),
+        None,
+    );
+    assert!(
+        matches!(next_user_turn_op(&mut ops), Op::UserTurn { items, .. }
+        if matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "Rejected steer"))
+    );
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<()> {
-    for (show_preview, redraw, prepare_image) in [
-        (true, false, false),
-        (true, false, true),
-        (true, true, false),
-        (false, false, false),
+    for (show_preview, redraw, prepare_image, hold_earlier) in [
+        (true, false, false, false),
+        (true, false, true, false),
+        (true, true, false, false),
+        (false, false, false, false),
+        (true, false, false, true),
     ] {
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         let id = ThreadId::new();
@@ -482,21 +615,26 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
         );
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        let size = ratatui::layout::Size::new(/*width*/ 80, /*height*/ 24);
+        let size =
+            ratatui::layout::Size::new(if hold_earlier { 110 } else { 80 }, /*height*/ 24);
         tui.terminal.resize(size)?;
 
+        // Merge-safety anchor: an ineligible pending steer remains visible but cannot promise an Esc retry.
+        if hold_earlier {
+            app.chat_widget.apply_external_edit("Held steer".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            let _held = next_user_turn_op(&mut ops);
+            app.chat_widget.select_permission_profile("invalid extra");
+            app.render_chat_widget_frame(&mut tui, size)?;
+            let frame = buffer_text(tui.terminal.previous_buffer());
+            assert!(frame.contains("Messages awaiting confirmation"));
+            assert!(frame.contains("Held steer"));
+            assert!(!frame.contains("interrupt and send immediately"));
+            assert!(!frame.contains("edit last queued message"));
+        }
         app.chat_widget.apply_external_edit("Focus on setup".into());
         app.chat_widget.handle_key_event(KeyCode::Enter.into());
-        let (client_id, content) = std::iter::from_fn(|| ops.try_recv().ok())
-            .find_map(|op| match op {
-                Op::UserTurn {
-                    client_user_message_id,
-                    items,
-                    ..
-                } => Some((client_user_message_id, items)),
-                _ => None,
-            })
-            .expect("submitted steer");
+        let submitted = next_user_turn_op(&mut ops);
         if prepare_image {
             app.chat_widget.snapshot_local_images = true;
             let path = app.config.codex_home.join("image.png");
@@ -506,23 +644,16 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
         }
         if show_preview {
             app.render_chat_widget_frame(&mut tui, size)?;
+            if hold_earlier {
+                let frame = buffer_text(tui.terminal.previous_buffer());
+                assert!(frame.contains("Messages awaiting confirmation"));
+                assert!(frame.contains("Held steer"));
+                assert!(frame.contains("interrupt and send immediately"));
+                assert!(frame.contains("Focus on setup"));
+                assert!(!frame.contains("edit last queued message"));
+            }
         }
-        app.chat_widget.handle_server_notification(
-            ServerNotification::ItemCompleted(
-                codex_app_server_protocol::ItemCompletedNotification::new(
-                    id.to_string(),
-                    "turn".into(),
-                    ThreadItemPayload::UserMessage {
-                        id: "user".into(),
-                        client_id: Some(client_id),
-                        content,
-                    },
-                    /*started_at_ms*/ None,
-                    /*completed_at_ms*/ 0,
-                ),
-            ),
-            /*replay_kind*/ None,
-        );
+        acknowledge_steer(&mut app, id, submitted);
         if redraw {
             app.render_chat_widget_frame(&mut tui, size)?;
         }
@@ -530,7 +661,12 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
         let mut interrupted = || {
             std::iter::from_fn(|| events.try_recv().ok())
                 .chain(std::iter::from_fn(|| ops.try_recv().ok()).map(AppEvent::CodexOp))
-                .any(|event| matches!(event, AppEvent::CodexOp(Op::Interrupt)))
+                .any(|event| {
+                    if hold_earlier {
+                        assert!(!matches!(event, AppEvent::CodexOp(Op::UserTurn { .. })));
+                    }
+                    matches!(event, AppEvent::CodexOp(Op::Interrupt))
+                })
         };
         app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(esc))
             .await?;
@@ -545,10 +681,22 @@ async fn interrupt_after_steer_commit_follows_the_displayed_preview() -> Result<
             assert!(app.chat_widget.queued_user_message_texts().is_empty());
             let footer = render_bottom_popup(&app.chat_widget, /*width*/ 80);
             assert!(footer.contains("Message received. Ignored one interrupt."));
+            if hold_earlier {
+                assert!(footer.contains("Messages awaiting confirmation"));
+                assert!(footer.contains("Held steer"));
+                assert!(!footer.contains("interrupt and send immediately"));
+            }
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(esc))
                 .await?;
         }
         assert!(interrupted());
+        if hold_earlier {
+            app.chat_widget.handle_server_notification(
+                turn_completed_notification(id, "turn", TurnStatus::Interrupted),
+                None,
+            );
+            assert!(!interrupted());
+        }
         if prepare_image {
             assert_eq!(app.chat_widget.queued_user_message_texts(), ["[Image #1]"]);
         }

@@ -18,7 +18,13 @@ use super::user_messages::PickerInputRelease;
 pub(super) struct PendingInputPreview {
     pub(super) queued_messages: Vec<String>,
     pub(super) pending_steers: Vec<String>,
+    pub(super) held_steers: Vec<String>,
     pub(super) rejected_steers: Vec<String>,
+}
+
+pub(super) enum NextInput {
+    Queued(usize),
+    Rejected,
 }
 
 #[derive(Debug, Default)]
@@ -82,7 +88,15 @@ impl InputQueueState {
             sources: &mut self.rejected_steer_sources,
             records: &mut self.rejected_steer_history_records,
             picker: self.picker_input_release.as_mut(),
+            pending: &mut self.pending_steers,
+            elected: &mut self.retry_steer_ids,
         }
+    }
+
+    pub(super) fn has_retryable_steers(&self) -> bool {
+        self.pending_steers
+            .iter()
+            .any(PendingSteer::eligible_for_retry)
     }
 
     pub(super) fn hold_queued_input(&mut self) {
@@ -104,10 +118,22 @@ impl InputQueueState {
             || self.pending_steers.iter().any(|steer| steer.manual_hold)
     }
 
-    pub(super) fn next_eligible_index(&self) -> Option<usize> {
+    // Merge-safety anchor: picker authorization and dequeue must select the same occurrence, including retries elected before an asynchronous interruption.
+    pub(super) fn next_input(&self) -> Option<NextInput> {
+        if let Some(index) = self
+            .queued_user_messages
+            .iter()
+            .position(|item| matches!(item.delivery, MessageDelivery::Retry(_)))
+        {
+            return Some(NextInput::Queued(index));
+        }
+        if !self.rejected_steers_queue.is_empty() {
+            return Some(NextInput::Rejected);
+        }
         self.queued_user_messages
             .iter()
             .position(QueuedUserMessage::eligible_for_submission)
+            .map(NextInput::Queued)
     }
 
     pub(super) fn has_unconfirmed_messages(&self) -> bool {
@@ -146,13 +172,17 @@ impl InputQueueState {
                 )
             })
             .collect();
-        let pending_steers = self
-            .pending_steers
-            .iter()
-            .map(|steer| {
-                user_message_preview_text(&steer.user_message, Some(&steer.history_record))
-            })
-            .collect();
+        let mut pending_steers = Vec::new();
+        let mut held_steers = Vec::new();
+        for steer in &self.pending_steers {
+            let preview =
+                user_message_preview_text(&steer.user_message, Some(&steer.history_record));
+            if steer.eligible_for_retry() {
+                pending_steers.push(preview);
+            } else {
+                held_steers.push(preview);
+            }
+        }
         let rejected_steers = self
             .rejected_steers_queue
             .iter()
@@ -165,6 +195,7 @@ impl InputQueueState {
         PendingInputPreview {
             queued_messages,
             pending_steers,
+            held_steers,
             rejected_steers,
         }
     }
@@ -202,6 +233,7 @@ mod tests {
             PendingInputPreview {
                 queued_messages: vec!["queued".to_string()],
                 pending_steers: vec!["pending".to_string()],
+                held_steers: Vec::new(),
                 rejected_steers: vec!["rejected".to_string()],
             }
         );

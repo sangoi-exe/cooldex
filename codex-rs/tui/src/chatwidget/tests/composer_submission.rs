@@ -3484,6 +3484,7 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
         "external_writer",
         "escape",
         "ctrl_c",
+        "superseded",
     ] {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3515,16 +3516,21 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
                     let _ = held.recv();
                 });
                 ready.await.unwrap();
+                if scenario == "superseded" {
+                    handle_turn_started(&mut chat, "A");
+                }
                 chat.submit_user_message(message.clone());
                 chat.handle_key_event(KeyEvent::from(KeyCode::Char('x')));
                 chat.handle_key_event(KeyEvent::from(KeyCode::Right));
                 chat.pre_draw_tick();
                 assert_eq!(chat.bottom_pane.composer_text(), "x");
                 assert_no_submit_op(&mut ops);
-                assert_chatwidget_snapshot!(
-                    "image_preparation_in_progress",
-                    normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
-                );
+                if scenario != "superseded" {
+                    assert_chatwidget_snapshot!(
+                        "image_preparation_in_progress",
+                        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+                    );
+                }
                 chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
                 assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
                 assert_no_submit_op(&mut ops);
@@ -3562,6 +3568,25 @@ fn image_preparation_keeps_input_responsive_and_preserves_pending_input() {
                     chat.model_catalog = Arc::new(ModelCatalog::new(models));
                     chat.on_images_prepared(id);
                     assert_eq!(chat.bottom_pane.composer_text(), "describe\nnew draft");
+                } else if scenario == "superseded" {
+                    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+                    next_interrupt_op(&mut ops);
+                    handle_turn_started(&mut chat, "B");
+                    chat.apply_external_edit("B follow-up".into());
+                    chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
+                    handle_turn_interrupted(&mut chat, "A");
+                    assert!(chat.is_agent_turn_running());
+                    assert_eq!(chat.last_turn_id(), Some("B"));
+                    handle_turn_interrupted(&mut chat, "B");
+                    chat.on_images_prepared(id);
+                    assert_eq!(chat.composer_text_with_pending(), "B follow-up");
+                    assert!(chat.bottom_pane.composer_local_images().is_empty());
+                    assert_eq!(chat.queued_user_message_texts(), ["describe", "x"]);
+                    assert_eq!(
+                        chat.input_queue.queued_user_messages[0].user_message,
+                        message
+                    );
+                    assert!(!chat.maybe_send_next_queued_input());
                 } else if scenario == "escape" || scenario == "ctrl_c" {
                     chat.on_task_started();
                     chat.handle_key_event(if scenario == "escape" {

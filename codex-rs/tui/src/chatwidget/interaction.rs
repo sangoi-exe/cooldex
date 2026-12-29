@@ -321,11 +321,7 @@ impl ChatWidget {
         }
 
         if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && self
-                .input_queue
-                .pending_steers
-                .iter()
-                .any(|pending| !pending.manual_hold)
+            && self.input_queue.has_retryable_steers()
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
@@ -334,7 +330,7 @@ impl ChatWidget {
                 .input_queue
                 .pending_steers
                 .iter()
-                .filter(|pending| !pending.manual_hold)
+                .filter(|pending| pending.eligible_for_retry())
                 .map(|pending| pending.client_id.clone())
                 .collect();
             if self.submit_op(AppCommand::interrupt()) {

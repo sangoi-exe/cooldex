@@ -253,7 +253,13 @@ impl ChatWidget {
                 .push_front(QueuedUserMessage {
                     source,
                     picker_held: ready.is_some(),
-                    ..QueuedUserMessage::from(user_message)
+                    ..QueuedUserMessage::new(
+                        user_message,
+                        match shell_escape_policy {
+                            ShellEscapePolicy::Allow => QueuedInputAction::Plain,
+                            ShellEscapePolicy::Disallow => QueuedInputAction::Literal,
+                        },
+                    )
                 });
             self.input_queue
                 .queued_user_message_history_records

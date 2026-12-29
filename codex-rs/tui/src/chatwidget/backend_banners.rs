@@ -211,11 +211,12 @@ impl ChatWidget {
 
     /// A composer submission can already be in the app queue when a Reserve switch fails.
     /// Reuse the retained prompt/steer rather than sending it on the blocked model.
-    pub(crate) fn defer_pending_turn_for_luna_reserve(&mut self) -> bool {
+    pub(crate) fn defer_pending_turn_for_luna_reserve(&mut self, client_id: &str) -> bool {
         if !self.waiting_for_luna_reserve() {
             return false;
         }
         if self.input_queue.user_turn_pending_start
+            && self.input_queue.pending_user_message_client_id.as_deref() == Some(client_id)
             && let Some(prompt) = self.safety_buffering_prompt.take()
         {
             self.finalize_turn();
@@ -223,7 +224,7 @@ impl ChatWidget {
                 .queued_user_messages
                 .push_front(QueuedUserMessage {
                     source: self.safety_buffering_source,
-                    ..QueuedUserMessage::from(prompt)
+                    ..QueuedUserMessage::new(prompt, crate::bottom_pane::QueuedInputAction::Literal)
                 });
             self.input_queue
                 .queued_user_message_history_records
@@ -231,7 +232,7 @@ impl ChatWidget {
             self.refresh_pending_input_preview();
             return true;
         }
-        !self.input_queue.pending_steers.is_empty() && self.enqueue_rejected_steer()
+        self.enqueue_rejected_steer(Some(client_id))
     }
 
     /// Commit a successfully applied task setting and keep its recovery notice visible together.

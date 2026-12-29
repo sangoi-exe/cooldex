@@ -20,7 +20,7 @@ async fn restore_rejected_input(chat: &mut ChatWidget) {
         rejected_history(),
     ));
     let _ = next_submit_op(&mut ops);
-    assert!(before.enqueue_rejected_steer());
+    assert!(before.enqueue_rejected_steer(None));
     before.pause_for_disconnect();
     let mut parked = before.capture_thread_input_state().unwrap();
     parked.reconnect_pending = true;
@@ -185,7 +185,7 @@ async fn retried_inline_side_steer_stays_literal() {
             unreachable!()
         };
         if rejected {
-            assert!(chat.enqueue_rejected_steer());
+            assert!(chat.enqueue_rejected_steer(None));
             handle_turn_completed(&mut chat, "A", None);
         } else {
             chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
@@ -212,6 +212,96 @@ async fn retried_inline_side_steer_stays_literal() {
             .find(|op| matches!(op, Op::UserTurn { .. } | Op::RunUserShellCommand { .. }));
         assert_matches!(retried, Some(Op::UserTurn { items, .. }) if items == original);
     }
+}
+
+#[tokio::test]
+async fn recovered_inline_side_steer_stays_literal_after_edit_and_recapture() {
+    for (held, draft) in [(false, ""), (false, "existing draft"), (true, "")] {
+        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "A");
+        chat.submit_user_message_as_plain_user_turn("!echo hello".into());
+        let Op::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+            unreachable!()
+        };
+        assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "!echo hello");
+        if held {
+            assert!(chat.enqueue_rejected_steer(None));
+            chat.pause_for_disconnect();
+            let mut parked = chat.capture_thread_input_state().unwrap();
+            parked.reconnect_pending = true;
+            parked.settle_input_terminals(
+                &HashMap::from([("A", AppServerTurnStatus::Interrupted)]),
+                &Default::default(),
+            );
+            let (mut restored, _events, mut restored_ops) = make_chatwidget_manual(None).await;
+            restored.thread_id = chat.thread_id;
+            restored.restore_reconnected_input(Some(parked), &[]);
+            assert!(!restored.maybe_send_next_queued_input());
+            assert_eq!(restored.queued_user_message_texts(), ["!echo hello"]);
+            restored.chat_keymap.edit_queued_message = vec![crate::key_hint::alt(KeyCode::Up)];
+            restored.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            assert_no_submit_op(&mut restored_ops);
+            chat = restored;
+        } else {
+            chat.apply_external_edit(draft.into());
+            handle_turn_interrupted(&mut chat, "A");
+        }
+        let text = if draft.is_empty() {
+            "!echo hello"
+        } else {
+            "!echo hello\nexisting draft"
+        };
+        assert_eq!(chat.composer_text_with_pending(), text);
+        assert!(chat.queued_user_message_texts().is_empty());
+        chat.insert_str(" edited");
+        let saved = chat.capture_thread_input_state();
+        let (mut returned, _events, mut submissions) = make_chatwidget_manual(None).await;
+        returned.thread_id = chat.thread_id;
+        returned.restore_thread_input_state(
+            saved,
+            ThreadInputStateRestoreMode {
+                preserve_in_flight_turn: false,
+            },
+        );
+        assert_eq!(
+            returned.composer_text_with_pending(),
+            format!("{text} edited")
+        );
+        returned.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let sent = std::iter::from_fn(|| submissions.try_recv().ok())
+            .filter(|op| matches!(op, Op::UserTurn { .. } | Op::RunUserShellCommand { .. }))
+            .collect::<Vec<_>>();
+        let [Op::UserTurn { items, .. }] = sent.as_slice() else {
+            panic!("expected exactly one literal model submission, got {sent:?}");
+        };
+        assert_eq!(
+            items.as_slice(),
+            [UserInput::Text {
+                text: format!("{text} edited"),
+                text_elements: vec![]
+            }]
+        );
+    }
+}
+
+#[tokio::test]
+async fn intentional_shell_draft_survives_thread_recapture() {
+    let (mut chat, _events, _ops) = make_chatwidget_manual(None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.bottom_pane
+        .set_composer_text("!pwd".into(), vec![], vec![]);
+    let saved = chat.capture_thread_input_state();
+    let (mut returned, _events, mut ops) = make_chatwidget_manual(None).await;
+    returned.thread_id = chat.thread_id;
+    returned.restore_thread_input_state(
+        saved,
+        ThreadInputStateRestoreMode {
+            preserve_in_flight_turn: false,
+        },
+    );
+    returned.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    assert_matches!(ops.try_recv(), Ok(Op::RunUserShellCommand { command }) if command == "pwd");
 }
 
 #[tokio::test]

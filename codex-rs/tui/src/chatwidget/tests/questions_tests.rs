@@ -332,7 +332,7 @@ async fn rejected_plain_question_answer_and_manual_input_retry_separately_in_ord
                 );
                 assert_answer(op, "manual instruction");
             }
-            assert!(chat.enqueue_rejected_steer());
+            assert!(chat.enqueue_rejected_steer(None));
         }
         chat.turn_lifecycle.finish();
         chat.update_task_running_state();
@@ -382,7 +382,7 @@ async fn recovered_question_answers_preserve_other_questions() {
                 },
             );
         } else {
-            assert!(chat.enqueue_rejected_steer());
+            assert!(chat.enqueue_rejected_steer(None));
             chat.turn_lifecycle.finish();
             chat.update_task_running_state();
         }
@@ -495,7 +495,7 @@ async fn reconnect_preserves_buffered_question_answer_source() {
             .source,
         UserMessageSource::QuestionAnswer,
     );
-    // Merge-safety anchor: retrying one recovered answer must preserve its source without releasing the rest of the queue.
+    // Merge-safety anchor: this simulated release checks that reconnect preserved the answer source, not how held entries are selected.
     assert!(!restored.maybe_send_next_queued_input());
     let answer = restored
         .input_queue
@@ -1339,7 +1339,7 @@ async fn retried_question_answers_keep_separate_envelopes_and_order() {
             retried.push(text.clone());
         } else {
             while !chat.input_queue.pending_steers.is_empty() {
-                assert!(chat.enqueue_rejected_steer());
+                assert!(chat.enqueue_rejected_steer(None));
             }
         }
         while let Some((message, _)) = chat.pop_next_queued_user_message() {

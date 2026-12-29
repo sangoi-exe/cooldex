@@ -13,7 +13,7 @@ use crate::wrapping::adaptive_wrap_lines;
 
 /// Widget that displays pending steers plus follow-up inputs held while a turn is in progress.
 ///
-/// The widget renders pending steers first, then rejected steers that will be
+/// The widget renders retryable and held steers separately, then rejected steers that will be
 /// resubmitted at end of turn, then ordinary queued user messages. Pending
 /// steers explain that they will be submitted after the next tool/result
 /// boundary unless the user invokes the interrupt binding to send them
@@ -23,6 +23,7 @@ use crate::wrapping::adaptive_wrap_lines;
 pub(crate) struct PendingInputPreview {
     pub(super) painted_steer_hint: std::cell::Cell<bool>,
     pub pending_steers: Vec<String>,
+    pub held_steers: Vec<String>,
     pub rejected_steers: Vec<String>,
     pub queued_messages: Vec<String>,
     /// Key combination rendered in the hint line. Defaults to Shift+Left.
@@ -43,6 +44,7 @@ impl PendingInputPreview {
         Self {
             painted_steer_hint: Default::default(),
             pending_steers: Vec::new(),
+            held_steers: Vec::new(),
             rejected_steers: Vec::new(),
             queued_messages: Vec::new(),
             edit_binding: Some(key_hint::shift(KeyCode::Left).into()),
@@ -87,6 +89,7 @@ impl PendingInputPreview {
     fn layout(&self, width: u16, questions: QuestionPresence) -> (HyperlinkRows, Option<usize>) {
         let has_questions = matches!(questions, QuestionPresence::Present);
         if (self.pending_steers.is_empty()
+            && self.held_steers.is_empty()
             && self.rejected_steers.is_empty()
             && self.queued_messages.is_empty()
             && !has_questions)
@@ -122,17 +125,23 @@ impl PendingInputPreview {
             }
         }
 
-        if !self.rejected_steers.is_empty() {
+        // Merge-safety anchor: held submissions are visible but are not eligible for interrupt-and-send or queue editing.
+        for (steers, label) in [
+            (&self.held_steers, "Messages awaiting confirmation"),
+            (
+                &self.rejected_steers,
+                "Messages to be submitted at end of turn",
+            ),
+        ] {
+            if steers.is_empty() {
+                continue;
+            }
             if !lines.is_empty() {
                 lines.push(HyperlinkLine::new(Line::from("")));
             }
-            Self::push_section_header(
-                &mut lines,
-                width,
-                "Messages to be submitted at end of turn".into(),
-            );
+            Self::push_section_header(&mut lines, width, label.into());
 
-            for steer in &self.rejected_steers {
+            for steer in steers {
                 let wrapped = wrap_preview_lines(
                     steer
                         .lines()

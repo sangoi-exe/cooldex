@@ -4,6 +4,7 @@
 //! effects around taking composer input, submitting user turns, draining queued
 //! follow-ups, and restoring draft state across interrupts or thread switches.
 
+use super::input_queue::NextInput;
 use super::*;
 use crate::bottom_pane::prompt_args::parse_slash_name;
 use crate::bottom_pane::slash_commands::find_slash_command;
@@ -82,24 +83,19 @@ impl ChatWidget {
         let Some(release) = self.input_queue.picker_input_release.as_ref() else {
             return false;
         };
-        if !self.input_queue.rejected_steers_queue.is_empty() {
-            return release.rejected > 0;
-        }
-        self.input_queue
-            .next_eligible_index()
-            .map(|index| &self.input_queue.queued_user_messages[index])
-            .is_some_and(|message| {
-                message.picker_held
-                    && match message.action {
-                        QueuedInputAction::Plain | QueuedInputAction::RunShell => {
-                            !message.text.starts_with('!')
-                        }
-                        QueuedInputAction::Literal => true,
-                        QueuedInputAction::ParseSlash => {
-                            self.queued_slash_submits_user_turn(&message.text)
-                        }
-                    }
-            })
+        let message = match self.input_queue.next_input() {
+            Some(NextInput::Rejected) => return release.rejected > 0,
+            Some(NextInput::Queued(index)) => &self.input_queue.queued_user_messages[index],
+            None => return false,
+        };
+        message.picker_held
+            && match message.action {
+                QueuedInputAction::Plain | QueuedInputAction::RunShell => {
+                    !message.text.starts_with('!')
+                }
+                QueuedInputAction::Literal => true,
+                QueuedInputAction::ParseSlash => self.queued_slash_submits_user_turn(&message.text),
+            }
     }
 
     pub(super) fn request_picker_input_release(&mut self, kind: PickerInputKind) -> bool {
@@ -337,6 +333,7 @@ impl ChatWidget {
             || self.input_queue.submissions_paused()
             || self.input_queue.rate_limit_recovery_pending
             || self.input_queue.has_unconfirmed_messages()
+            || self.safety_recourse.is_some()
         {
             return false;
         }
@@ -487,6 +484,7 @@ impl ChatWidget {
         self.bottom_pane.set_pending_input_preview(
             preview.queued_messages,
             preview.pending_steers,
+            preview.held_steers,
             preview.rejected_steers,
         );
     }

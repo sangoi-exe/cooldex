@@ -1336,7 +1336,8 @@ impl ChatWidget {
             && let Some(pending) = self.input_queue.pending_steers.remove(index)
         {
             // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
-            if self.input_queue.pending_steers.is_empty()
+            if pending.eligible_for_retry()
+                && !self.input_queue.has_retryable_steers()
                 && self.turn_lifecycle.steer_hint == SteerHint::Pending
                 && self.turn_lifecycle.agent_turn_running
                 && self.last_turn_id() == Some(turn_id)

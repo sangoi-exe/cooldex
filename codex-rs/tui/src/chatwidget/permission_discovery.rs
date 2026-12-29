@@ -78,6 +78,7 @@ impl ChatWidget {
     // Merge-safety anchor: protect both queued input and still-identifiable steers without blocking future turns.
     pub(crate) fn retain_input_after_failed_permission_selection(&mut self) {
         self.input_queue.hold_pending_input();
+        self.refresh_pending_input_preview();
         if let Some(message) = self.initial_user_message.take() {
             self.restore_user_message_to_composer(message);
         }

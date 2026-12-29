@@ -928,8 +928,8 @@ impl App {
             AppEvent::ReleasePickerInput { .. } => unreachable!("picker input was normalized before dispatch"),
             AppEvent::CodexOp(mut op) => {
                 if self.active_thread_id == self.chat_widget.thread_id() {
-                    if matches!(&op, AppCommand::UserTurn { .. })
-                        && self.chat_widget.defer_pending_turn_for_luna_reserve()
+                    if let AppCommand::UserTurn { client_user_message_id, .. } = &op
+                        && self.chat_widget.defer_pending_turn_for_luna_reserve(client_user_message_id)
                     {
                         return Ok(AppRunControl::Continue);
                     }

@@ -27,10 +27,17 @@ impl ChatWidget {
             && expected_owner.is_some_and(|id| id != owner)
         {
             if let ServerNotification::Error(error) = &notification
-                && let Some(info @ AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. }) =
-                    &error.error.codex_error_info
+                && matches!(
+                    error.error.codex_error_info,
+                    Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+                )
             {
-                self.handle_app_server_steer_rejected_error(info);
+                // Replay flags have not yet been installed at this early foreign-owner boundary.
+                if replay_kind.is_some() {
+                    self.defer_or_insert_diagnostic(error.error.message.clone());
+                } else {
+                    self.enqueue_rejected_steer(None);
+                }
             } else {
                 self.retire_questions(Some(owner));
                 if let ServerNotification::Error(error) = notification
@@ -144,6 +151,8 @@ impl ChatWidget {
                     && let Some(previous) = self.turn_lifecycle.last_turn_id.clone()
                     && previous != notification.turn.id
                 {
+                    // Merge-safety anchor: a real later start supersedes a provisional interrupt; replay and same-ID starts do not.
+                    self.input_queue.queue_recovery().keep_uninterrupted_edits();
                     self.retire_questions(Some(&previous));
                 }
                 self.turn_lifecycle.last_turn_id = Some(notification.turn.id);
@@ -485,6 +494,20 @@ impl ChatWidget {
         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
         let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
+        if replay_kind.is_none() {
+            for item in notification.turn.item_payloads() {
+                if let ThreadItemPayload::UserMessage {
+                    client_id: Some(id),
+                    ..
+                } = item
+                {
+                    self.input_queue
+                        .pending_steers
+                        .retain(|steer| steer.client_id != *id);
+                    self.reconcile_recovered_messages(std::slice::from_ref(id));
+                }
+            }
+        }
         match notification.turn.status {
             TurnStatus::Completed => {
                 let last_agent_message =

@@ -600,6 +600,153 @@ async fn evicted_voice_marker_survives_widget_snapshot_for_late_reasoning() {
 }
 
 #[tokio::test]
+async fn parked_esc_retries_only_the_unconfirmed_election_on_writable_return() -> Result<()> {
+    for (interrupted_away, confirmed) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let id = super::external_writer_fork_tests::saved_conversation(&app)?;
+        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        let session = Box::pin(server.resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            app.resume_model_settings(),
+        ))
+        .await?
+        .session;
+        let failed = Turn {
+            error: Some(AppServerTurnError {
+                message: "older failure".into(),
+                codex_error_info: None,
+                misalignment: None,
+                additional_details: None,
+            }),
+            ..test_turn("failed", TurnStatus::Failed, vec![])
+        };
+        app.enqueue_primary_thread_session(
+            session,
+            vec![
+                test_turn("completed", TurnStatus::Completed, vec![]),
+                failed,
+            ],
+        )
+        .await?;
+        app.enqueue_thread_notification(id, turn_started_notification(id, "A"))
+            .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        app.chat_widget
+            .apply_external_edit("unrelated rejection".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let _ = next_user_turn_op(&mut ops);
+        assert!(app.chat_widget.enqueue_rejected_steer(None));
+        app.chat_widget.apply_external_edit("selected steer".into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let Op::UserTurn {
+            items,
+            client_user_message_id,
+            ..
+        } = next_user_turn_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            items,
+            [UserInput::Text {
+                text: "selected steer".into(),
+                text_elements: vec![]
+            }]
+        );
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        assert!(std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::Interrupt)));
+        let side = ThreadId::new();
+        app.thread_event_channels.insert(
+            side,
+            ThreadEventChannel::new_with_session(
+                8,
+                test_thread_session(side, app.config.cwd.to_path_buf()),
+                vec![],
+            ),
+        );
+        app.side_threads.insert(side, SideThreadState::new(id));
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+        assert_eq!(app.active_thread_id, Some(side));
+        let terminal = turn_completed_notification(id, "A", TurnStatus::Interrupted);
+        if interrupted_away {
+            app.enqueue_thread_notification(id, terminal.clone())
+                .await?;
+        }
+        let receipt = ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+            id.to_string(),
+            "A".into(),
+            ThreadItemPayload::UserMessage {
+                id: "steer receipt".into(),
+                client_id: Some(if confirmed {
+                    client_user_message_id
+                } else {
+                    "different submission".into()
+                }),
+                content: items.clone(),
+            },
+            None,
+            0,
+        ));
+        app.enqueue_thread_notification(id, receipt).await?;
+        let mut submissions = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AppEvent::CodexOp(Op::UserTurn { items, .. }) => Some(items),
+                    AppEvent::SubmitThreadOp {
+                        thread_id,
+                        op: Op::UserTurn { items, .. },
+                        ..
+                    } => {
+                        assert_eq!(thread_id, id);
+                        Some(items)
+                    }
+                    AppEvent::ReleasePickerInput { .. } => {
+                        panic!("a cached switch is not a picker release")
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(submissions().is_empty());
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
+        assert_eq!(app.active_thread_id, Some(id));
+        if !interrupted_away {
+            assert!(submissions().is_empty());
+            assert_eq!(
+                app.active_turn_id_for_thread(id).await.as_deref(),
+                Some("A")
+            );
+            app.enqueue_thread_notification(id, terminal).await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
+        let expected = if confirmed { vec![] } else { vec![items] };
+        assert_eq!(submissions(), expected);
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+        assert!(
+            app.chat_widget
+                .capture_thread_input_state()
+                .unwrap()
+                .pending_steers
+                .is_empty()
+        );
+        assert!(
+            !app.chat_widget
+                .composer_text_with_pending()
+                .contains("selected steer")
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn switching_back_to_a_long_running_turn_preserves_steering() {
     let (mut app, _events, mut ops) = make_test_app_with_channels().await;
     let (mut before_switch, _tx, _rx, _ops) = make_chatwidget_manual_with_sender().await;
@@ -1564,7 +1711,7 @@ async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Re
                 .handle_key_event(KeyEvent::from(KeyCode::Enter));
             let _ = next_user_turn_op(&mut ops);
             if rejected {
-                assert!(app.chat_widget.enqueue_rejected_steer());
+                assert!(app.chat_widget.enqueue_rejected_steer(None));
             }
             app.chat_widget.apply_external_edit("new follow-up".into());
             let image = "https://example.com/new-follow-up.png";

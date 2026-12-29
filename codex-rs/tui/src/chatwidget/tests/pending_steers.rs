@@ -170,7 +170,7 @@ async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
     chat.input_queue
         .pending_steers
         .push_back(rejected("earlier rejected"));
-    assert!(chat.enqueue_rejected_steer());
+    assert!(chat.enqueue_rejected_steer(None));
     let uncertain = PendingSteer {
         client_id: "archived-submission".into(),
         ..pending_steer("uncertain")
@@ -187,7 +187,7 @@ async fn delayed_receipt_restores_only_retired_edits_with_their_own_history() {
     chat.input_queue
         .pending_steers
         .push_back(rejected("later rejected"));
-    assert!(chat.enqueue_rejected_steer());
+    assert!(chat.enqueue_rejected_steer(None));
     let live = pending_steer("still pending");
     chat.input_queue.pending_steers.push_back(live.clone());
     chat.input_queue

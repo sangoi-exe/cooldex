@@ -150,7 +150,6 @@ impl ChatWidget {
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
-        self.input_queue.retry_steer_ids.clear();
         let sanitized_last_agent_message = last_agent_message.as_deref().map(|message| {
             parse_assistant_markdown(message, self.config.cwd.as_path()).visible_markdown
         });
@@ -253,16 +252,6 @@ impl ChatWidget {
         self.input_queue.has_queued_follow_up_messages()
     }
 
-    pub(super) fn handle_app_server_steer_rejected_error(
-        &mut self,
-        codex_error_info: &AppServerCodexErrorInfo,
-    ) -> bool {
-        matches!(
-            codex_error_info,
-            AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. }
-        ) && self.enqueue_rejected_steer()
-    }
-
     /// Finalize any active exec as failed and stop/clear agent-turn UI state.
     ///
     /// This does not clear MCP startup tracking, because MCP startup can overlap with turn cleanup
@@ -325,7 +314,6 @@ impl ChatWidget {
     }
 
     pub(super) fn on_server_overloaded_error(&mut self, message: String) {
-        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_overload_event(message));
         self.request_redraw();
@@ -333,7 +321,6 @@ impl ChatWidget {
     }
 
     fn on_error(&mut self, message: String) {
-        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_error_event(message));
         self.set_ambient_pet_notification(
@@ -397,7 +384,6 @@ impl ChatWidget {
 
     pub(super) fn on_cyber_policy_error(&mut self) {
         let notice = self.cyber_policy_notice();
-        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_cyber_policy_error_event(notice));
         if notice == crate::daybreak::Notice::Disabled
@@ -496,11 +482,18 @@ impl ChatWidget {
         message: String,
         codex_error_info: Option<AppServerCodexErrorInfo>,
     ) {
-        if codex_error_info
-            .as_ref()
-            .is_some_and(|info| self.handle_app_server_steer_rejected_error(info))
-        {
-            return;
+        if matches!(
+            codex_error_info,
+            Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable { .. })
+        ) {
+            // Merge-safety anchor: replayed rejection is diagnostic history, not evidence about the current pending FIFO.
+            if self.thread_usage.replaying_turn_completion {
+                self.defer_or_insert_diagnostic(message);
+                return;
+            }
+            if self.enqueue_rejected_steer(None) {
+                return;
+            }
         }
         self.retire_questions(Some(turn_id));
         if codex_error_info == Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation) {
@@ -511,7 +504,6 @@ impl ChatWidget {
         {
             self.on_cyber_policy_error();
         } else if is_bio_policy_error(&message) {
-            self.input_queue.retry_steer_ids.clear();
             self.finalize_turn();
             self.add_to_history(history_cell::new_safety_access_block_event());
             self.request_redraw();

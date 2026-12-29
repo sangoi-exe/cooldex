@@ -57,7 +57,10 @@ pub(super) async fn try_submit_user_turn(
                 }
                 Err(error) => {
                     if let Some(turn_error) = active_turn_not_steerable_turn_error(&error) {
-                        if !app.chat_widget.enqueue_rejected_steer() {
+                        if !app
+                            .chat_widget
+                            .enqueue_rejected_steer(Some(client_user_message_id))
+                        {
                             app.chat_widget.add_error_message(turn_error.message);
                         }
                         return Ok(true);
