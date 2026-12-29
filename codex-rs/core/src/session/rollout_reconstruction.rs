@@ -284,6 +284,7 @@ pub(crate) struct ForkRecovery {
 pub(crate) fn fork_recovery(
     items: &mut [RolloutItem],
     keep: impl Fn(&RolloutItem, &ResponseItem) -> bool,
+    sanitize_developer: impl Fn(&mut ResponseItemEnvelope) -> bool,
     discarded: &mut HashSet<usize>,
 ) -> Result<Option<ForkRecovery>, crate::state::PostCompactRecoveryFailureClass> {
     let last_rollback = items.iter().rposition(|item| {
@@ -297,7 +298,8 @@ pub(crate) fn fork_recovery(
     {
         return Ok(None);
     }
-    let mut trace = last_rollback.map(|index| ForkRollbacks::new(&keep, index));
+    let mut trace =
+        last_rollback.map(|index| ForkRollbacks::new(&keep, &sanitize_developer, index));
     let surviving = ContextManager::surviving_replay(items, trace.as_mut());
     let replay = surviving.post_compact_recovery_replay;
     let mut source = replay
@@ -575,7 +577,11 @@ impl ContextManager {
                             .get_or_insert_with(|| event.turn_id.clone());
                         if let Some(trace) = trace.as_deref_mut() {
                             trace.observe(offset + index);
-                            trace.finalize_segment(pending_rollback_turns);
+                            // Merge-safety anchor: only a segment that spends reverse debt can own the residual legacy rollback.
+                            trace.finalize_segment(
+                                pending_rollback_turns,
+                                active_segment.counts_as_user_turn,
+                            );
                         }
                         active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
                         let segment_context = finalize_active_segment(
@@ -637,7 +643,7 @@ impl ContextManager {
 
         if let Some(mut active_segment) = active_segment.take() {
             if let Some(trace) = trace {
-                trace.finalize_segment(pending_rollback_turns);
+                trace.finalize_segment(pending_rollback_turns, active_segment.counts_as_user_turn);
             }
             active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
             active_segment.turn_completed |= active_segment

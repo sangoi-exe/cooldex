@@ -435,26 +435,13 @@ pub(super) async fn prepare_forked_history(
         keep_forked_rollout_item(item, preserve_context_baselines, preserve_fork_prefix)
     };
     let keep_message = |item: &ResponseItem| {
-        preserve_fork_prefix || !matches!(item, ResponseItem::AgentMessage { .. })
+        preserve_fork_prefix
+            || match item {
+                ResponseItem::AgentMessage { .. } => false,
+                ResponseItem::AdditionalTools { .. } => preserve_context_baselines,
+                _ => true,
+            }
     };
-    // The synthetic interrupted boundary belongs to the child, not to the parent's proof.
-    let mut discarded = HashSet::new();
-    let source_recovery = fork_recovery(
-        &mut forked_rollout_items,
-        |record, message| keep_record(record) && keep_message(message),
-        &mut discarded,
-    )
-    .map_err(invalid_fork_recovery)?;
-    if preserve_fork_prefix {
-        let InitialHistory::Forked(items) = fork_history_from_snapshot(
-            ForkSnapshot::Interrupted,
-            InitialHistory::Forked(forked_rollout_items),
-            InterruptedTurnHistoryMarker::Disabled,
-        ) else {
-            unreachable!("a forked snapshot remains forked");
-        };
-        forked_rollout_items = items;
-    }
     // Apply the narrow captured-hint exception to standalone and compacted prefix content; ordinary forks still sanitize non-identity context before rebuilding the child's view.
     let retain_forked_item = |envelope: &mut ResponseItemEnvelope| {
         if multi_agent_version == MultiAgentVersion::V2
@@ -488,9 +475,6 @@ pub(super) async fn prepare_forked_history(
         }
         // Tool declarations and their comparison baseline must survive or be rebuilt together.
         // Apply this to both standalone items and compaction replacement histories.
-        if matches!(response_item, ResponseItem::AdditionalTools { .. }) {
-            return preserve_context_baselines;
-        }
         if !keep_message(response_item) {
             return false;
         }
@@ -535,6 +519,25 @@ pub(super) async fn prepare_forked_history(
 
         true
     };
+    // Merge-safety anchor: compare trim adjacency using the same developer sanitizer as the child, before appending its synthetic interruption.
+    let mut discarded = HashSet::new();
+    let source_recovery = fork_recovery(
+        &mut forked_rollout_items,
+        |record, message| keep_record(record) && keep_message(message),
+        &retain_forked_item,
+        &mut discarded,
+    )
+    .map_err(invalid_fork_recovery)?;
+    if preserve_fork_prefix {
+        let InitialHistory::Forked(items) = fork_history_from_snapshot(
+            ForkSnapshot::Interrupted,
+            InitialHistory::Forked(forked_rollout_items),
+            InterruptedTurnHistoryMarker::Disabled,
+        ) else {
+            unreachable!("a forked snapshot remains forked");
+        };
+        forked_rollout_items = items;
+    }
     filter_forked_replacements(
         &mut forked_rollout_items,
         source_recovery,

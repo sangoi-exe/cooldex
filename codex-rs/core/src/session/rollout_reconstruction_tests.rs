@@ -1323,6 +1323,172 @@ fn keep_except_mail(record: &RolloutItem, _: &ResponseItem) -> bool {
     !matches!(record, RolloutItem::InterAgentCommunication(_))
 }
 
+#[test_case(true, false, true; "separator removed near context")]
+#[test_case(false, false, false; "separator retained")]
+#[test_case(true, true, false; "another stop remains")]
+fn fork_rollback_compares_visible_context_run(remove: bool, other_stop: bool, projected: bool) {
+    let mut items = vec![
+        RolloutItem::ResponseItem(user_message("first").into()),
+        RolloutItem::ResponseItem(
+            ContextualUserFragment::into(crate::context::ModelSwitchInstructions::new("context"))
+                .into(),
+        ),
+    ];
+    if other_stop {
+        items.push(RolloutItem::ResponseItem(
+            assistant_message("answer").into(),
+        ));
+    }
+    let separator = assistant_message("separator");
+    items.push(RolloutItem::ResponseItem(separator.clone().into()));
+    let cut = items.len();
+    items.extend([
+        RolloutItem::ResponseItem(user_message("second").into()),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns: 1,
+        })),
+    ]);
+    let mut discarded = HashSet::new();
+    rollout_reconstruction::fork_recovery(
+        &mut items,
+        |_, item| !remove || *item != separator,
+        |_| true,
+        &mut discarded,
+    )
+    .unwrap();
+    let expected = if projected {
+        HashSet::from([cut, cut + 1])
+    } else {
+        HashSet::new()
+    };
+    assert_eq!(discarded, expected);
+}
+
+#[test]
+fn fork_rollback_preserves_parent_trim_when_developer_sanitation_spares_a_bundle() {
+    let mut bundle =
+        ContextualUserFragment::into(crate::context::ModelSwitchInstructions::new("context"));
+    let ResponseItem::Message { content, .. } = &mut bundle else {
+        unreachable!()
+    };
+    content.push(ContentItem::InputText {
+        text: "persistent".into(),
+    });
+    let mut items = vec![
+        RolloutItem::ResponseItem(user_message("first").into()),
+        RolloutItem::ResponseItem(bundle.into()),
+        RolloutItem::ResponseItem(user_message("second").into()),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns: 1,
+        })),
+    ];
+    let mut discarded = HashSet::new();
+    rollout_reconstruction::fork_recovery(
+        &mut items,
+        keep_except_mail,
+        |entry| {
+            let ResponseItem::Message { content, .. } = &mut entry.item else {
+                unreachable!()
+            };
+            content.remove(0);
+            true
+        },
+        &mut discarded,
+    )
+    .unwrap();
+    assert_eq!(discarded, HashSet::from([1, 2, 3]));
+}
+
+#[test_case(true, true; "interior call removed")]
+#[test_case(true, false; "markerless orphan")]
+#[test_case(false, true; "unrelated assistant removed")]
+fn fork_rollback_checks_occurrences_inside_live_batch(remove_call: bool, marked: bool) {
+    let call = |id: &str| -> ResponseItem {
+        serde_json::from_value(json!({"type":"function_call","name":"request_user_input","call_id":id,"arguments":"{}"})).unwrap()
+    };
+    let answer = |id: &str| -> ResponseItem {
+        serde_json::from_value(
+            json!({"type":"function_call_output","call_id":id,"output":"answered"}),
+        )
+        .unwrap()
+    };
+    let mut history = annotated(vec![
+        user_message("first"),
+        call("a"),
+        call("b"),
+        assistant_message("other"),
+        answer("a"),
+        answer("b"),
+    ]);
+    for (entry, id) in history
+        .iter_mut()
+        .zip(["first", "call-a", "call-b", "other", "answer-a", "answer-b"])
+    {
+        entry
+            .item
+            .set_id(Some(ResponseItemId::from_server(id.into())));
+    }
+    let excluded = if remove_call { 2 } else { 3 };
+    history[excluded]
+        .metadata
+        .get_or_insert_default()
+        .user_input_order = Some(2);
+    let mut checkpoint: CompactedItem = serde_json::from_value(json!({"message":"base"})).unwrap();
+    checkpoint.window_number = Some(1);
+    checkpoint.window_id = Some(Uuid::now_v7().to_string());
+    checkpoint.replacement_history = Some(history);
+    checkpoint.post_compact_recovery = Some(PostCompactRecoveryMarker {
+        boundary_item_id: "answer-b".into(),
+        first_live_item_id: Some(ResponseItemId::from_server("answer-a".into())),
+        after_replacement: false,
+        handoff_preparation: HandoffPreparation::Available,
+        handoff_text: None,
+    });
+    let original = rollout_reconstruction::identity_from_compaction(&checkpoint).unwrap();
+    assert_eq!(
+        original.live_start_item_id.as_ref().unwrap().as_str(),
+        "call-a"
+    );
+    if !marked {
+        checkpoint.post_compact_recovery = None;
+    }
+    let mut queued = ResponseItemEnvelope::new(user_message("queued"));
+    queued.metadata.get_or_insert_default().user_input_order = Some(1);
+    let mut items = vec![
+        RolloutItem::Compacted(Box::new(checkpoint)),
+        RolloutItem::ResponseItem(queued),
+        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+            num_turns: 1,
+        })),
+    ];
+    let mut discarded = HashSet::new();
+    let result = rollout_reconstruction::fork_recovery(
+        &mut items,
+        keep_except_mail,
+        |_| true,
+        &mut discarded,
+    );
+    let RolloutItem::Compacted(record) = &items[0] else {
+        unreachable!()
+    };
+    if marked {
+        assert_eq!(
+            rollout_reconstruction::identity_from_compaction(record).unwrap(),
+            original
+        );
+    }
+    if remove_call {
+        assert!(matches!(
+            result,
+            Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch)
+        ));
+    } else {
+        result.expect("both original calls survive");
+        assert_eq!(record.replacement_history.as_ref().unwrap().len(), 5);
+        assert_eq!(discarded, HashSet::from([1, 2]));
+    }
+}
+
 #[test_case(&[2]; "combined")]
 #[test_case(&[1, 1]; "split")]
 #[tokio::test]
@@ -1346,6 +1512,14 @@ async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut(cuts: &[u32]) {
     .unwrap();
     items.push(RolloutItem::Compacted(Box::new(legacy)));
     let preimage = items.clone();
+    // This context-only segment sees the same outstanding debt as "second"
+    // but owns no debit. Its delimiters must not survive with the residual cut.
+    let mut noncounting = turn.to_turn_context_item();
+    noncounting.turn_id = Some("noncounting".into());
+    let segment = completed_user_turn_rollout(noncounting, vec![])
+        .into_iter()
+        .filter(|item| !matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))));
+    items.splice(items.len() - 1..items.len() - 1, segment);
     let mut context = turn.to_turn_context_item();
     context.turn_id = Some("mail".into());
     items.extend(completed_user_turn_rollout(
@@ -1376,7 +1550,8 @@ async fn fork_rollback_preserves_legacy_rebuild_and_residual_cut(cuts: &[u32]) {
         .reconstruct_history_from_rollout(&turn, &items)
         .await;
     let mut discarded = HashSet::new();
-    rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut discarded).unwrap();
+    rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, |_| true, &mut discarded)
+        .unwrap();
     let projected = items
         .into_iter()
         .enumerate()
@@ -1428,7 +1603,12 @@ fn fork_rejects_surviving_application_without_a_marker() {
         }),
     ];
     assert!(matches!(
-        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut HashSet::new()),
+        rollout_reconstruction::fork_recovery(
+            &mut items,
+            keep_except_mail,
+            |_| true,
+            &mut HashSet::new()
+        ),
         Err(crate::state::PostCompactRecoveryFailureClass::MalformedApplicationProof)
     ));
 }
@@ -1465,7 +1645,12 @@ fn fork_rollback_cannot_move_a_recovery_terminal() {
         })),
     ];
     assert!(matches!(
-        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut HashSet::new()),
+        rollout_reconstruction::fork_recovery(
+            &mut items,
+            keep_except_mail,
+            |_| true,
+            &mut HashSet::new()
+        ),
         Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch)
     ));
 }
@@ -1521,6 +1706,7 @@ fn fork_rollback_revalidates_nonterminal_live_identity(keep_part: bool, preserve
     let result = rollout_reconstruction::fork_recovery(
         &mut items,
         |_, item| preserve || !matches!(item, ResponseItem::AgentMessage { .. }),
+        |_| true,
         &mut discarded,
     );
     if !keep_part {
@@ -1622,8 +1808,13 @@ async fn fork_rollback_projects_only_filtered_mail_effects() {
             .reconstruct_history_from_rollout(&turn, &items)
             .await;
         let mut discarded = HashSet::new();
-        rollout_reconstruction::fork_recovery(&mut items, keep_except_mail, &mut discarded)
-            .unwrap();
+        rollout_reconstruction::fork_recovery(
+            &mut items,
+            keep_except_mail,
+            |_| true,
+            &mut discarded,
+        )
+        .unwrap();
         let projected = items
             .iter()
             .enumerate()

@@ -138,6 +138,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
 
+#[path = "control/fork_rollback_tests.rs"]
+mod fork_rollback;
 #[path = "control/spawn_publication_tests.rs"]
 mod spawn_publication;
 
@@ -5576,6 +5578,79 @@ async fn stored_fork_source(parent: &CodexThread) -> serde_json::Value {
     serde_json::to_value(items).unwrap()
 }
 
+struct RollbackFork {
+    harness: AgentControlHarness,
+    parent: Arc<CodexThread>,
+    original: serde_json::Value,
+    source: SessionSource,
+}
+
+impl RollbackFork {
+    async fn new(mut records: Vec<RolloutItem>) -> Self {
+        let harness = AgentControlHarness::new().await;
+        let (parent_id, parent) = harness.start_thread().await;
+        records.push(rollout_response_item(spawn_agent_call("fork")));
+        let _ = parent
+            .session
+            .persist_rollout_items(&records)
+            .await
+            .expect("persist parent history");
+        let original = stored_fork_source(&parent).await;
+        let source = thread_spawn_source(
+            parent_id,
+            &parent.session_source,
+            1,
+            None,
+            Some("worker".into()),
+        )
+        .unwrap();
+        Self {
+            harness,
+            parent,
+            original,
+            source,
+        }
+    }
+
+    async fn prepare(&self, config: &Config) -> CodexResult<codex_history::InitialHistory> {
+        Ok(crate::agent::history::prepare_forked_history(
+            &self.harness.control.runtime.upgrade().unwrap(),
+            &self.source,
+            &SpawnAgentOptions {
+                fork_parent_spawn_call_id: Some("fork".into()),
+                fork_mode: Some(SpawnAgentForkMode::FullHistory),
+                ..Default::default()
+            },
+            config,
+            MultiAgentVersion::V2,
+        )
+        .await?
+        .initial_history)
+    }
+
+    async fn start(
+        &self,
+        config: Config,
+        initial_history: codex_history::InitialHistory,
+    ) -> Arc<CodexThread> {
+        self.harness
+            .manager
+            .start_thread(StartThreadOptions {
+                session_source: Some(self.source.clone()),
+                initial_history,
+                ..StartThreadOptions::new(config)
+            })
+            .await
+            .expect("start filtered child")
+            .thread
+    }
+
+    async fn finish(self) {
+        assert_eq!(stored_fork_source(&self.parent).await, self.original);
+        self.parent.shutdown_and_wait().await.unwrap();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CheckpointRollback {
     AfterReplacement,
@@ -5598,8 +5673,6 @@ enum CheckpointRollback {
 #[tokio::test]
 async fn fork_rolls_back_across_markerless_checkpoint(case: CheckpointRollback) {
     use CheckpointRollback::*;
-    let harness = AgentControlHarness::new().await;
-    let (parent_id, parent) = harness.start_thread().await;
     let communication = InterAgentCommunication::new(
         AgentPath::root(),
         AgentPath::root().join("worker").unwrap(),
@@ -5707,57 +5780,20 @@ async fn fork_rolls_back_across_markerless_checkpoint(case: CheckpointRollback) 
         QueuedWithoutMail => records.push(fork_rollback(1)),
         _ => records.push(fork_rollback(2)),
     }
-    records.extend([
-        rollout_response_item(third.clone()),
-        rollout_response_item(spawn_agent_call("fork")),
-    ]);
-    let _ = parent
-        .session
-        .persist_rollout_items(&records)
-        .await
-        .expect("persist parent history");
-    let original = stored_fork_source(&parent).await;
-    let source = thread_spawn_source(
-        parent_id,
-        &parent.session_source,
-        1,
-        None,
-        Some("worker".into()),
-    )
-    .unwrap();
-    let mut config = harness.config.clone();
+    records.push(rollout_response_item(third.clone()));
+    let fork = RollbackFork::new(records).await;
+    let mut config = fork.harness.config.clone();
     config.features.enable(Feature::TokenBudget).unwrap();
     config.token_budget = Some(crate::config::TokenBudgetConfig::default());
     config.multi_agent_v2.preserve_fork_prefix = matches!(case, CommunicationRecord);
-    let prepared = crate::agent::history::prepare_forked_history(
-        &harness.control.runtime.upgrade().unwrap(),
-        &source,
-        &SpawnAgentOptions {
-            fork_parent_spawn_call_id: Some("fork".into()),
-            fork_mode: Some(SpawnAgentForkMode::FullHistory),
-            ..Default::default()
-        },
-        &config,
-        MultiAgentVersion::V2,
-    )
-    .await
-    .expect("prepare filtered fork");
-    let items = prepared.initial_history.get_rollout_items();
+    let history = fork.prepare(&config).await.expect("prepare filtered fork");
+    let items = history.get_rollout_items();
     assert!(items.iter().any(|item| matches!(item, RolloutItem::Compacted(checkpoint) if checkpoint.window_id.as_ref() == Some(&window_id) && checkpoint.post_compact_recovery.is_none())));
     assert!(!items.iter().any(|item| matches!(
         item,
         RolloutItem::PostCompactRecoveryApplied(_) | RolloutItem::InterAgentCommunication(_)
     )));
-    let child = harness
-        .manager
-        .start_thread(StartThreadOptions {
-            session_source: Some(source),
-            initial_history: prepared.initial_history,
-            ..StartThreadOptions::new(config)
-        })
-        .await
-        .expect("start child from markerless checkpoint")
-        .thread;
+    let child = fork.start(config, history).await;
     let input = crate::session::rollout_reconstruction::project_forked_recovery_for_test(
         &child.session,
         &window_id,
@@ -5785,14 +5821,25 @@ async fn fork_rolls_back_across_markerless_checkpoint(case: CheckpointRollback) 
     }
     assert!(!history_contains_text(&input, "<post_compact_recovery>"));
     child.shutdown_and_wait().await.unwrap();
-    assert_eq!(stored_fork_source(&parent).await, original);
-    parent.shutdown_and_wait().await.unwrap();
+    fork.finish().await;
 }
 
 fn fork_rollback(num_turns: u32) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::ThreadRolledBack(
         codex_protocol::protocol::ThreadRolledBackEvent { num_turns },
     ))
+}
+
+fn fork_turn_start(id: &str) -> TurnStartedEvent {
+    TurnStartedEvent {
+        turn_attribution: None,
+        turn_id: id.into(),
+        root_turn_id: None,
+        trace_id: None,
+        started_at: None,
+        model_context_window: None,
+        collaboration_mode_kind: ModeKind::Default,
+    }
 }
 
 async fn assert_stored_fork_application(
@@ -5989,17 +6036,7 @@ async fn check_forked_recovery(case: ForkRecoveryCase) {
         resume_metadata: None,
     };
     let mut records = vec![RolloutItem::Compacted(Box::new(checkpoint))];
-    let started = |id: &str| {
-        RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: id.into(),
-            root_turn_id: None,
-            trace_id: None,
-            started_at: None,
-            model_context_window: None,
-            collaboration_mode_kind: ModeKind::Default,
-        }))
-    };
+    let started = |id: &str| RolloutItem::EventMsg(EventMsg::TurnStarted(fork_turn_start(id)));
     let mixed_checkpoint = matches!(case, MixedCheckpoint | MixedCheckpointApplied);
     let dependent_cuts = matches!(
         case,

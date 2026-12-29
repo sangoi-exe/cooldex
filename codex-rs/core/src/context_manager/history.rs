@@ -73,6 +73,7 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::approx_tokens_from_byte_count_i64;
 use codex_utils_output_truncation::truncate_function_output_payload;
 use codex_utils_output_truncation::with_serialization_allowance;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -94,6 +95,77 @@ pub(crate) const FILE_AUDIO_TOKENS_ESTIMATE: usize = 20 * 60 * 10;
 
 fn next_guardian_review_context_revision() -> u64 {
     GUARDIAN_REVIEW_CONTEXT_REVISION.fetch_add(/*val*/ 1, Ordering::Relaxed)
+}
+
+// Merge-safety anchor: forks compare child-visible adjacency against the original cut, not a replay with child-local ordering.
+pub(crate) struct RollbackTrim {
+    snapshot: Arc<Vec<ResponseItemEnvelope>>,
+    first_instruction: usize,
+    instruction_cut: usize,
+    trimmed_cut: usize,
+    excluded_prefix: bool,
+}
+
+impl RollbackTrim {
+    pub(crate) fn changes_for_child<'a>(
+        &'a self,
+        visible: impl Fn(usize, &'a ResponseItemEnvelope) -> Option<Cow<'a, ResponseItem>>,
+    ) -> bool {
+        if self.excluded_prefix {
+            return true;
+        }
+        for index in (self.first_instruction..self.instruction_cut).rev() {
+            let Some(item) = visible(index, &self.snapshot[index]) else {
+                continue;
+            };
+            let trimmed = !matches!(pre_turn_context(&item), PreTurnContext::Stop);
+            if trimmed != (index >= self.trimmed_cut) {
+                return true;
+            }
+            if !trimmed {
+                break;
+            }
+        }
+        false
+    }
+}
+
+enum PreTurnContext {
+    Stop,
+    Update,
+    MixedBundle,
+}
+
+fn pre_turn_context(item: &ResponseItem) -> PreTurnContext {
+    match item {
+        ResponseItem::Message {
+            role,
+            content,
+            internal_chat_message_metadata_passthrough,
+            ..
+        } if role == "developer" => {
+            let kinds = internal_chat_message_metadata_passthrough
+                .as_ref()
+                .and_then(|metadata| metadata.content_item_kinds.as_deref())
+                .unwrap_or_default();
+            let contextual_count = contextual_dev_fragments(content, kinds)
+                .filter(|matched| *matched)
+                .count();
+            if contextual_count == 0 {
+                PreTurnContext::Stop
+            } else if contextual_count < content.len() {
+                PreTurnContext::MixedBundle
+            } else {
+                PreTurnContext::Update
+            }
+        }
+        ResponseItem::Message { role, content, .. }
+            if role == "user" && is_contextual_user_message_content(content) =>
+        {
+            PreTurnContext::Update
+        }
+        _ => PreTurnContext::Stop,
+    }
 }
 
 /// Transcript of thread history
@@ -885,18 +957,17 @@ impl ContextManager {
     /// established the prior baseline, so future turns must fall back to full reinjection instead
     /// of diffing against stale state.
     pub(crate) fn drop_last_n_user_turns(&mut self, num_turns: u32) {
-        self.drop_last_n_user_turns_with_indices(num_turns, None);
+        let _ = self.drop_last_n_user_turns_with_indices(num_turns, None);
     }
 
     // Merge-safety anchor: a fork that removes mail must project the same retained occurrences, including pre-turn updates and acceptance-order exclusions.
-    // Return whether the cut also excluded entries before the context-trimmed suffix.
     pub(crate) fn drop_last_n_user_turns_with_indices(
         &mut self,
         num_turns: u32,
         mut source_indices: Option<&mut Vec<usize>>,
-    ) -> bool {
+    ) -> Option<RollbackTrim> {
         if num_turns == 0 {
-            return false;
+            return None;
         }
 
         let snapshot = self.items.clone();
@@ -905,7 +976,7 @@ impl ContextManager {
             let retained_context = Arc::clone(&self.retained_context);
             self.replace_annotated(Arc::unwrap_or_clone(snapshot));
             self.retained_context = retained_context;
-            return false;
+            return None;
         };
 
         let n_from_end = usize::try_from(num_turns).unwrap_or(usize::MAX);
@@ -924,6 +995,7 @@ impl ContextManager {
             history.truncate_before(&snapshot[cut_idx]);
         }
 
+        let instruction_cut = cut_idx;
         cut_idx =
             self.trim_pre_turn_context_updates(&snapshot, first_instruction_turn_idx, cut_idx);
 
@@ -1005,7 +1077,13 @@ impl ContextManager {
         self.replace_annotated(retained_items);
         self.retained_context = retained_context;
         self.review_history = review_history;
-        self.items.len() < cut_idx
+        Some(RollbackTrim {
+            snapshot,
+            first_instruction: first_instruction_turn_idx,
+            instruction_cut,
+            trimmed_cut: cut_idx,
+            excluded_prefix: self.items.len() < cut_idx,
+        })
     }
 
     pub(crate) fn update_token_info(
@@ -1170,38 +1248,15 @@ impl ContextManager {
         mut cut_idx: usize,
     ) -> usize {
         while cut_idx > first_instruction_turn_idx {
-            match &snapshot[cut_idx - 1].item {
-                ResponseItem::Message {
-                    role,
-                    content,
-                    internal_chat_message_metadata_passthrough,
-                    ..
-                } if role == "developer" => {
-                    let kinds = internal_chat_message_metadata_passthrough
-                        .as_ref()
-                        .and_then(|metadata| metadata.content_item_kinds.as_deref())
-                        .unwrap_or_default();
-                    let contextual_count = contextual_dev_fragments(content, kinds)
-                        .filter(|matched| *matched)
-                        .count();
-                    if contextual_count == 0 {
-                        break;
-                    }
-                    if contextual_count < content.len() {
-                        // Mixed `build_initial_context` bundles are not reconstructible from
-                        // steady-state diffs once trimmed, so the next real turn must fully
-                        // reinject context instead of diffing against a stale baseline.
-                        self.reference_context_item = None;
-                    }
-                    cut_idx -= 1;
+            match pre_turn_context(&snapshot[cut_idx - 1].item) {
+                PreTurnContext::Stop => break,
+                PreTurnContext::MixedBundle => {
+                    // The next real turn must reconstruct the mixed bundle, not diff against it.
+                    self.reference_context_item = None;
                 }
-                ResponseItem::Message { role, content, .. }
-                    if role == "user" && is_contextual_user_message_content(content) =>
-                {
-                    cut_idx -= 1;
-                }
-                _ => break,
+                PreTurnContext::Update => {}
             }
+            cut_idx -= 1;
         }
         cut_idx
     }

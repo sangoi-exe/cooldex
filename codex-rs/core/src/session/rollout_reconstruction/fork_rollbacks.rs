@@ -1,5 +1,6 @@
 use super::*;
 use crate::state::PostCompactRecoveryFailureClass;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -15,12 +16,13 @@ struct Occurrence {
 }
 
 struct DiscardedSegment {
-    remaining_debt: usize,
+    debit: Option<usize>,
     records: Vec<usize>,
 }
 
 pub(super) struct ForkRollbacks<'a> {
     keep: &'a dyn Fn(&RolloutItem, &ResponseItem) -> bool,
+    sanitize_developer: &'a dyn Fn(&mut ResponseItemEnvelope) -> bool,
     last_rollback: usize,
     pub(super) affected: bool,
     // The threshold is the canonical outstanding debt before this marker. Nested
@@ -39,10 +41,12 @@ pub(super) struct ForkRollbacks<'a> {
 impl<'a> ForkRollbacks<'a> {
     pub(super) fn new(
         keep: &'a dyn Fn(&RolloutItem, &ResponseItem) -> bool,
+        sanitize_developer: &'a dyn Fn(&mut ResponseItemEnvelope) -> bool,
         last_rollback: usize,
     ) -> Self {
         Self {
             keep,
+            sanitize_developer,
             last_rollback,
             affected: false,
             markers: Vec::new(),
@@ -73,7 +77,7 @@ impl<'a> ForkRollbacks<'a> {
         self.segment.push(index);
     }
 
-    pub(super) fn finalize_segment(&mut self, pending: usize) {
+    pub(super) fn finalize_segment(&mut self, pending: usize, counts_as_user_turn: bool) {
         while self
             .markers
             .last()
@@ -86,7 +90,7 @@ impl<'a> ForkRollbacks<'a> {
                 .entry(marker)
                 .or_default()
                 .push(DiscardedSegment {
-                    remaining_debt: pending - threshold,
+                    debit: counts_as_user_turn.then_some(pending - threshold),
                     records: std::mem::take(&mut self.segment),
                 });
         } else {
@@ -133,9 +137,26 @@ impl<'a> ForkRollbacks<'a> {
             return;
         }
         let before = self.positions.clone();
-        // The child cannot replay acceptance-order exclusions after sanitation.
-        self.affected |=
-            history.drop_last_n_user_turns_with_indices(count, Some(&mut self.positions));
+        let trim = history.drop_last_n_user_turns_with_indices(count, Some(&mut self.positions));
+        if !self.affected
+            && let Some(trim) = trim
+        {
+            self.affected = trim.changes_for_child(|index, entry| {
+                let record = match self.occurrences[before[index]].origin {
+                    Origin::Record(record) | Origin::Slot(record, _) => &items[record],
+                    Origin::Rebuilt => return Some(Cow::Borrowed(&entry.item)),
+                };
+                if !(self.keep)(record, &entry.item) {
+                    return None;
+                }
+                if matches!(&entry.item, ResponseItem::Message { role, .. } if role == "developer")
+                {
+                    let mut copy = entry.clone();
+                    return (self.sanitize_developer)(&mut copy).then_some(Cow::Owned(copy.item));
+                }
+                Some(Cow::Borrowed(&entry.item))
+            });
+        }
         let mut retained = self.positions.iter().copied().peekable();
         let removed = before
             .into_iter()
@@ -162,9 +183,10 @@ impl<'a> ForkRollbacks<'a> {
             self.residual.insert(marker, residual);
         }
         if let Some(segments) = self.metadata.remove(&marker) {
-            // The surviving rollback still owns the oldest segments of this cut.
+            // Only counting segments spent a rollback turn. A skipped non-counting
+            // neighbor must not inherit a user from the legacy rebuild's preimage.
             for segment in segments {
-                if segment.remaining_debt > residual as usize {
+                if segment.debit.is_none_or(|debit| debit > residual as usize) {
                     self.discarded.extend(segment.records);
                 }
             }
@@ -214,15 +236,15 @@ impl<'a> ForkRollbacks<'a> {
                         continue;
                     };
                     // A parent rollback is not child sanitation and cannot move proof.
-                    let active_marker = record.post_compact_recovery.is_some()
-                        && source.is_some_and(|source| source.checkpoint_index == index);
-                    if active_marker
-                        && history
-                            .len()
-                            .checked_sub(1)
-                            .is_some_and(|slot| self.dropped_slots.contains(&(index, slot)))
-                    {
-                        return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+                    let active = source.is_some_and(|source| source.checkpoint_index == index);
+                    let active_marker = active && record.post_compact_recovery.is_some();
+                    let removed = |slot| self.dropped_slots.contains(&(index, slot));
+                    if active && !self.dropped_slots.is_empty() {
+                        let lost_terminal =
+                            active_marker && history.len().checked_sub(1).is_some_and(removed);
+                        if lost_terminal || crate::tool_batch::orphans_result(history, removed) {
+                            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+                        }
                     }
                     let mut next_slot = 0;
                     let mut edited = false;
@@ -233,7 +255,7 @@ impl<'a> ForkRollbacks<'a> {
                             edited = true;
                             entry.item = trimmed;
                         }
-                        !self.dropped_slots.contains(&(index, slot))
+                        !removed(slot)
                     });
                     if active_marker && (edited || next_slot != history.len()) {
                         identity_from_compaction(record)?;
