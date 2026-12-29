@@ -30,19 +30,19 @@ F declares **62**, M **68**: 60 common, two F-only, eight M-only, **70 distinct*
 | `/resume` | Riv | Riv | Native | Find, preview and open a saved conversation. Resolve directory and ownership before replacing the current view. |
 | `/fork` | –i | Ri | Native | Create a distinct child from the chosen history. Never transfer pending authority. Keep the original open on failure. |
 | `/archive` | R | Rs | Native | Move to the archive and provide a restore path. Do not confuse removal from a list with deletion. |
-| `/delete` | – | R | Later | Permanent loss needs exact identity, authority and a separate explicit confirmation; no single-key deletion. |
+| `/delete` | – | R | Later | F's confirmation includes subagents. M also names saved side chats. Before any native deletion, identify the parent and all affected children, disclose active work that would stop, and require separate confirmation. No single-key deletion. |
 | `/worktree` | – | – | Later | Create or continue in a checkout only through the existing owner. Report any directory retained after a failed switch. |
-| `/cd` | –i | –i | Adapt | Show current directory and request a verified change. Keep saved, launch and effective directories distinct. |
-| `/pwd` | Risv | Risv | Adapt | Show current directory and request a verified change. Keep saved, launch and effective directories distinct. |
+| `/cd` | –i | –i | Adapt | Request a verified directory change. Keep the original directory on refusal. |
+| `/pwd` | Risv | Risv | Adapt | Read only. Both dispatchers reject arguments despite the inline predicate. Distinguish saved, launch and effective directories without requesting a change. |
 | `/init` | – | Q | Later | Explain the proposed project-instructions file and target root. Use the normal change and permission flow. |
 | `/compact` | – | Q | Delegate | Request context reduction from the runtime and show progress or failure; do not delete local display history. |
 | `/recap` | – | R | Adapt | Request an immediate summary without treating it as a checkpoint, reset or full transcript. |
-| `/goal` | Ri | Ri | Native | Inspect or set a goal and show status and budget only when the runtime supports it. |
-| `/persistent` | · | R | Open | M exposes persistent mode. Decide its lifetime and exit obligations separately from goals or a daemon. |
+| `/goal` | Ri | Ri | Out | F routes to the goal feature when enabled. M can instead change reasoning effort or send literal input; see below. The native window has no goal entry point, including alternate spellings. |
+| `/persistent` | · | R | Open | M can toggle persistent reasoning effort. This is not goal management or a daemon. Whether to expose it in the window remains open. |
 | `/plan`, `/review` | · | Qi | Out | Retired native modes in F. Retain checklist display and ordinary review requests without restoring mode entry. |
 | `/agents` | Rsv | Rsv | Adapt | Open the task overview for supported targets. F's private instance child cannot provide the ordinary Command Center. |
 | `/subagents` | Rv | Rv | Native | Inspect and switch among this session's children. Show their parent, state and pending requests. |
-| `/side`, `/btw` | Ri | Ri | Adapt | Open a visibly temporary side discussion. Preserve the parent, attention and return path; do not imply durable branching. |
+| `/side`, `/btw` | Ri | Ri | Adapt | F uses temporary storage. M can also attach a saved chat to its parent. Propose temporary side discussions only, with parent attention and explicit return. See [storage and reopening](native-workstation-interactions.md#a-day-at-the-keyboard). |
 | `/dot` | · | Rsv | Out | M's signed-in room conversation has a different recipient model. Do not route coding input to a room. |
 | `/ide` | Ris | Ris | Later | Preview the actual editor selection, files and context before attaching. A missing bridge adds nothing. |
 | `/mention` | Rs | Rs | Native | Find and insert a file reference. Show the resolved path and a remove action. |
@@ -51,7 +51,7 @@ F declares **62**, M **68**: 60 common, two F-only, eight M-only, **70 distinct*
 | `/export` | Ris | Ris | Adapt | Offer Markdown with explicit loaded-only vs durable coverage. Never present an incomplete page as a full export. |
 | `/raw` | Risv | Risv | Adapt | Offer a plain-text reading and copy view without repainting the underlying conversation. |
 | `/status` | Rsv | Rsv | Native | Summarize target, selected model, effective policy, context and usage. Mark unavailable fields. |
-| `/usage` | Ris | Ris | Adapt | Inspect account usage. Keep any limit-reset action separate, explicit and capability-gated. |
+| `/usage` | Ris | Ris | Adapt | Inspect account usage. Keep any limit reset separate, explicit and capability-gated. M's seasonal recap replay is excluded; it is not the `/recap` conversation summary. |
 | `/warnings` | Rsv | Rsv | Native | Keep diagnostics inspectable and copyable after dismissal. Do not send warning keys to the composer. |
 | `/rollout` | Rv | Rv | Delegate | Expose a verified local history location in diagnostics only where available, not a portable thread ID. |
 | `/feedback` | R | R | Later | Preview the exact report and destination before submission. M also describes saving a ZIP; saving is not sending. |
@@ -77,6 +77,7 @@ F declares **62**, M **68**: 60 common, two F-only, eight M-only, **70 distinct*
 ### Names and availability outside the table
 
 - Both recognize `/cwd` → `/pwd`, `/pet` → `/pets`, `/clean` → `/stop` and `/goal` with additional o's. M also recognizes `/remote` → `/rc`. Treat aliases as reference vocabulary, not additional actions. A native destructive action always names the actual consequence.
+- **Goals are comparison only.** In F, bare `/goal` opens the goal menu when enabled and an objective can set a goal. In M's persistent-capable catalog, bare `/goal` can enable persistent effort or open an eligible-model picker, but only `/persistent` can turn it off. Typed or queued `/goal <objective>` can reach the model as literal text. The controls `clear`, `edit`, `pause` and `resume` remain gated; a preset containing an objective can be refused. Do not replicate this ambiguity. No goal action in the window, no redirect to persistent mode and no automatic conversion of an unavailable command into a message. Intentional literal text stays literal. See M `tui/src/chatwidget/{model_command,slash_dispatch}.rs`, `tui/src/bottom_pane/slash_commands.rs` and `tui/src/chatwidget/tests/slash_commands.rs`.
 - Service-tier commands, for example `/fast` when supplied, depend on the active model and configuration. They are not enum entries. **Adapt:** show the supported tiers under Model, their current scope and confirmation. Changing models must remove stale choices. Distinguish preset payloads and skill/app mentions from built-ins.
 - A discovered list and a typed command are not the same path. F can hide `/agents` on a private child yet still route an exact typed name to an explanation. Both filter by connector, plugin, usage, Daybreak, goal, worktree, sandbox, voice and side context. M adds collaboration-mode, room and pet gating. The debug memory commands' warnings are not proof that a build hides them.
 - Both limit `/app` to macOS or Windows and hide `/copy` on Android. `/rollout` and `/test-approval` are debug-only. F limits `/wpp` to Linux and `/viewers` to Linux x86-64. Source membership never enables voice in Cooldex.
@@ -90,7 +91,7 @@ Both declare **29** top-level variants: 25 common, four unique to each, **33 dis
 | Top-level names | Trees | Treatment | Subcommands, limits and native outcome |
 |---|---|---|---|
 | `agents` | F M | Adapt | Start at Command Center with no prompt or image. Explain unsupported targets before opening. |
-| `resume` | F M | Native | Picker, session ID or name, latest, all directories and noninteractive filter. A following prompt is a draft for the selected target. |
+| `resume` | F M | Native | Picker, session ID or name, latest, all directories and noninteractive filter. In F and M a writable resume can submit the supplied prompt automatically; a blocked prompt can return to editing. **Native proposal:** show an unsent draft and require deliberate submission to the displayed target. |
 | `fork` | F M | Native | Picker, explicit ID, latest or all. Resolve the parent and selected directory before opening a distinct child. |
 | `queue` | F M | Delegate | Thread and message required. Optional resume can fail after enqueue succeeds. Show these as two results; never duplicate it in the local queue. |
 | `archive`, `unarchive` | F M | Native | Verify the selected session moves out of and back into the active list. Restore does not prove fresh attachment. |
