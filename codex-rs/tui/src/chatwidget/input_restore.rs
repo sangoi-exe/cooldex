@@ -563,7 +563,7 @@ impl ChatWidget {
             .input_queue
             .queued_user_messages
             .iter()
-            .any(|message| message.delivery == MessageDelivery::ReturnToEditor)
+            .any(QueuedUserMessage::returns_to_editor)
         {
             return None;
         }
@@ -588,7 +588,7 @@ impl ChatWidget {
         for _ in 0..queue.len() {
             let message = queue.pop_front().expect("original queue entry");
             let history_record = history.pop_front().expect("aligned queue history");
-            if message.delivery != MessageDelivery::ReturnToEditor {
+            if !message.returns_to_editor() {
                 queue.push_back(message);
                 history.push_back(history_record);
                 continue;

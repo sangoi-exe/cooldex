@@ -78,8 +78,18 @@ pub(super) enum UserMessageSource {
 pub(super) enum MessageDelivery {
     Unsent,
     Unconfirmed(Option<String>),
-    /// This entry belonged to an interrupted or archived turn, not to a later queue release.
-    ReturnToEditor,
+    /// An interrupted steer can still have a receipt in a history page that has not been reconciled yet.
+    /// An unsent edit has no client ID.
+    Interrupted(Option<String>),
+}
+
+impl MessageDelivery {
+    pub(super) fn receipt_id(&self) -> Option<&str> {
+        match self {
+            Self::Interrupted(id) | Self::Unconfirmed(id) => id.as_deref(),
+            Self::Unsent => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +104,11 @@ pub(super) struct QueuedUserMessage {
 }
 
 impl QueuedUserMessage {
+    pub(super) fn returns_to_editor(&self) -> bool {
+        matches!(self.delivery, MessageDelivery::Interrupted(_))
+            && self.source != UserMessageSource::QuestionAnswer
+    }
+
     pub(super) fn new(user_message: UserMessage, action: QueuedInputAction) -> Self {
         Self {
             user_message,
@@ -950,7 +965,12 @@ impl InterruptedEdits<'_> {
         let held = *self.manual_hold;
         if let Some(pending) = discarded_steers {
             for steer in pending.drain(..).rev() {
-                self.prepend(steer.user_message, steer.source, steer.history_record);
+                self.prepend(
+                    steer.user_message,
+                    steer.source,
+                    steer.history_record,
+                    Some(steer.client_id),
+                );
             }
         }
         if held {
@@ -961,7 +981,7 @@ impl InterruptedEdits<'_> {
                 if message.source == UserMessageSource::QuestionAnswer {
                     *self.manual_hold = true;
                 } else {
-                    message.delivery = MessageDelivery::ReturnToEditor;
+                    message.delivery = MessageDelivery::Interrupted(None);
                 }
             }
         }
@@ -976,7 +996,7 @@ impl InterruptedEdits<'_> {
             .zip(records.drain(..))
             .rev()
         {
-            self.prepend(message, source, record);
+            self.prepend(message, source, record, None);
         }
     }
 
@@ -985,16 +1005,14 @@ impl InterruptedEdits<'_> {
         message: UserMessage,
         source: UserMessageSource,
         record: UserMessageHistoryRecord,
+        client_id: Option<String>,
     ) {
-        let delivery = if source == UserMessageSource::QuestionAnswer {
+        if source == UserMessageSource::QuestionAnswer {
             *self.manual_hold = true;
-            MessageDelivery::Unsent
-        } else {
-            MessageDelivery::ReturnToEditor
-        };
+        }
         self.queue.push_front(QueuedUserMessage {
             source,
-            delivery,
+            delivery: MessageDelivery::Interrupted(client_id),
             ..QueuedUserMessage::from(message)
         });
         self.history.push_front(record);
@@ -1008,7 +1026,7 @@ pub(super) fn remove_confirmed_messages(
 ) {
     let mut index = 0;
     queue.retain(|message| {
-        if matches!(&message.delivery, MessageDelivery::Unconfirmed(Some(id)) if confirmed(id)) {
+        if message.delivery.receipt_id().is_some_and(&confirmed) {
             history.remove(index);
             false
         } else {
@@ -1143,7 +1161,7 @@ impl ThreadInputState {
         self.questions = None;
         self.input_turn_id = None;
         for message in &mut self.queued_user_messages {
-            if message.delivery == MessageDelivery::ReturnToEditor {
+            if matches!(message.delivery, MessageDelivery::Interrupted(_)) {
                 self.recovered_queue = true;
                 message.delivery = MessageDelivery::Unsent;
             }
