@@ -308,6 +308,33 @@ impl App {
             && !self.chat_widget.has_pending_protected_request()
     }
 
+    // Merge-safety anchor: a queued /new can reach dispatch immediately or after
+    // the old receiver drains. Both paths use the same backend preference.
+    async fn start_on_preferred_backend(
+        &mut self,
+        tui: &mut tui::Tui,
+        backends: &mut super::backend_sessions::BackendSessions,
+        event: &AppEvent,
+    ) -> bool {
+        let (AppEvent::ChooseNewSessionCheckout { name } | AppEvent::NewSession { name }) = event
+        else {
+            return false;
+        };
+        if !self.config.features.enabled(Feature::TuiMultiBackend) {
+            return false;
+        }
+        let Some(owner) = self.other_new_session_backend(backends).await else {
+            return false;
+        };
+        let session = NewBackendSession::Fresh { name: name.clone() };
+        if let Err(message) =
+            Box::pin(self.start_new_session_on_other_backend(tui, backends, owner, session)).await
+        {
+            self.chat_widget.add_error_message(message);
+        }
+        true
+    }
+
     // Merge-safety anchor: deferred foreground work owns the displayed thread and cwd before a visit can replace either.
     pub(super) async fn run_foreground_continuation(
         &mut self,
@@ -372,6 +399,9 @@ impl App {
             return Ok(Some(AppRunControl::Continue));
         }
         if let Some(event) = self.take_ready_foreground_switch(backends.displayed_owner(), events) {
+            if self.start_on_preferred_backend(tui, backends, &event).await {
+                return Ok(Some(AppRunControl::Continue));
+            }
             return match Box::pin(self.handle_event(
                 tui,
                 backends.session_at_mut(displayed_session),
@@ -1598,18 +1628,12 @@ See the Codex keymap documentation for supported actions and examples."
                         let Some(event) = app.admit_foreground_switch(displayed_owner, event, &app_event_rx) else {
                             continue;
                         };
-                        let switch_backend = match &event {
-                            AppEvent::ChooseNewSessionCheckout { name } | AppEvent::NewSession { name }
-                                if multi_backend => app.other_new_session_backend(&backends).await
-                                    .map(|owner| (owner, NewBackendSession::Fresh { name: name.clone() })),
-                            AppEvent::CycleNewConversationBackend => {
-                                let Some(owner) = next_backend else { continue };
-                                Some((owner, NewBackendSession::CarryDraft))
-                            }
-                            _ => None,
-                        };
-                        if let Some((owner, session)) = switch_backend {
-                            if let Err(message) = Box::pin(app.start_new_session_on_other_backend(tui, &mut backends, owner, session)).await {
+                        if app.start_on_preferred_backend(tui, &mut backends, &event).await {
+                            continue;
+                        }
+                        if matches!(event, AppEvent::CycleNewConversationBackend) {
+                            let Some(owner) = next_backend else { continue };
+                            if let Err(message) = Box::pin(app.start_new_session_on_other_backend(tui, &mut backends, owner, NewBackendSession::CarryDraft)).await {
                                 app.chat_widget.add_error_message(message);
                             }
                             continue;

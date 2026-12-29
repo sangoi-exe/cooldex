@@ -168,15 +168,6 @@ impl App {
                 {
                     return Ok(AppRunControl::Exit(reason));
                 }
-                if switching_threads
-                    && self.current_displayed_thread_id() == Some(thread_id)
-                    && let Some(mut input_state) =
-                        self.agents_overview.input_states.remove(&thread_id)
-                {
-                    input_state.provider_error = None;
-                    self.restore_session_draft(thread_id, input_state, None)
-                        .await;
-                }
                 if self.active_thread_id == Some(thread_id)
                     && self
                         .chat_widget

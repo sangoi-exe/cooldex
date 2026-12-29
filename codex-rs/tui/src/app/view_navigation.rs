@@ -30,8 +30,6 @@ pub(super) enum Direction {
 struct ForegroundSwitch {
     source: Destination,
     event: AppEvent,
-    initial_release: Option<PickerInputOrigin>,
-    queued_release: Option<PickerInputOrigin>,
 }
 
 #[derive(Default)]
@@ -42,6 +40,8 @@ pub(super) struct Navigation {
     pub(super) pending: Option<Direction>,
     switch: Option<Box<ForegroundSwitch>>,
     checkout: Option<Box<PendingWorktree>>,
+    initial_release: Option<PickerInputOrigin>,
+    queued_release: Option<PickerInputOrigin>,
     opening: Option<Destination>,
     activation: Option<ActivationKeyGuard>,
 }
@@ -232,15 +232,14 @@ impl App {
         if let AppEvent::ReleasePickerInput { origin, kind } = event {
             // A selection ahead of a model confirmation must park that input. Unlike CodexOp,
             // this event has not taken the prompt and still checks its origin at dispatch.
-            if let Some(pending) = self.navigation.switch.as_mut()
-                && pending.source == source
+            if self.navigation.switch_pending()
                 && origin.backend_id == backend
                 && origin.thread_id == source.focused
                 && self.chat_widget.picker_input_matches(&origin)
             {
                 match kind {
-                    PickerInputKind::Initial => pending.initial_release = Some(origin),
-                    PickerInputKind::Queued => pending.queued_release = Some(origin),
+                    PickerInputKind::Initial => self.navigation.initial_release = Some(origin),
+                    PickerInputKind::Queued => self.navigation.queued_release = Some(origin),
                 }
                 return None;
             }
@@ -252,7 +251,12 @@ impl App {
                 | AppEvent::NewAgentsOverviewSession { .. }
                 | AppEvent::AgentsOverviewWorktreeCreated(Ok(_))
                 | AppEvent::OpenResumePicker
+                | AppEvent::ResumeSessionByIdOrName(_)
+                | AppEvent::NewSession { .. }
+                | AppEvent::ClearUi { .. }
+                | AppEvent::ChooseNewSessionCheckout { .. }
                 | AppEvent::NewSessionInCurrentWorktree { .. }
+                | AppEvent::ForkCurrentSession { .. }
                 | AppEvent::SelectAgentThread(_)
                 | AppEvent::SwitchSideConversation { .. }
                 | AppEvent::StartSide { .. }
@@ -265,15 +269,41 @@ impl App {
         if let AppEvent::AgentsOverviewWorktreeCreated(Ok(checkout)) = event {
             // The single in-flight checkout owns cleanup even if the user left the dashboard.
             self.navigation.checkout = Some(Box::new(checkout));
-        } else if self.navigation.switch.is_none() {
-            self.navigation.switch = Some(Box::new(ForegroundSwitch {
-                source,
-                event,
-                initial_release: None,
-                queued_release: None,
-            }));
-        } else if let AppEvent::StartSide { user_message, .. } = event {
-            self.restore_side_user_message(user_message);
+        } else if let Some(pending) = self.navigation.switch.as_mut() {
+            // Merge-safety anchor: completion can dispatch a queued slash command while a
+            // side submission is waiting. Refuse the competing departure before it can
+            // replace the only widget able to restore that submission.
+            let inline = |event: &AppEvent| {
+                matches!(
+                    event,
+                    AppEvent::StartSide {
+                        user_message: Some(_),
+                        ..
+                    }
+                )
+            };
+            let mut refused = event;
+            if inline(&refused) && !inline(&pending.event) && pending.source == source {
+                std::mem::swap(&mut refused, &mut pending.event);
+            }
+            let kept_side = inline(&pending.event);
+            match refused {
+                AppEvent::StartSide { user_message, .. } => {
+                    self.restore_side_user_message(user_message)
+                }
+                AppEvent::ForkCurrentSession { .. } => self.chat_widget.fork_in_progress = false,
+                _ => {}
+            }
+            if kept_side {
+                self.chat_widget.add_error_message(
+                    "Another conversation change was skipped to keep the side message on its original conversation.".into(),
+                );
+            }
+        } else {
+            if matches!(event, AppEvent::ForkCurrentSession { .. }) {
+                self.chat_widget.fork_in_progress = true;
+            }
+            self.navigation.switch = Some(Box::new(ForegroundSwitch { source, event }));
         }
         None
     }
@@ -306,18 +336,10 @@ impl App {
                 .take()
                 .expect("pending foreground switch");
             if same_source && !self.reconnect.offline {
-                // Recheck only the held triggers after this action. A cancelled departure still
-                // has its original widget; a new destination cannot consume the old release.
-                for (kind, origin) in [
-                    (PickerInputKind::Initial, pending.initial_release),
-                    (PickerInputKind::Queued, pending.queued_release),
-                ] {
-                    if let Some(origin) = origin {
-                        self.app_event_tx
-                            .send(AppEvent::ReleasePickerInput { origin, kind });
-                    }
-                }
                 return Some(pending.event);
+            }
+            if same_source && matches!(pending.event, AppEvent::ForkCurrentSession { .. }) {
+                self.chat_widget.fork_in_progress = false;
             }
             if same_source && let AppEvent::StartSide { user_message, .. } = pending.event {
                 self.restore_side_user_message(user_message);
@@ -326,10 +348,33 @@ impl App {
         if !self.reconnect.offline && self.foreground_busy(events) {
             return None;
         }
-        self.navigation
-            .checkout
-            .take()
-            .map(|checkout| AppEvent::AgentsOverviewWorktreeCreated(Ok(*checkout)))
+        if let Some(checkout) = self.navigation.checkout.take() {
+            return Some(AppEvent::AgentsOverviewWorktreeCreated(Ok(*checkout)));
+        }
+        if self.navigation.pending.is_none() {
+            self.reissue_picker_releases();
+        }
+        None
+    }
+
+    // A trigger carries no draft. After the entire departure (including a pending
+    // checkout or picker) settles, the original dispatcher revalidates its owner.
+    fn reissue_picker_releases(&mut self) {
+        for (kind, origin) in [
+            (
+                PickerInputKind::Initial,
+                self.navigation.initial_release.take(),
+            ),
+            (
+                PickerInputKind::Queued,
+                self.navigation.queued_release.take(),
+            ),
+        ] {
+            if let Some(origin) = origin {
+                self.app_event_tx
+                    .send(AppEvent::ReleasePickerInput { origin, kind });
+            }
+        }
     }
 
     // Embedded input can run ahead of foreground actions that still belong to this widget.
@@ -344,6 +389,9 @@ impl App {
             || !self.active_keymap_contexts().allows_view_navigation()
         {
             self.navigation.pending = None;
+            if !self.navigation.switch_pending() {
+                self.reissue_picker_releases();
+            }
             return None;
         }
         if self.foreground_busy(events) {

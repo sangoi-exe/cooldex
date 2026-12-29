@@ -9,6 +9,47 @@ use super::*;
 use crate::bottom_pane::prompt_args::parse_slash_name;
 use crate::bottom_pane::slash_commands::find_slash_command;
 
+impl ThreadInputState {
+    // Merge-safety anchor: a confirmed release can be waiting behind /new when
+    // the last receiver disappears. Keep those occurrences, not the old draft
+    // or an unrelated queue. Uncertain deliveries still block automatic sends.
+    pub(crate) fn into_held_picker_input(mut self) -> Option<Self> {
+        let release = self.picker_input_release.as_mut()?;
+        release.rejected = release.rejected.min(self.rejected_steers_queue.len());
+        if !release.initial {
+            self.initial_user_message = None;
+        }
+        if self.initial_user_message.is_none()
+            && release.rejected == 0
+            && !self
+                .queued_user_messages
+                .iter()
+                .any(|message| message.picker_held)
+        {
+            return None;
+        }
+        self.composer = None;
+        self.startup_submission = None;
+        self.pending_steers.clear();
+        self.retry_steer_ids.clear();
+        self.rejected_steers_queue.truncate(release.rejected);
+        self.rejected_steer_sources.truncate(release.rejected);
+        self.rejected_steer_history_records
+            .truncate(release.rejected);
+        let mut retained = 0;
+        self.queued_user_messages.retain(|message| {
+            if message.picker_held || matches!(message.delivery, MessageDelivery::Unconfirmed(_)) {
+                retained += 1;
+                true
+            } else {
+                self.queued_user_message_history_records.remove(retained);
+                false
+            }
+        });
+        Some(self)
+    }
+}
+
 impl ChatWidget {
     pub(crate) fn picker_input_uses_app_events(&self) -> bool {
         matches!(self.codex_op_target, CodexOpTarget::AppEvent)
@@ -98,7 +139,7 @@ impl ChatWidget {
             }
     }
 
-    pub(super) fn request_picker_input_release(&mut self, kind: PickerInputKind) -> bool {
+    pub(crate) fn request_picker_input_release(&mut self, kind: PickerInputKind) -> bool {
         let held_queue_turn = self.next_picker_held_queue_turn();
         let Some(release) = self.input_queue.picker_input_release.as_mut() else {
             return false;

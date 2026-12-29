@@ -94,6 +94,8 @@ enum PickerSelection {
     LeaveBeforeRelease,
     ConfirmOffscreen,
     StayOnOrigin,
+    FreshInCurrentCheckout,
+    CancelPendingCheckout,
 }
 
 // Merge-safety anchor: a selection ahead of picker release must not dispatch a held edit before departure.
@@ -126,6 +128,14 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         .await?;
     let started = server.start_thread(&origin_config).await?;
     let thread_id = started.session.thread_id;
+    if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+        let saved_item = serde_json::from_str(
+            r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved picker history"}]}"#,
+        )?;
+        server
+            .thread_inject_items(thread_id, vec![saved_item])
+            .await?;
+    }
     let other_started = server.start_thread(&other_config).await?;
     let other = other_started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -197,12 +207,47 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         );
         assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     }
-    let destination = match selection {
-        PickerSelection::StayOnOrigin => thread_id,
-        PickerSelection::LeaveBeforeRelease | PickerSelection::ConfirmOffscreen => other,
+    let departure = match selection {
+        PickerSelection::FreshInCurrentCheckout => {
+            assert!(!app.agents_overview.blank_sessions.contains_key(&thread_id));
+            app.chat_widget
+                .restore_user_message_to_composer("unrelated draft".into());
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "unrelated draft"
+            );
+            AppEvent::NewSessionInCurrentWorktree { name: None }
+        }
+        PickerSelection::CancelPendingCheckout => {
+            app.pending_managed_worktree_creation = true;
+            // Exercise completion admission but cancel before claiming any real checkout.
+            AppEvent::AgentsOverviewWorktreeCreated(Ok(crate::app::PendingWorktree {
+                manager: codex_worktree::WorktreeManager::new(
+                    codex_worktree::WorktreeSettings::for_cli(
+                        &app.config.codex_home,
+                        /*desktop*/ None,
+                    )
+                    .expect("test worktree settings"),
+                ),
+                checkout: None,
+            }))
+        }
+        PickerSelection::StayOnOrigin => AppEvent::SelectAgentThread(thread_id),
+        PickerSelection::LeaveBeforeRelease | PickerSelection::ConfirmOffscreen => {
+            AppEvent::SelectAgentThread(other)
+        }
     };
-    app.app_event_tx
-        .send(AppEvent::SelectAgentThread(destination));
+    if matches!(selection, PickerSelection::CancelPendingCheckout) {
+        app.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+            history_cell::new_info_event("dashboard update".into(), /*hint*/ None),
+        )));
+        assert!(
+            app.admit_foreground_switch(server.backend_id(), departure, &events)
+                .is_none()
+        );
+    } else {
+        app.app_event_tx.send(departure);
+    }
     if matches!(selection, PickerSelection::ConfirmOffscreen) {
         drive_picker_events(
             &mut app,
@@ -231,7 +276,7 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
     )
     .await?;
     assert!(app.pending_model_default_selection.is_none());
-    let deferred_release = drive_picker_events(
+    let (deferred_release, posted_turns) = drive_picker_events(
         &mut app,
         &mut events,
         &mut tui,
@@ -247,16 +292,34 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
             "selection must precede the confirmed release"
         );
     }
+    let destination = match selection {
+        PickerSelection::FreshInCurrentCheckout => {
+            let fresh = app.active_thread_id.expect("fresh thread attached");
+            assert_ne!(fresh, thread_id);
+            assert_ne!(fresh, other);
+            assert!(!app.thread_event_channels.contains_key(&thread_id));
+            assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+            fresh
+        }
+        PickerSelection::CancelPendingCheckout | PickerSelection::StayOnOrigin => thread_id,
+        PickerSelection::LeaveBeforeRelease | PickerSelection::ConfirmOffscreen => other,
+    };
     assert_eq!(app.active_thread_id, Some(destination));
     if destination != thread_id {
+        assert_eq!(posted_turns, 0);
         assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
         assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
         assert!(app.transcript_cells.iter().all(|cell| {
             !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(queued_text)
         }));
 
-        app.app_event_tx
-            .send(AppEvent::SelectAgentThread(thread_id));
+        app.app_event_tx.send(
+            if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+                AppEvent::SelectAgentsOverviewThread { thread_id }
+            } else {
+                AppEvent::SelectAgentThread(thread_id)
+            },
+        );
         drive_picker_events(
             &mut app,
             &mut events,
@@ -269,6 +332,9 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
         .await?;
     }
     assert_eq!(app.active_thread_id, Some(thread_id));
+    if matches!(selection, PickerSelection::FreshInCurrentCheckout) {
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+    }
     assert!(
         exercised_other_backend,
         "the actual origin release was checked against the other backend"
@@ -320,9 +386,10 @@ async fn drive_picker_events(
     other_backend: &mut AppServerSession,
     origin_thread: ThreadId,
     exercised_other_backend: &mut bool,
-) -> Result<bool> {
+) -> Result<(bool, usize)> {
     let mut handled = 0;
     let mut deferred_release = false;
+    let mut posted_turns = 0;
     loop {
         handled += 1;
         assert!(handled < 256, "picker event queue did not settle");
@@ -352,6 +419,10 @@ async fn drive_picker_events(
             && app.active_thread_id == Some(origin_thread)
             && !*exercised_other_backend
         {
+            assert!(
+                !app.pending_managed_worktree_creation,
+                "checkout must settle before release"
+            );
             Box::pin(app.handle_event(
                 tui,
                 other_backend,
@@ -363,9 +434,31 @@ async fn drive_picker_events(
             .await?;
             *exercised_other_backend = true;
         }
+        if matches!(event, AppEvent::AgentsOverviewWorktreeCreated(Ok(_))) {
+            assert!(
+                deferred_release,
+                "checkout must yield after parking the matching release"
+            );
+            assert!(!*exercised_other_backend);
+            assert_eq!(posted_turns, 0);
+        }
+        if matches!(event, AppEvent::CodexOp(AppCommand::UserTurn { .. })) {
+            posted_turns += 1;
+        }
         Box::pin(app.handle_event(tui, server, event)).await?;
     }
-    Ok(deferred_release)
+    Ok((deferred_release, posted_turns))
+}
+
+#[tokio::test]
+async fn current_checkout_preserves_only_picker_input_until_nonblank_origin_returns() -> Result<()>
+{
+    picker_release_stays_with_origin(PickerSelection::FreshInCurrentCheckout).await
+}
+
+#[tokio::test]
+async fn canceled_dashboard_checkout_precedes_confirmed_picker_release() -> Result<()> {
+    picker_release_stays_with_origin(PickerSelection::CancelPendingCheckout).await
 }
 
 #[tokio::test]

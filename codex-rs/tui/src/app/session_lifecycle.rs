@@ -879,13 +879,16 @@ impl App {
                 continue;
             }
             let mut store = channel.store.lock().await;
-            if let Some(input) = &mut store.input_state {
+            if let Some(mut input) = store.input_state.take() {
                 let drafts = input
                     .questions
                     .take()
                     .and_then(crate::bottom_pane::QuestionState::into_drafts);
                 if let Some(saved) = self.agents_overview.input_states.get_mut(id) {
                     saved.questions = drafts;
+                } else if let Some(mut held) = input.into_held_picker_input() {
+                    held.questions = drafts;
+                    self.agents_overview.input_states.insert(*id, held);
                 } else if let Some(drafts) = drafts {
                     self.agents_overview.detached_answers.insert(*id, drafts);
                 }
@@ -1504,8 +1507,22 @@ impl App {
             Ok(prepared) => prepared,
             Err(control) => return Ok(control),
         };
-        self.activate_prepared_session(tui, app_server, prepared)
-            .await
+        // Merge-safety anchor: named resumes and picker returns must both take the
+        // destination's parked input, but only after a successful replacement.
+        let thread_id = target_session.thread_id;
+        let switching = self.current_displayed_thread_id() != Some(thread_id);
+        let control = self
+            .activate_prepared_session(tui, app_server, prepared)
+            .await?;
+        if switching
+            && matches!(control, AppRunControl::Continue)
+            && self.current_displayed_thread_id() == Some(thread_id)
+            && let Some(mut input) = self.agents_overview.input_states.remove(&thread_id)
+        {
+            input.provider_error = None;
+            self.restore_session_draft(thread_id, input, None).await;
+        }
+        Ok(control)
     }
 
     pub(super) async fn activate_prepared_session(

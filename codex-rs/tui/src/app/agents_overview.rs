@@ -995,6 +995,13 @@ impl App {
                 .set_queue_autosend_suppressed(/*suppressed*/ true);
         }
         if writable && !preserve_in_flight_turn && !self.navigation.intermediate_parent(thread_id) {
+            // An initial prompt restored after primary replay missed its first release opportunity.
+            if !self.chat_widget.fork_in_progress
+                && !self.model_selection_pending_for_thread(Some(thread_id))
+            {
+                self.chat_widget
+                    .request_picker_input_release(crate::chatwidget::PickerInputKind::Initial);
+            }
             self.chat_widget.maybe_send_next_queued_input();
         }
     }
