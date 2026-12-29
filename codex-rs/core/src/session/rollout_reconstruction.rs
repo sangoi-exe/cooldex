@@ -280,13 +280,35 @@ pub(crate) struct ForkRecovery {
     pub(crate) rollback_projected: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ForkProjection {
+    pub(crate) recovery: Option<ForkRecovery>,
+    pub(crate) legacy_debt: Option<LegacyDebt>,
+}
+
+pub(crate) struct LegacyDebt(Option<TurnAttribution>);
+
+impl LegacyDebt {
+    // Merge-safety anchor: losing a counting message can transfer a residual debit
+    // to another turn, even when there is no physical recovery checkpoint.
+    pub(crate) fn validate(
+        self,
+        child: &[RolloutItem],
+    ) -> Result<(), crate::state::PostCompactRecoveryFailureClass> {
+        if ContextManager::surviving_replay(child, None).turn_attribution != self.0 {
+            return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// Identify the original application records, not just their IDs: a rollback can discard one occurrence.
 pub(crate) fn fork_recovery(
     items: &mut [RolloutItem],
     keep: impl Fn(&RolloutItem, &ResponseItem) -> bool,
     sanitize_developer: impl Fn(&mut ResponseItemEnvelope) -> bool,
     discarded: &mut HashSet<usize>,
-) -> Result<Option<ForkRecovery>, crate::state::PostCompactRecoveryFailureClass> {
+) -> Result<ForkProjection, crate::state::PostCompactRecoveryFailureClass> {
     let last_rollback = items.iter().rposition(|item| {
         matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) if rollback.num_turns > 0)
     });
@@ -296,7 +318,7 @@ pub(crate) fn fork_recovery(
                 || matches!(item, RolloutItem::PostCompactRecoveryApplied(_))
         })
     {
-        return Ok(None);
+        return Ok(ForkProjection::default());
     }
     let mut trace =
         last_rollback.map(|index| ForkRollbacks::new(&keep, &sanitize_developer, index));
@@ -318,6 +340,7 @@ pub(crate) fn fork_recovery(
     if let Some(failure) = reconstruct_post_compact_recovery(replay).blocked_failure() {
         return Err(failure);
     }
+    let mut legacy_debt = None;
     if let Some(mut trace) = trace {
         ContextManager::new().replay_model_history(
             items,
@@ -327,13 +350,19 @@ pub(crate) fn fork_recovery(
         );
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
         if trace.affected {
+            if trace.retains_legacy_debt() {
+                legacy_debt = Some(LegacyDebt(surviving.turn_attribution));
+            }
             *discarded = trace.project(items, source.as_ref())?;
             if let Some(source) = &mut source {
                 source.rollback_projected = true;
             }
         }
     }
-    Ok(source)
+    Ok(ForkProjection {
+        recovery: source,
+        legacy_debt,
+    })
 }
 
 impl ContextManager {

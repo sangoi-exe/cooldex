@@ -13,6 +13,7 @@ enum Origin {
 struct Occurrence {
     origin: Origin,
     boundary: bool,
+    lost_call: bool,
 }
 
 struct DiscardedSegment {
@@ -122,7 +123,11 @@ impl<'a> ForkRollbacks<'a> {
                 self.boundary(index, record, &entry.item);
             }
             self.positions.push(self.occurrences.len());
-            self.occurrences.push(Occurrence { origin, boundary });
+            self.occurrences.push(Occurrence {
+                origin,
+                boundary,
+                lost_call: false,
+            });
         }
     }
 
@@ -138,6 +143,19 @@ impl<'a> ForkRollbacks<'a> {
         }
         let before = self.positions.clone();
         let trim = history.drop_last_n_user_turns_with_indices(count, Some(&mut self.positions));
+        // Merge-safety anchor: pair across the checkpoint and raw suffix at each cut.
+        // A later rollback or legacy rebuild can still remove a dependent output.
+        if let Some(prefix) = trim.as_ref().and_then(|trim| trim.prefix_with_exclusions()) {
+            let removed = |index: usize| self.positions.binary_search(&before[index]).is_err();
+            for output in crate::tool_batch::orphaned_results(prefix, removed) {
+                let occurrence = &mut self.occurrences[before[output]];
+                if let Origin::Record(index) | Origin::Slot(index, _) = occurrence.origin
+                    && (self.keep)(&items[index], &prefix[output].item)
+                {
+                    occurrence.lost_call = true;
+                }
+            }
+        }
         if !self.affected
             && let Some(trim) = trim
         {
@@ -219,11 +237,22 @@ impl<'a> ForkRollbacks<'a> {
         }
     }
 
+    pub(super) fn retains_legacy_debt(&self) -> bool {
+        !self.residual.is_empty()
+    }
+
     pub(super) fn project(
         mut self,
         items: &mut [RolloutItem],
         source: Option<&ForkRecovery>,
     ) -> Result<HashSet<usize>, PostCompactRecoveryFailureClass> {
+        if self
+            .positions
+            .iter()
+            .any(|&position| self.occurrences[position].lost_call)
+        {
+            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+        }
         for (index, item) in items.iter_mut().enumerate() {
             match item {
                 RolloutItem::ResponseItem(entry) => {
@@ -239,12 +268,8 @@ impl<'a> ForkRollbacks<'a> {
                     let active = source.is_some_and(|source| source.checkpoint_index == index);
                     let active_marker = active && record.post_compact_recovery.is_some();
                     let removed = |slot| self.dropped_slots.contains(&(index, slot));
-                    if active && !self.dropped_slots.is_empty() {
-                        let lost_terminal =
-                            active_marker && history.len().checked_sub(1).is_some_and(removed);
-                        if lost_terminal || crate::tool_batch::orphans_result(history, removed) {
-                            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
-                        }
+                    if active_marker && history.len().checked_sub(1).is_some_and(removed) {
+                        return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
                     }
                     let mut next_slot = 0;
                     let mut edited = false;

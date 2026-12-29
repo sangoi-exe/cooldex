@@ -107,6 +107,11 @@ pub(crate) struct RollbackTrim {
 }
 
 impl RollbackTrim {
+    pub(crate) fn prefix_with_exclusions(&self) -> Option<&[ResponseItemEnvelope]> {
+        self.excluded_prefix
+            .then(|| &self.snapshot[..self.trimmed_cut])
+    }
+
     pub(crate) fn changes_for_child<'a>(
         &'a self,
         visible: impl Fn(usize, &'a ResponseItemEnvelope) -> Option<Cow<'a, ResponseItem>>,

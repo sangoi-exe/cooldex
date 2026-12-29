@@ -521,7 +521,7 @@ pub(super) async fn prepare_forked_history(
     };
     // Merge-safety anchor: compare trim adjacency using the same developer sanitizer as the child, before appending its synthetic interruption.
     let mut discarded = HashSet::new();
-    let source_recovery = fork_recovery(
+    let projection = fork_recovery(
         &mut forked_rollout_items,
         |record, message| keep_record(record) && keep_message(message),
         &retain_forked_item,
@@ -540,7 +540,7 @@ pub(super) async fn prepare_forked_history(
     }
     filter_forked_replacements(
         &mut forked_rollout_items,
-        source_recovery,
+        projection.recovery,
         &discarded,
         &retain_forked_item,
     )?;
@@ -608,6 +608,10 @@ pub(super) async fn prepare_forked_history(
     });
     if !preserve_context_baselines {
         drop_unowned_recovery_applications(&mut forked_rollout_items);
+    }
+    if let Some(debt) = projection.legacy_debt {
+        debt.validate(&forked_rollout_items)
+            .map_err(invalid_fork_recovery)?;
     }
     Ok(PreparedForkedHistory {
         initial_history: InitialHistory::Forked(forked_rollout_items),

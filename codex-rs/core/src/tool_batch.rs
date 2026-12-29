@@ -263,12 +263,14 @@ fn result_occurrences(items: &[ResponseItemEnvelope]) -> impl Iterator<Item = Re
     })
 }
 
-/// Test original occurrences before removal can rematch an output to an earlier call.
-pub(crate) fn orphans_result(
+/// Identify original dependents before removal can rematch an output to another call.
+pub(crate) fn orphaned_results(
     items: &[ResponseItemEnvelope],
     removed: impl Fn(usize) -> bool,
-) -> bool {
-    result_occurrences(items).any(|pair| removed(pair.call) && !removed(pair.output))
+) -> impl Iterator<Item = usize> {
+    result_occurrences(items)
+        .filter(move |pair| removed(pair.call) && !removed(pair.output))
+        .map(|pair| pair.output)
 }
 
 fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {

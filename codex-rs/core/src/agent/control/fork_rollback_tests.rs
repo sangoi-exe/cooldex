@@ -3,6 +3,16 @@
 use super::*;
 use pretty_assertions::assert_eq;
 
+fn ordered(item: ResponseItem, order: u64) -> codex_history::ResponseItemEnvelope {
+    codex_history::ResponseItemEnvelope {
+        item,
+        metadata: Some(codex_history::CodexHarnessMetadata {
+            user_input_order: Some(order),
+            ..Default::default()
+        }),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum LiveRollback {
     Commentary,
@@ -21,13 +31,6 @@ enum LiveRollback {
 #[tokio::test]
 async fn fork_preserves_live_rollback_dependencies(case: LiveRollback) {
     use LiveRollback::*;
-    let ordered = |item, order| codex_history::ResponseItemEnvelope {
-        item,
-        metadata: Some(codex_history::CodexHarnessMetadata {
-            user_input_order: Some(order),
-            ..Default::default()
-        }),
-    };
     let has_call = matches!(case, ExcludedCall | RetainedCall);
     let terminal = ResponseItemId::new(if has_call { "output" } else { "msg" });
     let question = ResponseItemId::new("call");
@@ -204,6 +207,211 @@ async fn fork_preserves_live_rollback_dependencies(case: LiveRollback) {
     fork.finish().await;
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SuffixPair {
+    Raw,
+    Crossing,
+    Earlier,
+    Filtered,
+    DiscardedThenReused,
+    ReusedAfterCut,
+}
+
+#[test_case::test_case(SuffixPair::Raw; "raw output loses original call")]
+#[test_case::test_case(SuffixPair::Crossing; "suffix output loses checkpoint call")]
+#[test_case::test_case(SuffixPair::Earlier; "earlier raw pair survives")]
+#[test_case::test_case(SuffixPair::Filtered; "ordinary fork filters both raw entries")]
+#[test_case::test_case(SuffixPair::DiscardedThenReused; "later cut removes orphan before id reuse")]
+#[test_case::test_case(SuffixPair::ReusedAfterCut; "second cut removes reused call")]
+#[tokio::test]
+async fn fork_checks_original_suffix_pair(case: SuffixPair) {
+    use SuffixPair::*;
+    let output = |text: &str| ResponseItem::FunctionCallOutput {
+        id: Some(ResponseItemId::new("output")),
+        call_id: Some("reused".into()),
+        name: Some("spawn_agent".into()),
+        namespace: None,
+        output: FunctionCallOutputPayload::from_text(text.into()),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut checkpoint: CompactedItem = serde_json::from_value(serde_json::json!({
+        "message": "base",
+        "window_number": 1,
+        "window_id": uuid::Uuid::now_v7().to_string(),
+    }))
+    .unwrap();
+    let mut replacement = vec![ordered(user_message("first"), 0)];
+    let mut suffix: Vec<codex_history::ResponseItemEnvelope> = Vec::new();
+    if matches!(case, Crossing | Earlier) {
+        suffix.push(spawn_agent_call("reused").into());
+        suffix.push(output("closed").into());
+    }
+    let (call_order, queued_order) = match case {
+        Earlier => (1, 2),
+        ReusedAfterCut => (4, 3),
+        _ => (2, 1),
+    };
+    suffix.push(ordered(spawn_agent_call("reused"), call_order));
+    if case == Crossing {
+        replacement.append(&mut suffix);
+    }
+    checkpoint.replacement_history = Some(replacement);
+    let mut records = vec![RolloutItem::Compacted(Box::new(checkpoint))];
+    if case == ReusedAfterCut {
+        records.extend([
+            RolloutItem::ResponseItem(ordered(spawn_agent_call("reused"), 2)),
+            RolloutItem::ResponseItem(ordered(user_message("previous queue"), 1)),
+            fork_rollback(1),
+        ]);
+    }
+    records.extend(suffix.into_iter().map(RolloutItem::ResponseItem));
+    records.extend([
+        rollout_response_item(output("second")),
+        RolloutItem::ResponseItem(ordered(user_message("queued"), queued_order)),
+        fork_rollback(1),
+    ]);
+    if case == DiscardedThenReused {
+        records.extend([
+            fork_rollback(1),
+            rollout_response_item(user_message("fresh")),
+            rollout_response_item(spawn_agent_call("reused")),
+            rollout_response_item(output("fresh")),
+        ]);
+    }
+    records.push(rollout_response_item(user_message("later")));
+    let fork = RollbackFork::new(records).await;
+    let mut config = fork.harness.config.clone();
+    config.multi_agent_v2.preserve_fork_prefix = case != Filtered;
+    let prepared = fork.prepare(&config).await;
+    if matches!(case, Raw | Crossing | ReusedAfterCut) {
+        let error = prepared.expect_err("accepted an output without its original call");
+        assert!(error.to_string().contains("boundary_mismatch"), "{error}");
+    } else {
+        let history = prepared.expect("no surviving orphan");
+        let pair_items = history
+            .get_rollout_items()
+            .iter()
+            .filter_map(|item| match item {
+                RolloutItem::ResponseItem(entry) => match &entry.item {
+                    ResponseItem::FunctionCall { call_id, .. } if call_id == "reused" => {
+                        Some("call")
+                    }
+                    ResponseItem::FunctionCallOutput {
+                        call_id: Some(id),
+                        output,
+                        ..
+                    } if id == "reused" => output.text_content(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let expected: &[&str] = match case {
+            Earlier => &["call", "closed", "call", "second"],
+            Filtered => &[],
+            DiscardedThenReused => &["call", "fresh"],
+            _ => unreachable!(),
+        };
+        assert_eq!(pair_items, expected);
+    }
+    fork.finish().await;
+}
+
+fn attributed_turn(id: &str) -> (RolloutItem, RolloutItem) {
+    let root = format!("root-{id}");
+    (
+        RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: Some(codex_history::TurnAttribution {
+                turn_id: id.into(),
+                turn_trigger: Some("automation".into()),
+                parent_turn_id: None,
+                initiating_agent_path: None,
+                root_turn_id: Some(root.clone()),
+            }),
+            root_turn_id: Some(root.clone()),
+            ..fork_turn_start(id)
+        })),
+        RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: id.into(),
+            root_turn_id: Some(root),
+            started_at: None,
+            last_agent_message: None,
+            error: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })),
+    )
+}
+
+#[test_case::test_case(false; "mail only debtor cannot transfer debt")]
+#[test_case::test_case(true; "mixed debtor retains a counting user")]
+#[tokio::test]
+async fn fork_checks_sanitized_legacy_debtor(mixed: bool) {
+    let mut records = Vec::new();
+    for id in ["z", "a", "b", "t"] {
+        if id == "t" {
+            let legacy = serde_json::from_value(serde_json::json!({
+                "message": format!("{}\nlegacy summary", crate::compact::SUMMARY_PREFIX),
+            }))
+            .unwrap();
+            records.push(RolloutItem::Compacted(Box::new(legacy)));
+        }
+        let (start, complete) = attributed_turn(id);
+        records.push(start);
+        if matches!(id, "z" | "a") || (id == "b" && mixed) {
+            records.push(rollout_response_item(user_message(id)));
+        }
+        if matches!(id, "b" | "t") {
+            let mail = InterAgentCommunication::new(
+                AgentPath::root().join("worker").unwrap(),
+                AgentPath::root(),
+                Vec::new(),
+                format!("private mail {id}"),
+                /*trigger_turn*/ true,
+            );
+            records.extend([
+                RolloutItem::InterAgentCommunicationMetadata { trigger_turn: true },
+                rollout_response_item(mail.to_model_input_item()),
+            ]);
+        }
+        records.push(complete);
+    }
+    records.push(fork_rollback(2));
+    let fork = RollbackFork::new(records).await;
+    let mut config = fork.harness.config.clone();
+    config.features.disable(Feature::TokenBudget).unwrap();
+    config.token_budget = None;
+    config.prepare_token_budget_for_startup().unwrap();
+    let prepared = fork.prepare(&config).await;
+    if mixed {
+        let history = prepared.expect("debtor retains its user");
+        assert!(!history.get_rollout_items().iter().any(|item| matches!(
+            item,
+            RolloutItem::InterAgentCommunicationMetadata { .. }
+                | RolloutItem::ResponseItem(codex_history::ResponseItemEnvelope {
+                    item: ResponseItem::AgentMessage { .. },
+                    ..
+                })
+        )));
+        let child = fork.start(config, history).await;
+        assert_eq!(
+            child
+                .session
+                .recovered_turn_start_options("a")
+                .await
+                .root_turn_id
+                .as_deref(),
+            Some("root-a")
+        );
+        child.shutdown_and_wait().await.unwrap();
+    } else {
+        let error = prepared.expect_err("accepted a residual debit transferred from b to a");
+        assert!(error.to_string().contains("boundary_mismatch"), "{error}");
+    }
+    fork.finish().await;
+}
+
 // Legacy rebuilds need the complete user preimage. A skipped non-counting turn cannot spend the residual rollback.
 #[test_case::test_case(&[3]; "combined cut")]
 #[test_case::test_case(&[2, 1]; "split cuts")]
@@ -218,20 +426,8 @@ async fn fork_legacy_rollback_restores_counted_turn_attribution(cuts: &[u32]) {
             .unwrap();
             records.push(RolloutItem::Compacted(Box::new(legacy)));
         }
-        let root = format!("root-{id}");
-        records.push(RolloutItem::EventMsg(EventMsg::TurnStarted(
-            TurnStartedEvent {
-                turn_attribution: Some(codex_history::TurnAttribution {
-                    turn_id: id.into(),
-                    turn_trigger: Some("automation".into()),
-                    parent_turn_id: None,
-                    initiating_agent_path: None,
-                    root_turn_id: Some(root.clone()),
-                }),
-                root_turn_id: Some(root.clone()),
-                ..fork_turn_start(id)
-            },
-        )));
+        let (start, complete) = attributed_turn(id);
+        records.push(start);
         records.push(rollout_response_item(if id == "nc" {
             assistant_message("non-counting answer", Some(MessagePhase::FinalAnswer))
         } else {
@@ -248,18 +444,7 @@ async fn fork_legacy_rollback_restores_counted_turn_attribution(cuts: &[u32]) {
                 ),
             ));
         }
-        records.push(RolloutItem::EventMsg(EventMsg::TurnComplete(
-            TurnCompleteEvent {
-                turn_id: id.into(),
-                root_turn_id: Some(root),
-                started_at: None,
-                last_agent_message: None,
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            },
-        )));
+        records.push(complete);
     }
     records.extend(cuts.iter().copied().map(fork_rollback));
     let fork = RollbackFork::new(records).await;
