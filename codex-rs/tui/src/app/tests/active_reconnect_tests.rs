@@ -11,6 +11,199 @@ use tokio::net::TcpListener;
 
 use super::disconnect::serve_reconnect_requests;
 
+// Merge-safety anchor: a bounded reconnect page is not proof that the displayed turn finished.
+#[derive(Clone, Copy)]
+enum ReconnectEvidence {
+    Empty,
+    OlderCompletion,
+    IncomingCompletion,
+    OutgoingCompletion,
+    OutgoingStart,
+    OutgoingStartCompleted,
+    NewOwner,
+}
+
+#[tokio::test]
+async fn displayed_reconnect_releases_tab_queue_only_after_owner_completion() -> Result<()> {
+    for (evidence, owner) in [
+        (ReconnectEvidence::Empty, Some("A")),
+        (ReconnectEvidence::OlderCompletion, Some("A")),
+        (ReconnectEvidence::IncomingCompletion, None),
+        (ReconnectEvidence::OutgoingCompletion, None),
+        (ReconnectEvidence::OutgoingStart, Some("C")),
+        (ReconnectEvidence::OutgoingStartCompleted, None),
+        (ReconnectEvidence::NewOwner, Some("C")),
+    ] {
+        let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let id = ThreadId::new();
+        let cwd = app.config.cwd.clone();
+        app.config.model = Some("gpt-test".into());
+        app.primary_thread_id = Some(id);
+        let cached = test_thread_session(id, cwd.to_path_buf());
+        app.ensure_thread_channel(id)
+            .store
+            .lock()
+            .await
+            .set_session(cached.clone(), Vec::new());
+        app.activate_thread_channel(id).await;
+        app.chat_widget.handle_thread_session(cached);
+        app.enqueue_thread_notification(id, turn_started_notification(id, "A"))
+            .await?;
+        app.drain_active_thread_events(&mut tui).await?;
+        app.chat_widget.apply_external_edit("queued Q".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        let input = app.chat_widget.capture_thread_input_state().unwrap();
+        assert_eq!(input.running_input_owner(), Some("A"));
+        assert!(!input.has_unconfirmed_messages());
+        assert!(!input.has_manual_hold());
+        assert_eq!(app.chat_widget.queued_user_message_texts(), ["queued Q"]);
+        assert!(
+            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+        );
+
+        let turns = match evidence {
+            ReconnectEvidence::Empty => vec![],
+            ReconnectEvidence::OlderCompletion => {
+                vec![test_turn("B", TurnStatus::Completed, vec![])]
+            }
+            ReconnectEvidence::IncomingCompletion => {
+                vec![test_turn("A", TurnStatus::Completed, vec![])]
+            }
+            ReconnectEvidence::OutgoingCompletion => {
+                // The old receiver has not yet rendered the terminal recorded by its store.
+                app.enqueue_thread_notification(
+                    id,
+                    turn_completed_notification(id, "A", TurnStatus::Completed),
+                )
+                .await?;
+                assert_eq!(app.active_turn_id_for_thread(id).await, None);
+                assert!(app.chat_widget.is_agent_turn_running());
+                vec![]
+            }
+            ReconnectEvidence::OutgoingStart | ReconnectEvidence::OutgoingStartCompleted => {
+                app.enqueue_thread_notification(id, turn_started_notification(id, "C"))
+                    .await?;
+                assert_eq!(
+                    app.active_turn_id_for_thread(id).await.as_deref(),
+                    Some("C")
+                );
+                assert_eq!(app.chat_widget.last_turn_id(), Some("A"));
+                if matches!(evidence, ReconnectEvidence::OutgoingStartCompleted) {
+                    vec![test_turn("C", TurnStatus::Completed, vec![])]
+                } else {
+                    vec![]
+                }
+            }
+            ReconnectEvidence::NewOwner => vec![test_turn("C", TurnStatus::InProgress, vec![])],
+        };
+        let status = if matches!(evidence, ReconnectEvidence::NewOwner) {
+            json!({"type": "active", "activeFlags": []})
+        } else {
+            json!({"type": "idle"})
+        };
+        let window = codex_app_server_protocol::ThreadHistoryWindow::default();
+        let server_window = serde_json::to_value(&window)?;
+        let thread = json!({
+            "id": id, "sessionId": id, "preview": "reconnect", "ephemeral": false, "historyMode": "paginated",
+            "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
+            "status": status, "cwd": cwd, "cliVersion": "0.0.0", "source": "cli", "turns": turns
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        app.app_server_target = AppServerTarget::Remote {
+            endpoint: crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?,
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let socket = tokio_tungstenite::accept_async(stream).await?;
+            serve_reconnect_requests(socket, |request| {
+                let response = match request.method.as_str() {
+                    "thread/resume" => json!({"result": {
+                        "thread": thread, "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
+                        "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                        "historyWindow": server_window,
+                        "initialTurnsPage": {"data": turns, "nextCursor": null, "backwardsCursor": null}
+                    }}),
+                    "thread/read" => json!({"result": {"thread": thread}}),
+                    "thread/list" | "thread/loaded/list" => json!({"result": {"data": [], "nextCursor": null}}),
+                    "thread/goal/get" => json!({"result": {"goal": null}}),
+                    "turn/start" => {
+                        let params = request.params.as_ref().unwrap();
+                        assert_eq!(params["threadId"], id.to_string());
+                        assert_eq!(params["input"][0]["text"], "queued Q");
+                        json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}})
+                    }
+                    method => panic!("unexpected reconnect request: {method}"),
+                };
+                std::future::ready(Some(response))
+            })
+            .await
+        });
+        let mut session =
+            Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        session.set_history_pagination(HashMap::from([(
+            id,
+            crate::app_server_session::ThreadHistoryPagination::for_test(Some(window), None),
+        )]));
+        assert!(app.begin_reconnect());
+        let connected = Box::pin(reconnect(
+            session.backend_id(),
+            app.app_server_target.clone(),
+            app.config.clone(),
+            app.local_settings.clone(),
+            Some(id),
+            None,
+            session.thread_tool_transport(),
+            ReconnectPresentation::Conversation,
+            session.history_pagination_for_reconnect(),
+        ))
+        .await?;
+        Box::pin(app.finish_reconnect(&mut tui, &mut session, &mut events, connected, "2.0.0"))
+            .await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(id));
+        assert!(!app.thread_unavailable(id));
+        assert_eq!(app.active_turn_id_for_thread(id).await.as_deref(), owner);
+        if let Some(owner) = owner {
+            assert_eq!(app.chat_widget.last_turn_id(), Some(owner));
+            assert!(app.chat_widget.is_agent_turn_running());
+            assert!(app.chat_widget.is_task_running_for_test());
+            assert_eq!(app.chat_widget.queued_user_message_texts(), ["queued Q"]);
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(
+                    event,
+                    AppEvent::CodexOp(Op::UserTurn { .. })
+                        | AppEvent::SubmitThreadOp {
+                            op: Op::UserTurn { .. },
+                            ..
+                        }
+                        | AppEvent::ReleasePickerInput { .. }
+                ));
+                Box::pin(app.handle_event(&mut tui, &mut session, event)).await?;
+            }
+            app.enqueue_thread_notification(
+                id,
+                turn_completed_notification(id, owner, TurnStatus::Completed),
+            )
+            .await?;
+            app.drain_active_thread_events(&mut tui).await?;
+        }
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        while let Ok(event) = events.try_recv() {
+            Box::pin(app.handle_event(&mut tui, &mut session, event)).await?;
+        }
+        session.shutdown().await?;
+        let methods = server.await??;
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| *method == "turn/start")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn reconnect_restores_launch_reviewer_without_a_profile_override() -> Result<()> {
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
@@ -297,7 +490,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 !app.chat_widget
                     .capture_thread_input_state()
                     .unwrap()
-                    .recovered_queue
+                    .has_manual_hold()
             );
         }
         let stale_picker_refresh = app.agent_navigation.begin_picker_refresh(id).unwrap();

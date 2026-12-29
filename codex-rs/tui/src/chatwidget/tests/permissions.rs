@@ -131,7 +131,7 @@ async fn cancelled_permissions_command_does_not_apply_after_later_modal() {
     );
     chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
     assert_matches!(events.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
 
     chat.on_permission_profiles_loaded(request_id, Ok(Discovery::local(&chat.config)));
     chat.bottom_pane.show_selection_view(SelectionViewParams {
@@ -189,7 +189,7 @@ async fn permissions_command_preserves_full_access_confirmation() {
     assert_matches!(events.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
     assert!(chat.inline_permission_profile_selection_pending());
     assert!(chat.recover_inline_permission_profile_selection());
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
     assert!(events.try_recv().is_err());
 }
 
@@ -220,7 +220,7 @@ async fn permissions_command_rejects_disabled_profile() {
         lines_to_single_string(&cell.display_lines(/*width*/ 80))
     );
     assert_matches!(events.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
 }
 
 #[tokio::test]
@@ -258,7 +258,7 @@ async fn invalidating_inline_permission_discovery_recovers_queued_input() {
     chat.invalidate_permission_discovery();
 
     assert_matches!(events.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
     chat.on_permission_profiles_loaded(request_id, Ok(Discovery::local(&chat.config)));
     assert!(events.try_recv().is_err());
 }
@@ -717,7 +717,7 @@ async fn permissions_command_rejects_unavailable_auto_review_and_settles_input()
             .iter()
             .any(|event| matches!(event, AppEvent::SettingsSelectionClosed))
     );
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
 }
 
 #[tokio::test]
@@ -730,7 +730,7 @@ async fn invalid_permissions_arguments_settle_suppressed_input() {
 
     chat.select_permission_profile(":workspace --reviewer=bogus");
 
-    assert!(chat.input_queue.recovered_queue);
+    assert!(chat.input_queue.has_manual_hold());
     assert!(
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AppEvent::SettingsSelectionClosed))

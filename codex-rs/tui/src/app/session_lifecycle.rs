@@ -700,14 +700,14 @@ impl App {
             is_replay_only = true;
             attached_replay_only = true;
         }
-        // Merge-safety anchor: refresh can merge restored turns. Read recap progress and the live owner together from the activated channel after that merge.
+        // Refresh can merge restored turns; read recap progress after that merge.
         let Some(channel) = self.thread_event_channels.get(&thread_id) else {
             self.add_agents_overview_error(format!(
                 "Agent thread {thread_id} is no longer available."
             ));
             return Ok(());
         };
-        let (recap_progress, activated_owner) = {
+        let recap_progress = {
             let mut store = channel.store.lock().await;
             if let (Some(cached), Some(session)) =
                 (cached_session.as_ref(), snapshot.session.as_mut())
@@ -718,10 +718,7 @@ impl App {
                     self.primary_session_configured = Some(session.clone());
                 }
             }
-            (
-                store.recap_progress(),
-                store.active_turn_id().map(str::to_owned),
-            )
+            store.recap_progress()
         };
         snapshot.input_state = snapshot
             .input_state
@@ -746,13 +743,10 @@ impl App {
             app_server,
             thread_id,
             snapshot,
-            if is_replay_only {
-                None
-            } else {
-                activated_owner.as_deref()
-            },
+            is_replay_only,
             resume_queue,
-        )?;
+        )
+        .await?;
         if is_replay_only
             && self
                 .thread_event_channels
@@ -774,13 +768,13 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn render_thread_snapshot(
+    pub(super) async fn render_thread_snapshot(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &AppServerSession,
         thread_id: ThreadId,
         snapshot: ThreadEventSnapshot,
-        activated_owner: Option<&str>,
+        is_replay_only: bool,
         resume_restored_queue: bool,
     ) -> Result<()> {
         let init = self.chatwidget_init_for_forked_or_resumed_thread(
@@ -808,7 +802,11 @@ impl App {
         self.pending_thread_switch_resets += 1;
         self.app_event_tx
             .send(AppEvent::ResetTranscriptForThreadSwitch);
-        self.replay_activated_thread_snapshot(snapshot, activated_owner, resume_restored_queue);
+        let captured = self.replay_snapshot_contents(snapshot);
+        if !is_replay_only {
+            self.finalize_running_input_owner(thread_id, captured).await;
+        }
+        self.finish_snapshot_replay(resume_restored_queue);
         self.adopt_server_reviewer(/*explicit_reviewer*/ None);
         if let Some(explicit_reviewer) = self.selected_server_reviewer() {
             self.adopt_server_permissions(explicit_reviewer);

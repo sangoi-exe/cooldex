@@ -69,9 +69,12 @@ impl ChatWidget {
             // Navigation can continue an unresolved recovery while new steers are in flight.
             input.reconnect_pending |= input.has_unconfirmed_messages();
             // Pending operations without a user message have no receipt to reconcile.
-            input.recovered_queue |= input.user_turn_pending_start
+            if input.user_turn_pending_start
                 && input.pending_user_message_client_id.is_none()
-                && input.safety_buffering_prompt.is_none();
+                && input.safety_buffering_prompt.is_none()
+            {
+                input.hold_queued_input();
+            }
             // Only an exact submission ID confirms receipt; missing or legacy history
             // must never cause us to retry an already submitted message automatically.
             if input.user_turn_pending_start
@@ -89,7 +92,9 @@ impl ChatWidget {
                 input
                     .queued_user_message_history_records
                     .push_front(UserMessageHistoryRecord::UserMessageText);
-                input.recovered_queue |= !input.reconnect_pending;
+                if !input.reconnect_pending {
+                    input.hold_queued_input();
+                }
             }
             input.current_collaboration_mode = self.current_collaboration_mode.clone();
             // Keep the local selection for older servers. Replay reapplies a supplied mode.
@@ -104,7 +109,7 @@ impl ChatWidget {
                 },
             );
         }
-        if reconnect_pending || self.input_queue.has_unconfirmed_messages() {
+        if !confirmed_message_ids.is_empty() {
             self.reconcile_recovered_messages(confirmed_message_ids);
         }
         if reconnect_pending
@@ -167,7 +172,8 @@ impl ChatWidget {
                 .push_front(UserMessageHistoryRecord::UserMessageText);
         }
         self.input_queue.clear_pending_start();
-        self.input_queue.recovered_queue = true;
+        self.input_queue.hold_pending_input();
+        self.input_queue.suppress_queue_autosend = true;
         self.update_task_running_state();
         self.refresh_pending_input_preview();
     }
@@ -246,7 +252,6 @@ impl ChatWidget {
                     steer.user_message,
                     &steer.history_record,
                 ));
-                self.input_queue.recovered_queue &= !self.input_queue.pending_steers.is_empty();
             }
             self.bottom_pane.handle_restricted_key(
                 KeyEvent::new(KeyCode::Null, KeyModifiers::NONE),

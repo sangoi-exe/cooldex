@@ -657,14 +657,14 @@ async fn budget_limited_turn_restores_queued_input_without_submitting() {
 // Interrupting to submit pending steers shows the steer-specific notice.
 #[tokio::test]
 async fn interrupted_turn_pending_steers_message_snapshot() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.input_queue
         .pending_steers
         .push_back(pending_steer("steer 1"));
-    chat.input_queue.submit_pending_steers_after_interrupt = true;
-
     handle_turn_started(&mut chat, "turn-1");
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    next_interrupt_op(&mut op_rx);
 
     handle_turn_interrupted(&mut chat, "turn-1");
 

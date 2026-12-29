@@ -249,6 +249,7 @@ mod exec_flow;
 mod goal_menu;
 mod goal_validation;
 mod guardian;
+mod held_input;
 pub(crate) mod helpers;
 #[path = "tests/history_projection.rs"]
 mod history_projection;

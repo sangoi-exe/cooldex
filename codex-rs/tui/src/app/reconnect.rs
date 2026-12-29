@@ -382,7 +382,12 @@ impl App {
         if let Some(input) = input.as_mut() {
             input.reconnect_pending = true;
         }
-        self.store_active_thread_receiver().await;
+        // Merge-safety anchor: settle the actual reconnect copy against outgoing receipts and terminals before replacing the channel.
+        if let Some(id) = self.active_thread_id
+            && self.thread_event_channels.contains_key(&id)
+        {
+            self.park_thread_receiver(id, input.take()).await;
+        }
         // Old request handles stay attached to the dead connection. Rotating the event channel
         // prevents their late completions from submitting follow-up operations on the new one.
         let (tx, rx) = mpsc::unbounded_channel();
@@ -473,7 +478,8 @@ impl App {
         );
         // Move cached UI state into fresh channels. Old producers retain the old sender/store,
         // so their late requests cannot leak into recovery. Background threads attach on selection.
-        for channel in self.thread_event_channels.values_mut() {
+        let mut outgoing_owner = None;
+        for (&id, channel) in &mut self.thread_event_channels {
             let mut replacement = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             replacement.backend_id = channel.backend_id;
             if channel.attachment() == ThreadEventAttachment::ExternalWriter {
@@ -494,13 +500,23 @@ impl App {
             if let Some(input) = store.input_state.as_mut() {
                 input.reconnect_pending = true;
             }
+            if Some(id) == self.active_thread_id {
+                input = store.input_state.clone();
+                if channel.attachment() == ThreadEventAttachment::Live {
+                    // The store receives starts before the displayed widget. A disconnect can fall between them.
+                    outgoing_owner = store.active_turn_id.clone();
+                    if let (Some(input), Some(owner)) = (&mut input, &outgoing_owner) {
+                        input.rebind_running_input(owner);
+                    }
+                }
+            }
             *replacement.store.lock().await = store;
             *channel = replacement;
         }
-        if let Some(id) = self.current_displayed_thread_id()
-            && let Some(mut input) = input.clone()
+        if thread.is_none()
+            && let Some(id) = displayed
+            && let Some(input) = input.clone()
         {
-            input.reconnect_pending = true;
             self.agents_overview.input_states.insert(id, input);
         }
         if let Some(mut started) = thread {
@@ -530,7 +546,8 @@ impl App {
             let channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             {
                 let mut store = channel.store.lock().await;
-                store.set_session(started.session, started.turns);
+                store.active_turn_id = outgoing_owner;
+                store.refresh_session(started.session, started.turns);
                 store.input_state = input.clone();
             }
             self.thread_event_channels.insert(id, channel);
@@ -541,10 +558,17 @@ impl App {
             self.active_thread_id = Some(id);
             self.active_thread_rx = Some(receiver);
             self.recap.seed_from_turns(&snapshot.turns, Instant::now());
-            if let Err(err) = self.render_thread_snapshot(
-                tui, app_server, id, snapshot, /*activated_owner*/ None,
-                /*resume_restored_queue*/ false,
-            ) {
+            if let Err(err) = self
+                .render_thread_snapshot(
+                    tui,
+                    app_server,
+                    id,
+                    snapshot,
+                    /*is_replay_only*/ self.thread_unavailable(id),
+                    /*resume_restored_queue*/ false,
+                )
+                .await
+            {
                 if discard_replaced_view_input
                     && let Err(drain_err) = tui.discard_pending_input_before_interactive_screen()
                 {

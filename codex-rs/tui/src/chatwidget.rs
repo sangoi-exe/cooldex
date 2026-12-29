@@ -1316,41 +1316,40 @@ impl ChatWidget {
         // Servers may omit media from receipts, so prefer the submission identity.
         let duplicate = client_id.is_some()
             && self.last_rendered_user_message_client_id.as_deref() == client_id;
-        if !duplicate
-            && self
+        // Merge-safety anchor: exact acknowledgments can arrive out of order, including between Esc and interruption. Only a legacy receipt is restricted to the front.
+        let pending_index = match client_id {
+            Some(id) => self
+                .input_queue
+                .pending_steers
+                .iter()
+                .position(|pending| pending.client_id == id),
+            None => self
                 .input_queue
                 .pending_steers
                 .front()
-                .is_some_and(|pending| match client_id {
-                    Some(client_id) => pending.client_id == client_id,
-                    // Older app servers do not echo submission IDs.
-                    None => {
-                        pending.compare_key == Self::pending_steer_compare_key_from_items(items)
-                    }
+                .filter(|pending| {
+                    pending.compare_key == Self::pending_steer_compare_key_from_items(items)
                 })
+                .map(|_| 0),
+        };
+        if let Some(index) = pending_index
+            && let Some(pending) = self.input_queue.pending_steers.remove(index)
         {
-            if let Some(pending) = self.input_queue.pending_steers.pop_front() {
-                // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
-                if self.input_queue.pending_steers.is_empty()
-                    && self.turn_lifecycle.steer_hint == SteerHint::Pending
-                    && self.turn_lifecycle.agent_turn_running
-                    && self.last_turn_id() == Some(turn_id)
-                {
-                    self.turn_lifecycle.steer_hint = SteerHint::Acknowledged;
-                }
-                self.refresh_pending_input_preview();
-                let pending_display =
-                    user_message_display_for_history(pending.user_message, &pending.history_record);
-                self.on_user_message_display(pending_display, Some((turn_id, item_id)), client_id);
-                // Later receipts carry the wire media, which may differ from the local attachment.
-                self.last_rendered_user_message_display = Some(display);
-                self.last_rendered_user_message_client_id = Some(pending.client_id);
-            } else if self.last_rendered_user_message_display.as_ref() != Some(&display) {
-                tracing::warn!(
-                    "pending steer matched receipt but queue was empty when rendering committed user message"
-                );
-                self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
+            // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
+            if self.input_queue.pending_steers.is_empty()
+                && self.turn_lifecycle.steer_hint == SteerHint::Pending
+                && self.turn_lifecycle.agent_turn_running
+                && self.last_turn_id() == Some(turn_id)
+            {
+                self.turn_lifecycle.steer_hint = SteerHint::Acknowledged;
             }
+            self.refresh_pending_input_preview();
+            let pending_display =
+                user_message_display_for_history(pending.user_message, &pending.history_record);
+            self.on_user_message_display(pending_display, Some((turn_id, item_id)), client_id);
+            // Later receipts carry the wire media, which may differ from the local attachment.
+            self.last_rendered_user_message_display = Some(display);
+            self.last_rendered_user_message_client_id = Some(pending.client_id);
         } else if !duplicate && self.last_rendered_user_message_display.as_ref() != Some(&display) {
             self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
         }

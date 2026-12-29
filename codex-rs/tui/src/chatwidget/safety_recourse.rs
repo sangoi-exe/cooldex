@@ -127,7 +127,7 @@ pub(super) fn render_failure(
         }
     };
     cell.explanation = Some(result.explanation);
-    chat.input_queue.submit_pending_steers_after_interrupt = false;
+    chat.input_queue.retry_steer_ids.clear();
     chat.finalize_turn();
     chat.add_to_history(cell);
     if !items.is_empty() {

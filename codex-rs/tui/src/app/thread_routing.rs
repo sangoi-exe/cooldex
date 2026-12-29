@@ -123,7 +123,15 @@ impl App {
         let Some(active_id) = self.active_thread_id else {
             return;
         };
-        let mut input_state = self.chat_widget.capture_thread_input_state();
+        let input_state = self.chat_widget.capture_thread_input_state();
+        self.park_thread_receiver(active_id, input_state).await;
+    }
+
+    pub(super) async fn park_thread_receiver(
+        &mut self,
+        active_id: ThreadId,
+        mut input_state: Option<ThreadInputState>,
+    ) {
         let recap_progress = self.recap.progress();
         if let Some(channel) = self.thread_event_channels.get_mut(&active_id) {
             let receiver = self.active_thread_rx.take();
@@ -1737,8 +1745,7 @@ impl App {
         let AppServerStartedThread { session, turns, .. } = started;
         if let Some(channel) = self.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
-            store.rebase_buffer_for_session_refresh(&turns);
-            store.set_session(session.clone(), turns.clone());
+            store.refresh_session(session.clone(), turns.clone());
             snapshot.active_reasoning_item = store.active_reasoning_item.clone();
         }
         snapshot.session = Some(session);
@@ -1840,15 +1847,14 @@ impl App {
         snapshot: ThreadEventSnapshot,
         resume_restored_queue: bool,
     ) {
-        self.replay_activated_thread_snapshot(snapshot, None, resume_restored_queue);
+        let _ = self.replay_snapshot_contents(snapshot);
+        self.finish_snapshot_replay(resume_restored_queue);
     }
 
-    pub(super) fn replay_activated_thread_snapshot(
+    pub(super) fn replay_snapshot_contents(
         &mut self,
         mut snapshot: ThreadEventSnapshot,
-        activated_owner: Option<&str>,
-        resume_restored_queue: bool,
-    ) {
+    ) -> Option<String> {
         let mut reasoning_replay = reasoning_replay::ReasoningReplay::new(&mut snapshot);
         let replayed_final_items = realtime_delivery::completed_agent_items(&snapshot);
         let replayed_voice_texts = realtime_delivery::replayed_voice_texts(&snapshot);
@@ -1922,19 +1928,15 @@ impl App {
                 .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let running_owner = activated_owner.filter(|owner| {
-            snapshot
-                .input_state
-                .as_ref()
-                .and_then(ThreadInputState::running_input_owner)
-                == Some(*owner)
-        });
+        let running_owner = snapshot
+            .input_state
+            .as_ref()
+            .and_then(ThreadInputState::running_input_owner)
+            .map(str::to_owned);
         let mut recovered_input = snapshot
             .input_state
             .as_ref()
-            .is_some_and(|input| {
-                input.recovered_queue || input.reconnect_pending || input.has_unconfirmed_messages()
-            })
+            .is_some_and(|input| input.reconnect_pending || input.has_unconfirmed_messages())
             .then(|| snapshot.input_state.take())
             .flatten();
         // Merge-safety anchor: only the queue waits for delivery reconciliation. Buffered turn ends and remote replies must see their question drafts.
@@ -1981,16 +1983,38 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
-        // Merge-safety anchor: historical completions may clear the widget, but cannot retire an omitted owner still bound to the live channel.
-        if let Some(owner) = running_owner
-            && let Some(id) = self.active_thread_id
-            && self.chat_widget.thread_id() == Some(id)
-            && self.can_restore_running_input(id)
-            && (!self.chat_widget.is_agent_turn_running()
-                || self.chat_widget.last_turn_id().is_none())
+        running_owner
+    }
+
+    // Merge-safety anchor: a surviving live start outranks the parked owner. An omitted owner is not a terminal, even if replay finished an unrelated turn.
+    pub(super) async fn finalize_running_input_owner(
+        &mut self,
+        id: ThreadId,
+        captured: Option<String>,
+    ) {
+        if self.active_thread_id != Some(id)
+            || self.chat_widget.thread_id() != Some(id)
+            || !self.can_restore_running_input(id)
         {
-            self.chat_widget.restore_running_input_owner(owner);
+            return;
         }
+        let mut store = self.thread_event_channels[&id].store.lock().await;
+        if store.active_turn_id().is_none()
+            && let Some(owner) = captured
+        {
+            store.set_active_turn_id(owner);
+        }
+        if let Some(owner) = store.active_turn_id() {
+            if !self.chat_widget.is_agent_turn_running()
+                || self.chat_widget.last_turn_id() != Some(owner)
+            {
+                self.chat_widget.restore_running_input_owner(owner);
+            }
+            self.agent_navigation.mark_running(id);
+        }
+    }
+
+    pub(super) fn finish_snapshot_replay(&mut self, resume_restored_queue: bool) {
         let model_selection_pending =
             self.model_selection_pending_for_thread(self.chat_widget.thread_id());
         self.chat_widget

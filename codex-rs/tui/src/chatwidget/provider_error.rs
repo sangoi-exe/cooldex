@@ -133,7 +133,6 @@ impl ChatWidget {
         self.provider_error = Some(error);
         self.blocks_direct_input = true;
         self.input_queue.suppress_queue_autosend = true;
-        self.input_queue.recovered_queue = true;
         if let Some(client_id) = rejected_message_id {
             if self.input_queue.user_turn_pending_start
                 && self.input_queue.pending_user_message_client_id.as_deref() == Some(client_id)
@@ -170,6 +169,7 @@ impl ChatWidget {
             }
             self.update_task_running_state();
         }
+        self.input_queue.hold_queued_input();
         self.bottom_pane
             .set_composer_input_enabled(/*enabled*/ false, /*placeholder*/ None);
         self.refresh_pending_input_preview();

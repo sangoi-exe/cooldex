@@ -214,7 +214,7 @@ impl ChatWidget {
                     return KeyEventAction::None;
                 }
                 self.requeue_image_submission();
-                self.input_queue.recovered_queue = true;
+                self.input_queue.hold_queued_input();
                 if self.submit_op(AppCommand::interrupt()) {
                     self.pause_active_goal_for_interrupt();
                 }
@@ -320,16 +320,26 @@ impl ChatWidget {
         }
 
         if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && !self.input_queue.pending_steers.is_empty()
+            && self
+                .input_queue
+                .pending_steers
+                .iter()
+                .any(|pending| !pending.manual_hold)
             && self.bottom_pane.is_task_running()
             && self.bottom_pane.no_modal_or_popup_active()
             && !self.should_handle_vim_insert_escape(key_event)
         {
-            self.input_queue.submit_pending_steers_after_interrupt = true;
+            self.input_queue.retry_steer_ids = self
+                .input_queue
+                .pending_steers
+                .iter()
+                .filter(|pending| !pending.manual_hold)
+                .map(|pending| pending.client_id.clone())
+                .collect();
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {
-                self.input_queue.submit_pending_steers_after_interrupt = false;
+                self.input_queue.retry_steer_ids.clear();
             }
             return KeyEventAction::None;
         }

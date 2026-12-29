@@ -76,8 +76,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn retain_input_after_failed_permission_selection(&mut self) {
-        self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages()
-            || !self.input_queue.pending_steers.is_empty();
+        self.input_queue.hold_pending_input();
         if let Some(message) = self.initial_user_message.take() {
             self.restore_user_message_to_composer(message);
         }

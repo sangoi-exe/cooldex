@@ -2510,7 +2510,7 @@ async fn pending_steer_esc_does_not_steal_vim_insert_escape() {
 
     assert!(!chat.should_handle_vim_insert_escape(esc));
     assert_eq!(chat.input_queue.pending_steers.len(), 1);
-    assert!(!chat.input_queue.submit_pending_steers_after_interrupt);
+    assert!(chat.input_queue.retry_steer_ids.is_empty());
     assert!(op_rx.try_recv().is_err());
 
     chat.handle_key_event(esc);
@@ -2519,7 +2519,10 @@ async fn pending_steer_esc_does_not_steal_vim_insert_escape() {
         Ok(Op::Interrupt) => {}
         other => panic!("expected Op::Interrupt, got {other:?}"),
     }
-    assert!(chat.input_queue.submit_pending_steers_after_interrupt);
+    assert_eq!(
+        chat.input_queue.retry_steer_ids,
+        [chat.input_queue.pending_steers[0].client_id.clone()]
+    );
 }
 
 #[tokio::test]
@@ -2536,7 +2539,7 @@ async fn pending_steer_interrupt_uses_remapped_binding() {
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-    assert!(!chat.input_queue.submit_pending_steers_after_interrupt);
+    assert!(chat.input_queue.retry_steer_ids.is_empty());
     assert!(op_rx.try_recv().is_err());
 
     chat.handle_key_event(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE));
@@ -2545,7 +2548,10 @@ async fn pending_steer_interrupt_uses_remapped_binding() {
         Ok(Op::Interrupt) => {}
         other => panic!("expected Op::Interrupt, got {other:?}"),
     }
-    assert!(chat.input_queue.submit_pending_steers_after_interrupt);
+    assert_eq!(
+        chat.input_queue.retry_steer_ids,
+        [chat.input_queue.pending_steers[0].client_id.clone()]
+    );
 }
 
 #[tokio::test]
@@ -2584,11 +2590,10 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         rejected_steer_history_records: VecDeque::new(),
         queued_user_messages: VecDeque::from([UserMessage::from("already queued").into()]),
         queued_user_message_history_records: VecDeque::from([queued_history.clone()]),
-        recovered_queue: false,
         reconnect_pending: false,
         user_turn_pending_start: true,
         pending_user_message_client_id: None,
-        submit_pending_steers_after_interrupt: true,
+        retry_steer_ids: vec!["test-submission".into()],
         current_collaboration_mode: chat.current_collaboration_mode.clone(),
         active_collaboration_mask: chat.active_collaboration_mask.clone(),
         status_surface_overrides: StatusSurfaceOverrides::default(),
@@ -2607,11 +2612,14 @@ async fn restore_thread_input_state_applies_running_state_policy() {
     assert!(chat.turn_lifecycle.sleep_inhibitor.is_turn_running());
     assert!(chat.bottom_pane.is_task_running());
     assert!(chat.input_queue.user_turn_pending_start);
-    assert!(chat.input_queue.submit_pending_steers_after_interrupt);
+    assert_eq!(
+        chat.input_queue.retry_steer_ids,
+        [chat.input_queue.pending_steers[0].client_id.clone()]
+    );
     let captured_input_state = chat
         .capture_thread_input_state()
         .expect("thread input state");
-    assert!(captured_input_state.submit_pending_steers_after_interrupt);
+    assert_eq!(captured_input_state.retry_steer_ids, ["test-submission"]);
     assert_eq!(
         captured_input_state.safety_buffering_prompt,
         Some(UserMessage::from("buffered prompt"))
@@ -2640,7 +2648,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         "submitted history\nqueued history"
     );
     assert!(chat.input_queue.pending_steers.is_empty());
-    assert!(!chat.capture_thread_input_state().unwrap().recovered_queue);
+    assert!(!chat.capture_thread_input_state().unwrap().has_manual_hold());
     assert_no_submit_op(&mut op_rx);
     chat.set_queue_autosend_suppressed(/*suppressed*/ false);
 
@@ -2655,7 +2663,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
     assert!(!chat.turn_lifecycle.sleep_inhibitor.is_turn_running());
     assert!(!chat.bottom_pane.is_task_running());
     assert!(!chat.input_queue.user_turn_pending_start);
-    assert!(!chat.input_queue.submit_pending_steers_after_interrupt);
+    assert!(chat.input_queue.retry_steer_ids.is_empty());
     assert!(chat.input_queue.pending_steers.is_empty());
     assert_eq!(chat.bottom_pane.composer_text(), "composer draft");
     assert_eq!(
@@ -3637,9 +3645,15 @@ async fn provider_error_recovers_only_the_rejected_steer() {
     );
 
     assert_eq!(chat.input_queue.pending_steers, VecDeque::from([accepted]));
+    assert!(chat.input_queue.rejected_steers_queue.is_empty());
+    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
     assert_eq!(
-        chat.input_queue.rejected_steers_queue,
-        VecDeque::from([rejected.user_message])
+        chat.input_queue.queued_user_messages[0].user_message,
+        rejected.user_message
+    );
+    assert_eq!(
+        chat.input_queue.queued_user_messages[0].delivery,
+        MessageDelivery::Held(None)
     );
     assert!(chat.input_queue.suppress_queue_autosend);
     assert!(operations.try_recv().is_err());

@@ -496,7 +496,14 @@ async fn reconnect_preserves_buffered_question_answer_source() {
         UserMessageSource::QuestionAnswer,
     );
     // Recovered input stays paused until the user elects to retry it.
-    restored.input_queue.recovered_queue = false;
+    assert!(!restored.maybe_send_next_queued_input());
+    let answer = restored
+        .input_queue
+        .queued_user_messages
+        .front_mut()
+        .unwrap();
+    assert!(matches!(answer.delivery, MessageDelivery::Held(_)));
+    answer.delivery = MessageDelivery::Unsent;
     assert!(restored.maybe_send_next_queued_input());
     assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
     assert_eq!(question_count(&restored), 1);
@@ -1320,7 +1327,8 @@ async fn retried_question_answers_keep_separate_envelopes_and_order() {
         assert_eq!(original.len(), 4);
         let mut retried = Vec::new();
         if interrupt {
-            chat.input_queue.submit_pending_steers_after_interrupt = true;
+            chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+            next_interrupt_op(&mut ops);
             chat.on_interrupted_turn(TurnAbortReason::Interrupted);
             let Op::UserTurn { items, .. } = ops.try_recv().unwrap() else {
                 panic!("user turn")

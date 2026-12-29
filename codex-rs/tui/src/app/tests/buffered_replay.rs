@@ -1473,12 +1473,13 @@ async fn primary_replacement_keeps_omitted_running_owner_until_its_terminal() ->
 
 #[tokio::test]
 async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Result<()> {
-    for (receipt, status, archived) in [
-        (true, TurnStatus::Completed, false),
-        (false, TurnStatus::Completed, false),
-        (true, TurnStatus::Interrupted, false),
-        (true, TurnStatus::Completed, true),
-        (false, TurnStatus::Completed, true),
+    for (receipt, status, archived, rejected) in [
+        (true, TurnStatus::Completed, false, false),
+        (false, TurnStatus::Completed, false, false),
+        (true, TurnStatus::Interrupted, false, false),
+        (true, TurnStatus::Interrupted, false, true),
+        (true, TurnStatus::Completed, true, false),
+        (false, TurnStatus::Completed, true, false),
     ] {
         let (mut app, _events, mut ops) = make_test_app_with_channels().await;
         let (mut before, _tx, _rx, mut submitted) = make_chatwidget_manual_with_sender().await;
@@ -1562,9 +1563,18 @@ async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Re
             app.chat_widget
                 .handle_key_event(KeyEvent::from(KeyCode::Enter));
             let _ = next_user_turn_op(&mut ops);
+            if rejected {
+                assert!(app.chat_widget.enqueue_rejected_steer());
+            }
+            app.chat_widget.apply_external_edit("new follow-up".into());
+            let image = "https://example.com/new-follow-up.png";
+            app.chat_widget.set_remote_image_urls(vec![image.into()]);
+            app.chat_widget
+                .handle_key_event(KeyEvent::from(KeyCode::Tab));
+            app.chat_widget.apply_external_edit("new draft".into());
             let pending = app.chat_widget.capture_thread_input_state().unwrap();
-            assert_eq!(pending.pending_steers.len(), 1);
-            assert!(pending.recovered_queue);
+            assert_eq!(pending.pending_steers.len(), usize::from(!rejected));
+            assert!(pending.has_manual_hold());
             let interruption = turn_completed_notification(id, "B", TurnStatus::Interrupted);
             app.chat_widget
                 .handle_server_notification(interruption.clone(), None);
@@ -1577,9 +1587,13 @@ async fn primary_reconnect_reconciles_parked_opener_before_queue_release() -> Re
                         .await;
                 }
                 let recovered = app.chat_widget.capture_thread_input_state().unwrap();
-                assert!(recovered.recovered_queue);
+                assert!(recovered.has_manual_hold());
                 assert!(recovered.pending_steers.is_empty());
-                assert_eq!(app.chat_widget.composer_text_with_pending(), "new steer");
+                assert_eq!(
+                    app.chat_widget.composer_text_with_pending(),
+                    "new steer\nnew follow-up\nnew draft"
+                );
+                assert_eq!(app.chat_widget.remote_image_urls(), [image]);
                 assert_eq!(app.chat_widget.queued_user_message_texts(), ["follow-up"]);
                 assert!(!app.chat_widget.maybe_send_next_queued_input());
                 app.chat_widget

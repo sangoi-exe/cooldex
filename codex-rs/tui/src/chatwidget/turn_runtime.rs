@@ -150,7 +150,7 @@ impl ChatWidget {
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+        self.input_queue.retry_steer_ids.clear();
         let sanitized_last_agent_message = last_agent_message.as_deref().map(|message| {
             parse_assistant_markdown(message, self.config.cwd.as_path()).visible_markdown
         });
@@ -323,7 +323,7 @@ impl ChatWidget {
     }
 
     pub(super) fn on_server_overloaded_error(&mut self, message: String) {
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_overload_event(message));
         self.request_redraw();
@@ -331,7 +331,7 @@ impl ChatWidget {
     }
 
     fn on_error(&mut self, message: String) {
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_error_event(message));
         self.set_ambient_pet_notification(
@@ -363,7 +363,7 @@ impl ChatWidget {
 
     pub(crate) fn cancel_unsent_manual_start(&mut self, op: &AppCommand) {
         if self.pending_manual_start_method(op).is_some() {
-            self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages();
+            self.input_queue.hold_queued_input();
             self.clear_manual_start();
         }
     }
@@ -395,7 +395,7 @@ impl ChatWidget {
 
     pub(super) fn on_cyber_policy_error(&mut self) {
         let notice = self.cyber_policy_notice();
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+        self.input_queue.retry_steer_ids.clear();
         self.finalize_turn();
         self.add_to_history(history_cell::new_cyber_policy_error_event(notice));
         if notice == crate::daybreak::Notice::Disabled
@@ -509,7 +509,7 @@ impl ChatWidget {
         {
             self.on_cyber_policy_error();
         } else if is_bio_policy_error(&message) {
-            self.input_queue.submit_pending_steers_after_interrupt = false;
+            self.input_queue.retry_steer_ids.clear();
             self.finalize_turn();
             self.add_to_history(history_cell::new_safety_access_block_event());
             self.request_redraw();

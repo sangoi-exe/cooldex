@@ -49,14 +49,11 @@ pub(super) struct InputQueueState {
     pub(super) rejected_steer_history_records: VecDeque<UserMessageHistoryRecord>,
     /// Steers already submitted to core but not yet committed into history.
     pub(super) pending_steers: VecDeque<PendingSteer>,
-    /// When set, the next interrupt should resubmit all pending steers as one
-    /// fresh user turn instead of restoring them into the composer.
-    pub(super) submit_pending_steers_after_interrupt: bool,
+    /// Exact submissions pending when the user pressed the interrupt-and-send shortcut.
+    pub(super) retry_steer_ids: Vec<String>,
     pub(super) suppress_queue_autosend: bool,
     /// Hold submissions while a usage failure or backend-directed model fallback is resolved.
     pub(super) rate_limit_recovery_pending: bool,
-    /// Pause for user recovery (for example an image or permission failure), independent of delivery.
-    pub(super) recovered_queue: bool,
 }
 
 impl InputQueueState {
@@ -77,6 +74,42 @@ impl InputQueueState {
         self.suppress_queue_autosend
     }
 
+    pub(super) fn queue_recovery(&mut self) -> super::user_messages::QueueRecovery<'_> {
+        super::user_messages::QueueRecovery {
+            queue: &mut self.queued_user_messages,
+            history: &mut self.queued_user_message_history_records,
+            rejected: &mut self.rejected_steers_queue,
+            sources: &mut self.rejected_steer_sources,
+            records: &mut self.rejected_steer_history_records,
+            picker: self.picker_input_release.as_mut(),
+        }
+    }
+
+    pub(super) fn hold_queued_input(&mut self) {
+        self.queue_recovery().hold();
+    }
+
+    pub(super) fn hold_pending_input(&mut self) {
+        self.hold_queued_input();
+        for steer in &mut self.pending_steers {
+            steer.manual_hold = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_manual_hold(&self) -> bool {
+        self.queued_user_messages
+            .iter()
+            .any(|message| matches!(message.delivery, MessageDelivery::Held(_)))
+            || self.pending_steers.iter().any(|steer| steer.manual_hold)
+    }
+
+    pub(super) fn next_eligible_index(&self) -> Option<usize> {
+        self.queued_user_messages
+            .iter()
+            .position(QueuedUserMessage::eligible_for_submission)
+    }
+
     pub(super) fn has_unconfirmed_messages(&self) -> bool {
         self.queued_user_messages
             .iter()
@@ -91,14 +124,13 @@ impl InputQueueState {
         self.picker_input_release = None;
         self.startup_submission = None;
         self.clear_pending_start();
-        self.recovered_queue = false;
         self.queued_user_messages.clear();
         self.queued_user_message_history_records.clear();
         self.rejected_steers_queue.clear();
         self.rejected_steer_sources.clear();
         self.rejected_steer_history_records.clear();
         self.pending_steers.clear();
-        self.submit_pending_steers_after_interrupt = false;
+        self.retry_steer_ids.clear();
         self.rate_limit_recovery_pending = false;
     }
 
@@ -155,6 +187,7 @@ mod tests {
             .push_back(UserMessage::from("rejected"));
         state.pending_steers.push_back(PendingSteer {
             client_id: "test-submission".to_string(),
+            manual_hold: false,
             user_message: UserMessage::from("pending"),
             history_record: UserMessageHistoryRecord::UserMessageText,
             source: UserMessageSource::Prompt,
@@ -184,7 +217,7 @@ mod tests {
             .rejected_steers_queue
             .push_back(UserMessage::from("rejected"));
         state.user_turn_pending_start = true;
-        state.submit_pending_steers_after_interrupt = true;
+        state.retry_steer_ids.push("test-submission".into());
 
         state.clear();
 
@@ -194,6 +227,6 @@ mod tests {
         assert!(state.rejected_steers_queue.is_empty());
         assert!(state.rejected_steer_history_records.is_empty());
         assert!(state.pending_steers.is_empty());
-        assert!(!state.submit_pending_steers_after_interrupt);
+        assert!(state.retry_steer_ids.is_empty());
     }
 }

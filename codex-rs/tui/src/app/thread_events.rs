@@ -125,7 +125,10 @@ impl ThreadEventStore {
         input: &mut ThreadInputState,
     ) {
         match notification {
-            ServerNotification::TurnStarted(start) => input.bind_receiptless_start(&start.turn.id),
+            ServerNotification::TurnStarted(start) => {
+                input.rebind_running_input(&start.turn.id);
+                input.bind_receiptless_start(&start.turn.id);
+            }
             ServerNotification::Error(error) if Self::terminal_error(error) => {
                 input.bind_receiptless_start(&error.turn_id);
             }
@@ -309,7 +312,23 @@ impl ThreadEventStore {
         self.set_turns(turns);
     }
 
-    pub(super) fn rebase_buffer_for_session_refresh(&mut self, incoming: &[Turn]) {
+    pub(super) fn refresh_session(&mut self, session: ThreadSessionState, turns: Vec<Turn>) {
+        // Merge-safety anchor: rebasing drops buffered starts, so retain the live binding unless this page settles or replaces it.
+        let previous = self.active_turn_id.take();
+        let settled = self.rebase_buffer_for_session_refresh(&turns);
+        self.set_session(session, turns);
+        if self.active_turn_id.is_none()
+            && let Some(owner) = previous
+            && !settled.contains(&owner)
+        {
+            self.set_active_turn_id(owner);
+        }
+    }
+
+    pub(super) fn rebase_buffer_for_session_refresh(
+        &mut self,
+        incoming: &[Turn],
+    ) -> HashSet<String> {
         // Merge-safety anchor: an evicted terminal may survive only on the outgoing header.
         let settled = Self::settle_refreshed_input(
             self.turns.iter().chain(incoming),
@@ -319,6 +338,7 @@ impl ThreadEventStore {
         self.buffer
             .retain_mut(|event| Self::event_survives_session_refresh(event, &settled));
         self.buffered_agent_message_delta_bytes = 0;
+        settled
     }
 
     pub(super) fn set_turns(&mut self, turns: Vec<Turn>) {
@@ -418,6 +438,11 @@ impl ThreadEventStore {
                 if self.pending_interrupt_turn_id.as_deref() == Some(turn.turn.id.as_str()) {
                     self.pending_interrupt_turn_id = None;
                 }
+            }
+            ServerNotification::Error(n)
+                if Self::terminal_error(n) && self.active_turn_id() == Some(n.turn_id.as_str()) =>
+            {
+                self.clear_active_turn_id();
             }
             ServerNotification::Error(n)
                 if self.active_turn_id.is_none()

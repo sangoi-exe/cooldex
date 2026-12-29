@@ -82,12 +82,12 @@ impl ChatWidget {
         let Some(release) = self.input_queue.picker_input_release.as_ref() else {
             return false;
         };
-        if let Some(message) = self.input_queue.rejected_steers_queue.front() {
-            return release.rejected > 0 && !message.text.starts_with('!');
+        if !self.input_queue.rejected_steers_queue.is_empty() {
+            return release.rejected > 0;
         }
         self.input_queue
-            .queued_user_messages
-            .front()
+            .next_eligible_index()
+            .map(|index| &self.input_queue.queued_user_messages[index])
             .is_some_and(|message| {
                 message.picker_held
                     && match message.action {
@@ -336,12 +336,7 @@ impl ChatWidget {
             || self.has_misalignment_policy_violation()
             || self.input_queue.submissions_paused()
             || self.input_queue.rate_limit_recovery_pending
-            || self.input_queue.recovered_queue
-            || self
-                .input_queue
-                .queued_user_messages
-                .iter()
-                .any(|message| message.delivery != MessageDelivery::Unsent)
+            || self.input_queue.has_unconfirmed_messages()
         {
             return false;
         }

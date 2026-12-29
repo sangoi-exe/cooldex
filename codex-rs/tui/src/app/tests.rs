@@ -1753,17 +1753,38 @@ async fn replay_only_thread_keeps_restored_queue_visible() {
 // Merge-safety anchor: a same-channel return must not let historical completion release an omitted live owner's queue.
 #[tokio::test]
 async fn cached_side_return_keeps_the_live_owner_until_its_own_terminal() -> Result<()> {
-    for (loaded_history, owner_on_return, outcome) in [
-        (false, Some("A"), TurnStatus::Completed),
-        (true, Some("A"), TurnStatus::Interrupted),
-        (true, Some("C"), TurnStatus::Completed),
-        (true, None, TurnStatus::Completed),
+    Box::pin(check_cached_side_return(/*refresh*/ false)).await
+}
+
+#[tokio::test]
+async fn refreshed_side_return_preserves_only_the_surviving_running_owner() -> Result<()> {
+    Box::pin(check_cached_side_return(/*refresh*/ true)).await
+}
+
+async fn check_cached_side_return(refresh: bool) -> Result<()> {
+    for (loaded_history, owner_on_return, completed_while_parked, outcome) in [
+        (false, Some("A"), None, TurnStatus::Completed),
+        (true, Some("A"), None, TurnStatus::Interrupted),
+        (true, Some("C"), None, TurnStatus::Completed),
+        (true, None, Some("A"), TurnStatus::Completed),
+        (true, None, Some("C"), TurnStatus::Completed),
     ] {
         let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        let id = external_writer_fork_tests::saved_conversation(&app)?;
+        let id = if refresh {
+            let history = [("B", "earlier", false, false, Some("done"), &[][..])];
+            prompt_edit_tests::create_prompt_edit_rollout(
+                &app.config,
+                if loaded_history { &history } else { &[] },
+                None,
+            )
+            .await?
+            .0
+        } else {
+            external_writer_fork_tests::saved_conversation(&app)?
+        };
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-        let session = Box::pin(server.resume_thread(
+        let mut session = Box::pin(server.resume_thread(
             &app.local_settings,
             app.config.clone(),
             id,
@@ -1772,6 +1793,10 @@ async fn cached_side_return_keeps_the_live_owner_until_its_own_terminal() -> Res
         .await?
         .session;
         assert!(session.rollout_path.is_some());
+        if refresh {
+            // A cached inferred session needs a real reattachment, not just replay of its local page.
+            session.rollout_path = None;
+        }
         let (mut before, _tx, _rx, _submitted) =
             Box::pin(make_chatwidget_manual_with_sender()).await;
         before.handle_thread_session(session.clone());
@@ -1803,22 +1828,33 @@ async fn cached_side_return_keeps_the_live_owner_until_its_own_terminal() -> Res
         app.side_threads.insert(side, SideThreadState::new(id));
         Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
         assert_eq!(app.active_thread_id, Some(side));
-        match owner_on_return {
-            Some("C") => {
-                app.enqueue_thread_notification(id, turn_started_notification(id, "C"))
-                    .await?
-            }
-            None => {
-                app.enqueue_thread_notification(
-                    id,
-                    turn_completed_notification(id, "A", outcome.clone()),
-                )
-                .await?
-            }
-            _ => {}
+        if owner_on_return == Some("C") || completed_while_parked == Some("C") {
+            app.enqueue_thread_notification(id, turn_started_notification(id, "C"))
+                .await?;
+        }
+        if let Some(owner) = completed_while_parked {
+            app.enqueue_thread_notification(
+                id,
+                turn_completed_notification(id, owner, outcome.clone()),
+            )
+            .await?;
         }
         Box::pin(app.select_agent_thread(&mut tui, &mut server, id)).await?;
         assert_eq!(app.active_thread_id, Some(id));
+        if refresh {
+            let store = app.thread_event_channels[&id].store.lock().await;
+            assert!(store.session.as_ref().unwrap().rollout_path.is_some());
+            if loaded_history {
+                assert!(
+                    store
+                        .turns
+                        .iter()
+                        .any(|turn| turn.id == "B" && turn.status == TurnStatus::Completed)
+                );
+            } else {
+                assert!(store.turns.is_empty());
+            }
+        }
         if let Some(owner) = owner_on_return {
             for foreign in [None, Some(if owner == "C" { "A" } else { "foreign" })] {
                 if let Some(other) = foreign {
@@ -7305,9 +7341,10 @@ async fn snapshot_thread_switch_discards_queued_previous_history() -> Result<()>
             active_reasoning_item: None,
             input_state: None,
         },
-        /*activated_owner*/ None,
+        /*is_replay_only*/ false,
         /*resume_restored_queue*/ false,
-    )?;
+    )
+    .await?;
     assert_eq!(app.pending_thread_switch_resets, 1);
     while let Ok(event) = events.try_recv() {
         app.handle_event(&mut tui, &mut app_server, event).await?;

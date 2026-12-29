@@ -957,7 +957,7 @@ impl App {
         let (writable, running, confirmed) =
             if let Some(channel) = self.thread_event_channels.get(&thread_id) {
                 let writable = self.can_restore_running_input(thread_id);
-                let mut store = channel.store.lock().await;
+                let store = channel.store.lock().await;
                 let confirmed = ThreadEventStore::settle_replay_input(
                     store.turns.iter(),
                     store.buffer.iter(),
@@ -966,25 +966,14 @@ impl App {
                 .into_iter()
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-                // Merge-safety anchor: a replacement page may omit an already running owner. Restore its identity only after matching terminals and later live starts have had priority.
-                if writable
-                    && store.active_turn_id().is_none()
-                    && let Some(owner) = input.running_input_owner()
-                {
-                    if !self.chat_widget.is_agent_turn_running() {
-                        self.chat_widget.restore_running_input_owner(owner);
-                    }
-                    if let Some(running) = self.chat_widget.last_turn_id() {
-                        store.set_active_turn_id(running.to_owned());
-                    }
-                }
                 (writable, store.active_turn_id().is_some(), confirmed)
             } else {
                 (false, false, Vec::new())
             };
+        let captured = input.running_input_owner().map(str::to_owned);
         let reconnect = input.reconnect_pending || input.has_unconfirmed_messages();
-        let preserve_in_flight_turn =
-            writable && ((!reconnect && input.has_pending_start()) || running);
+        let preserve_in_flight_turn = writable
+            && ((!reconnect && input.has_pending_start()) || running || captured.is_some());
         if reconnect {
             self.chat_widget
                 .restore_reconnected_input(Some(input), &confirmed);
@@ -999,6 +988,7 @@ impl App {
         if let Some(settings) = pending_settings {
             self.chat_widget.on_thread_settings_updated(settings);
         }
+        self.finalize_running_input_owner(thread_id, captured).await;
         // Merge-safety anchor: restoring a pending origin must not submit its stale model tuple.
         if self.model_selection_pending_for_thread(Some(thread_id)) {
             self.chat_widget

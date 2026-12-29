@@ -115,13 +115,11 @@ impl ChatWidget {
                     ready,
                 );
                 if !accepted {
-                    self.input_queue.recovered_queue |=
-                        self.input_queue.has_queued_follow_up_messages();
+                    self.input_queue.hold_queued_input();
                 }
             }
             Err(error) => {
-                self.input_queue.recovered_queue |=
-                    self.input_queue.has_queued_follow_up_messages();
+                self.input_queue.hold_queued_input();
                 self.add_error_message(error);
                 self.restore_user_message_to_composer(user_message_for_restore(
                     pending.message,
@@ -158,7 +156,7 @@ impl ChatWidget {
         let Some(pending) = self.pending_image_submission.take() else {
             return false;
         };
-        self.input_queue.recovered_queue |= self.input_queue.has_queued_follow_up_messages();
+        self.input_queue.hold_queued_input();
         self.restore_user_message_to_composer(user_message_for_restore(
             pending.message,
             &pending.history_record,

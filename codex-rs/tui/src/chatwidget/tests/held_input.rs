@@ -1,0 +1,272 @@
+use super::*;
+use codex_app_server_protocol::TurnInputSource;
+use codex_protocol::items::AsyncUserInputQuestion;
+use pretty_assertions::assert_eq;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+fn rejected_history() -> UserMessageHistoryRecord {
+    UserMessageHistoryRecord::Override(UserMessageHistoryOverride {
+        text: "original rejected edit".into(),
+        text_elements: vec![],
+    })
+}
+
+async fn restore_rejected_input(chat: &mut ChatWidget) {
+    let (mut before, _events, mut ops) = make_chatwidget_manual(None).await;
+    before.thread_id = chat.thread_id;
+    handle_turn_started(&mut before, "old");
+    assert!(before.submit_user_message_with_history_record(
+        UserMessage::from("rejected wire text"),
+        rejected_history(),
+    ));
+    let _ = next_submit_op(&mut ops);
+    assert!(before.enqueue_rejected_steer());
+    before.pause_for_disconnect();
+    let mut parked = before.capture_thread_input_state().unwrap();
+    parked.reconnect_pending = true;
+    parked.settle_input_terminals(
+        &HashMap::from([("old", AppServerTurnStatus::Interrupted)]),
+        &Default::default(),
+    );
+    chat.restore_reconnected_input(Some(parked), &[]);
+    assert_rejected_input_held(chat);
+}
+
+fn assert_rejected_input_held(chat: &mut ChatWidget) {
+    let state = chat.capture_thread_input_state().unwrap();
+    assert!(state.has_manual_hold());
+    assert!(state.pending_steers.is_empty());
+    assert_eq!(chat.queued_user_message_texts(), ["rejected wire text"]);
+    assert_eq!(
+        state.queued_user_messages[0].source,
+        UserMessageSource::Prompt
+    );
+    assert_eq!(
+        state.queued_user_message_history_records,
+        [rejected_history()]
+    );
+    assert!(!chat.maybe_send_next_queued_input());
+}
+
+fn start_explicit_turn(chat: &mut ChatWidget, ops: &mut UnboundedReceiver<Op>) {
+    chat.apply_external_edit("new work".into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn { items, .. } = next_submit_op(ops) else {
+        unreachable!()
+    };
+    assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "new work");
+    handle_turn_started(chat, "B");
+}
+
+fn submit_answer(
+    chat: &mut ChatWidget,
+    ops: &mut UnboundedReceiver<Op>,
+    owner: &str,
+) -> (String, Vec<UserInput>) {
+    chat.add_async_questions(
+        owner,
+        "question",
+        &[AsyncUserInputQuestion {
+            title: "Which way?".into(),
+            options: None,
+        }],
+    );
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.bottom_pane.handle_paste("North".into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let Op::UserTurn {
+        items,
+        client_user_message_id,
+        input_source,
+        ..
+    } = next_submit_op(ops)
+    else {
+        unreachable!()
+    };
+    assert_eq!(input_source, Some(TurnInputSource::AsyncQuestionAnswer));
+    let [UserInput::Text { text, .. }] = items.as_slice() else {
+        panic!("expected one answer envelope")
+    };
+    assert_eq!(
+        crate::async_question_reply::display_text(text).as_deref(),
+        Some("> Which way?\n\nNorth")
+    );
+    (client_user_message_id, items)
+}
+
+fn confirm_answer(chat: &mut ChatWidget, owner: &str, client: &str, items: &[UserInput]) {
+    chat.handle_thread_item(
+        AppServerThreadItemPayload::UserMessage {
+            id: "answer-receipt".into(),
+            client_id: Some(client.into()),
+            content: items.to_vec(),
+        },
+        owner.into(),
+        ThreadItemRenderSource::Live,
+    );
+}
+
+#[tokio::test]
+async fn interrupted_answer_receipt_releases_only_its_own_hold() {
+    for older_rejection in [false, true] {
+        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        if older_rejection {
+            restore_rejected_input(&mut chat).await;
+        }
+        handle_turn_started(&mut chat, "A");
+        let (client, items) = submit_answer(&mut chat, &mut ops, "A");
+        handle_turn_interrupted(&mut chat, "A");
+        assert_eq!(chat.composer_text_with_pending(), "");
+        let interrupted = chat.capture_thread_input_state().unwrap();
+        assert!(interrupted.has_manual_hold());
+        assert!(
+            interrupted
+                .queued_user_messages
+                .iter()
+                .any(|entry| entry.source == UserMessageSource::QuestionAnswer)
+        );
+        assert_no_submit_op(&mut ops);
+
+        start_explicit_turn(&mut chat, &mut ops);
+        chat.apply_external_edit("new follow-up".into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
+        chat.apply_external_edit("draft".into());
+        for _ in 0..2 {
+            confirm_answer(&mut chat, "A", &client, &items);
+            assert_eq!(chat.composer_text_with_pending(), "draft");
+            let state = chat.capture_thread_input_state().unwrap();
+            assert_eq!(state.has_manual_hold(), older_rejection);
+            assert!(
+                state
+                    .queued_user_messages
+                    .iter()
+                    .all(|entry| entry.source == UserMessageSource::Prompt)
+            );
+            assert_no_submit_op(&mut ops);
+        }
+        handle_turn_completed(&mut chat, "B", None);
+        let Op::UserTurn {
+            items,
+            input_source,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        assert_eq!(input_source, None);
+        assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "new follow-up");
+        handle_turn_started(&mut chat, "C");
+        handle_turn_completed(&mut chat, "C", None);
+        assert_eq!(chat.composer_text_with_pending(), "draft");
+        if older_rejection {
+            assert_rejected_input_held(&mut chat);
+        } else {
+            assert!(chat.queued_user_message_texts().is_empty());
+        }
+        assert_no_submit_op(&mut ops);
+    }
+}
+
+#[tokio::test]
+async fn retried_inline_side_steer_stays_literal() {
+    for (rejected, after_answer) in [(true, false), (false, false), (false, true)] {
+        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "A");
+        if after_answer {
+            submit_answer(&mut chat, &mut ops, "A");
+        }
+        chat.submit_user_message_as_plain_user_turn("!echo hello".into());
+        let Op::UserTurn {
+            items: original, ..
+        } = next_submit_op(&mut ops)
+        else {
+            unreachable!()
+        };
+        if rejected {
+            assert!(chat.enqueue_rejected_steer());
+            handle_turn_completed(&mut chat, "A", None);
+        } else {
+            chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+            next_interrupt_op(&mut ops);
+            handle_turn_interrupted(&mut chat, "A");
+            if after_answer {
+                assert_matches!(
+                    next_submit_op(&mut ops),
+                    Op::UserTurn {
+                        input_source: Some(TurnInputSource::AsyncQuestionAnswer),
+                        ..
+                    }
+                );
+                let fork = chat.capture_thread_input_state().unwrap().for_fork();
+                assert_matches!(
+                    fork.queued_user_messages[0].delivery,
+                    MessageDelivery::Held(None)
+                );
+                handle_turn_started(&mut chat, "answer");
+                handle_turn_completed(&mut chat, "answer", None);
+            }
+        }
+        let retried = std::iter::from_fn(|| ops.try_recv().ok())
+            .find(|op| matches!(op, Op::UserTurn { .. } | Op::RunUserShellCommand { .. }));
+        assert_matches!(retried, Some(Op::UserTurn { items, .. }) if items == original);
+    }
+}
+
+#[tokio::test]
+async fn esc_retries_only_the_elected_answer_not_a_held_rejection() {
+    for (confirmed, earlier_prompt) in [(false, false), (true, false), (true, true)] {
+        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        restore_rejected_input(&mut chat).await;
+        start_explicit_turn(&mut chat, &mut ops);
+        if earlier_prompt {
+            chat.apply_external_edit("ordinary steer".into());
+            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+            let _ = next_submit_op(&mut ops);
+        }
+        let (client, original) = submit_answer(&mut chat, &mut ops, "B");
+        assert_eq!(
+            chat.input_queue.pending_steers.back().unwrap().client_id,
+            client
+        );
+        chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+        assert_matches!(
+            std::iter::from_fn(|| ops.try_recv().ok())
+                .find(|op| matches!(op, Op::Interrupt | Op::UserTurn { .. })),
+            Some(Op::Interrupt)
+        );
+        assert_no_submit_op(&mut ops);
+        if confirmed {
+            confirm_answer(&mut chat, "B", &client, &original);
+            assert_eq!(
+                chat.input_queue.pending_steers.len(),
+                usize::from(earlier_prompt)
+            );
+        }
+        handle_turn_interrupted(&mut chat, "B");
+        if !confirmed || earlier_prompt {
+            let Op::UserTurn {
+                items,
+                input_source,
+                ..
+            } = next_submit_op(&mut ops)
+            else {
+                unreachable!()
+            };
+            if earlier_prompt {
+                assert_eq!(input_source, None);
+                assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "ordinary steer");
+            } else {
+                assert_eq!(input_source, Some(TurnInputSource::AsyncQuestionAnswer));
+                assert_eq!(items, original);
+            }
+            handle_turn_started(&mut chat, "retry");
+            handle_turn_completed(&mut chat, "retry", None);
+        }
+        assert_rejected_input_held(&mut chat);
+        assert_eq!(chat.composer_text_with_pending(), "");
+        assert_no_submit_op(&mut ops);
+    }
+}

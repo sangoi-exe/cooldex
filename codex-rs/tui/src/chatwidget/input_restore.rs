@@ -1,6 +1,7 @@
 //! Input queue restore and thread-input snapshot behavior for `ChatWidget`.
 
 use std::collections::HashSet;
+use std::collections::VecDeque;
 
 use codex_protocol::models::local_image_label_text;
 
@@ -275,6 +276,7 @@ impl ChatWidget {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn pop_next_queued_user_message(
         &mut self,
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
@@ -286,17 +288,14 @@ impl ChatWidget {
         rejected_limit: Option<usize>,
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
         if self.input_queue.rejected_steers_queue.is_empty() {
-            self.input_queue
-                .queued_user_messages
-                .pop_front()
-                .map(|user_message| {
-                    let history_record = self
-                        .input_queue
-                        .queued_user_message_history_records
-                        .pop_front()
-                        .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-                    (user_message, history_record)
-                })
+            let index = self.input_queue.next_eligible_index()?;
+            let message = self.input_queue.queued_user_messages.remove(index)?;
+            let record = self
+                .input_queue
+                .queued_user_message_history_records
+                .remove(index)
+                .unwrap_or(UserMessageHistoryRecord::UserMessageText);
+            Some((message, record))
         } else {
             // Reply envelopes must remain separate messages so other clients can read them.
             let count = self
@@ -358,7 +357,7 @@ impl ChatWidget {
             Some((
                 QueuedUserMessage {
                     source,
-                    ..QueuedUserMessage::from(message)
+                    ..QueuedUserMessage::new(message, QueuedInputAction::Literal)
                 },
                 history_record,
             ))
@@ -367,7 +366,6 @@ impl ChatWidget {
 
     pub(super) fn pop_latest_queued_composer_state(&mut self) -> Option<ThreadComposerState> {
         if let Some(user_message) = self.input_queue.queued_user_messages.pop_back() {
-            self.update_queue_recovery_after_edit();
             let history_record = self
                 .input_queue
                 .queued_user_message_history_records
@@ -390,7 +388,6 @@ impl ChatWidget {
                     .min(self.input_queue.rejected_steers_queue.len());
             }
             self.input_queue.rejected_steer_sources.pop_back();
-            self.update_queue_recovery_after_edit();
             let history_record = self
                 .input_queue
                 .rejected_steer_history_records
@@ -403,11 +400,6 @@ impl ChatWidget {
         }
     }
 
-    fn update_queue_recovery_after_edit(&mut self) {
-        self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
-            || !self.input_queue.pending_steers.is_empty();
-    }
-
     pub(crate) fn enqueue_rejected_steer(&mut self) -> bool {
         let Some(pending_steer) = self.input_queue.pending_steers.pop_front() else {
             tracing::warn!(
@@ -415,6 +407,20 @@ impl ChatWidget {
             );
             return false;
         };
+        if pending_steer.manual_hold {
+            self.input_queue
+                .queued_user_messages
+                .push_front(QueuedUserMessage {
+                    source: pending_steer.source,
+                    delivery: MessageDelivery::Held(None),
+                    ..QueuedUserMessage::from(pending_steer.user_message)
+                });
+            self.input_queue
+                .queued_user_message_history_records
+                .push_front(pending_steer.history_record);
+            self.refresh_pending_input_preview();
+            return true;
+        }
         self.input_queue
             .rejected_steers_queue
             .push_back(pending_steer.user_message);
@@ -465,13 +471,16 @@ impl ChatWidget {
             self.status_state.program_status_after_turn =
                 crate::terminal_program_status::ProgramStatus::Idle;
         }
-        // A receipt can acknowledge the last steer between Esc and the interruption.
-        let retry_requested =
-            std::mem::take(&mut self.input_queue.submit_pending_steers_after_interrupt);
-        let retry = retry_requested && !self.input_queue.pending_steers.is_empty();
-        let steer_notice = if retry {
+        // Merge-safety anchor: an acknowledgment or a new steer can arrive after Esc. Retry only the surviving elected occurrences.
+        let elected = std::mem::take(&mut self.input_queue.retry_steer_ids);
+        let (retry, mut discarded): (VecDeque<_>, _) = self
+            .input_queue
+            .pending_steers
+            .drain(..)
+            .partition(|steer| !steer.manual_hold && elected.contains(&steer.client_id));
+        let steer_notice = if !retry.is_empty() {
             Some("Model interrupted to submit steer instructions.")
-        } else if !retry_requested || reason == TurnAbortReason::BudgetLimited {
+        } else if elected.is_empty() || reason == TurnAbortReason::BudgetLimited {
             None
         } else if turn_pending_start || self.has_queued_follow_up_messages() {
             Some("Interrupted.")
@@ -480,72 +489,53 @@ impl ChatWidget {
         };
         self.show_interruption_notice(reason, steer_notice);
 
-        // The server has already discarded pending input by the time the
-        // interrupted turn reaches the UI, so any unacknowledged steers still
-        // tracked here must be restored locally instead of waiting for a later commit.
-        if retry {
-            let pending_steers = self
-                .input_queue
-                .pending_steers
-                .drain(..)
-                .collect::<Vec<_>>();
-            if pending_steers
-                .iter()
-                .any(|pending| pending.source == UserMessageSource::QuestionAnswer)
-            {
-                // Merge-safety anchor: retry answers through the local queue in source order, never merged into a prompt.
-                for pending in pending_steers {
-                    self.input_queue
-                        .rejected_steers_queue
-                        .push_back(pending.user_message);
-                    self.input_queue
-                        .rejected_steer_sources
-                        .push_back(pending.source);
-                    self.input_queue
-                        .rejected_steer_history_records
-                        .push_back(pending.history_record);
-                }
-                if let Some((message, history_record)) = self.pop_next_queued_user_message() {
-                    let source = message.source;
-                    self.submit_user_message_with_history_and_shell_escape_policy(
-                        message.into_user_message(),
-                        history_record,
-                        ShellEscapePolicy::Allow,
-                        source,
-                    );
-                }
-            } else {
-                let (user_message, history_record) = merge_user_messages_with_history_record(
-                    pending_steers
-                        .into_iter()
-                        .map(|pending| (pending.user_message, pending.history_record))
-                        .collect(),
-                );
-                self.submit_user_message_with_history_and_shell_escape_policy(
-                    user_message,
-                    history_record,
-                    ShellEscapePolicy::Allow,
-                    UserMessageSource::Prompt,
-                );
-            }
+        if retry.is_empty() {
+            self.input_queue
+                .queue_recovery()
+                .interrupt(Some(&mut discarded));
         } else {
-            let queue = &mut self.input_queue;
-            super::user_messages::InterruptedEdits {
-                queue: &mut queue.queued_user_messages,
-                history: &mut queue.queued_user_message_history_records,
-                manual_hold: &mut queue.recovered_queue,
-            }
-            .mark(
-                Some(&mut queue.pending_steers),
-                &mut queue.rejected_steers_queue,
-                &mut queue.rejected_steer_sources,
-                &mut queue.rejected_steer_history_records,
-                queue.picker_input_release.as_mut(),
-            );
-            self.restore_interrupted_input_if_ready();
+            self.input_queue
+                .queue_recovery()
+                .return_discarded(&mut discarded);
+            self.retry_elected_steers(retry);
         }
+        self.restore_interrupted_input_if_ready();
         self.refresh_pending_input_preview();
         self.request_redraw();
+    }
+
+    fn retry_elected_steers(&mut self, mut elected: VecDeque<PendingSteer>) {
+        // The first answer stands alone, including when it has no structured envelope. Later elected entries retain their original receipt until dequeued.
+        let count = elected
+            .iter()
+            .position(|steer| steer.source == UserMessageSource::QuestionAnswer)
+            .map_or(elected.len(), |index| index.max(1));
+        for steer in elected.drain(count..).rev() {
+            self.input_queue
+                .queued_user_messages
+                .push_front(QueuedUserMessage {
+                    source: steer.source,
+                    delivery: MessageDelivery::Retry(steer.client_id),
+                    ..QueuedUserMessage::new(steer.user_message, QueuedInputAction::Literal)
+                });
+            self.input_queue
+                .queued_user_message_history_records
+                .push_front(steer.history_record);
+        }
+        let source = elected[0].source;
+        let (message, history) = merge_user_messages_with_history_record(
+            elected
+                .into_iter()
+                .map(|steer| (steer.user_message, steer.history_record))
+                .collect(),
+        );
+        // Merge-safety anchor: a steer was already submitted as model input. Retrying it must not interpret a literal leading '!'.
+        self.submit_user_message_with_history_and_shell_escape_policy(
+            message,
+            history,
+            ShellEscapePolicy::Disallow,
+            source,
+        );
     }
 
     // Merge-safety anchor: an archive can cross multiple visible and parked lifetimes before the last receipt. Only then may its ordinary edits leave the queue.
@@ -739,13 +729,10 @@ impl ChatWidget {
                 .input_queue
                 .queued_user_message_history_records
                 .clone(),
-            recovered_queue: self.input_queue.recovered_queue,
             reconnect_pending: false,
             user_turn_pending_start: self.input_queue.user_turn_pending_start,
             pending_user_message_client_id: self.input_queue.pending_user_message_client_id.clone(),
-            submit_pending_steers_after_interrupt: self
-                .input_queue
-                .submit_pending_steers_after_interrupt,
+            retry_steer_ids: self.input_queue.retry_steer_ids.clone(),
             current_collaboration_mode: self.current_collaboration_mode.clone(),
             active_collaboration_mask: self.active_collaboration_mask.clone(),
             status_surface_overrides: self.status_surface_overrides.clone(),
@@ -801,7 +788,6 @@ impl ChatWidget {
                     ("esc".into(), "cancel".into()),
                 ]));
             }
-            self.input_queue.recovered_queue = input_state.recovered_queue;
             self.current_collaboration_mode = input_state.current_collaboration_mode;
             self.active_collaboration_mask = input_state.active_collaboration_mask;
             self.restore_status_surface_overrides(input_state.status_surface_overrides);
@@ -812,8 +798,11 @@ impl ChatWidget {
                     && (self.turn_lifecycle.agent_turn_running || input_state.agent_turn_running),
                 Instant::now(),
             );
-            self.input_queue.submit_pending_steers_after_interrupt =
-                preserve_in_flight_turn && input_state.submit_pending_steers_after_interrupt;
+            self.input_queue.retry_steer_ids = if preserve_in_flight_turn {
+                input_state.retry_steer_ids
+            } else {
+                Vec::new()
+            };
             self.update_goal_status_indicator();
             self.refresh_model_dependent_surfaces();
             self.restore_composer_state(input_state.composer.unwrap_or_default());
@@ -830,10 +819,12 @@ impl ChatWidget {
                         source: pending.source,
                         delivery: if input_state.reconnect_pending {
                             MessageDelivery::Unconfirmed(Some(pending.client_id))
+                        } else if pending.manual_hold {
+                            MessageDelivery::Held(Some(pending.client_id))
                         } else {
                             MessageDelivery::Unsent
                         },
-                        ..QueuedUserMessage::from(pending.user_message)
+                        ..QueuedUserMessage::new(pending.user_message, QueuedInputAction::Literal)
                     });
                     queued_user_message_history_records.push_front(pending.history_record);
                 }
@@ -867,8 +858,6 @@ impl ChatWidget {
         }
         // Merge-safety anchor: consume only the settled parked input. Replaying its notice must not retry steers or finalize a newer turn.
         self.restore_interrupted_input_if_ready();
-        self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
-            || !self.input_queue.pending_steers.is_empty();
         let effort = self.effective_reasoning_effort();
         self.bottom_pane
             .set_active_reasoning_effort_baseline(effort.as_ref());
