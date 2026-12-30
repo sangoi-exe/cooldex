@@ -250,6 +250,34 @@ void parked_wake() {
            send.front().at("params").at("input").at(0).at("text") == "send after wake", "send the preserved draft after completion");
 }
 
+void delayed_wake_terminal() {
+    Window w;
+    w.project_turn({.subagents = true});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.type("new input");
+    w.key(SDLK_RETURN);
+    w.receive("turn/started", {{"turn", {{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
+    w.reply({{"turn", {{"id", "new"}, {"rootTurnId", "new"}, {"status", "inProgress"}}}});
+    w.studio.sync();
+    w.type("change direction");
+    w.key(SDLK_RETURN);
+    expect(w.desk.take_output().empty(), "ordinary Enter must keep the draft");
+    w.key(SDLK_RETURN, SDL_KMOD_CTRL);
+    auto steer = w.desk.take_output();
+    expect(steer.size() == 1 && steer[0].at("method") == "turn/steer" &&
+           steer[0].at("params").at("expectedTurnId") == "new" &&
+           steer[0].at("params").at("input").at(0).at("text") == "change direction", "intervene in the newly admitted turn");
+    w.key(SDLK_ESCAPE);
+    auto stop = w.desk.take_output();
+    expect(stop.size() == 1 && stop[0].at("method") == "turn/interrupt" &&
+           stop[0].at("params").at("turnId") == "new", "stop the same turn");
+    w.receive("turn/completed", {{"turn", {{"id", "wake"}, {"status", "completed"}}}});
+    w.studio.sync();
+    const auto& project = w.desk.threads()[1];
+    expect(project.running && project.stopping && !project.automatic, "the earlier terminal cannot release a pending stop");
+}
+
 void concurrent_output() {
     Window w;
     w.project_turn();
@@ -324,7 +352,7 @@ int main() {
         return 1;
     }
     int failures = 0;
-    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, parked_wake, concurrent_output, search_during_output, boundary_selection}) {
+    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, parked_wake, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

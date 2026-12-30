@@ -113,10 +113,9 @@ struct Conversation {
     bool lost_work = false;
     std::map<std::string, Subagent> agents;
 
-    Word main_turn() const {
-        if (running) return running;
-        return automatic ? automatic->token : 0;
-    }
+    // The listener can still be draining an older wake after a new turn was admitted.
+    bool automatic_target() const { return !running && automatic.has_value(); }
+    Word main_turn() const { return automatic_target() ? automatic->token : running; }
     size_t add(Entry entry);
     void touch(size_t index, bool replaced = false);
     size_t running_agents() const;

@@ -291,8 +291,8 @@ void child_identity() {
           "only unresolved work loses confirmation");
 }
 
-void child_search(Desk& desk, const Json& search) {
-    desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "child"}, {"turnId", "read"}, {"item", search}}}});
+void child_search(Desk& desk, const Json& search, const char* turn = "read") {
+    desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "child"}, {"turnId", turn}, {"item", search}}}});
 }
 
 void delayed_child_search() {
@@ -325,6 +325,25 @@ void delayed_child_search() {
         desk.disconnect("EOF");
         check(!c.lost_work && c.entries[1].status == "Completed", "a known outcome survives loss");
     }
+}
+
+void delayed_child_outcomes() {
+    auto desk = project(false, {.subagents = true, .web = true});
+    Json launch{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                {"agentThreadId", "child"}, {"agentPath", "/root/reader"}};
+    item(desk, "run", launch);
+    launch.update({{"kind", "completed"}, {"id", "done"}});
+    item(desk, "run", launch);
+    for (const auto& [id, status] : {std::pair{"first", "failed"}, std::pair{"second", "completed"}}) {
+        child_turn(desk, id, "inProgress");
+        child_search(desk, {{"type", "webSearch"}, {"id", "web"}, {"query", id}, {"action", nullptr},
+                            {"results", Json::array({{{"url", std::string("https://example.org/") + id}}})}}, id);
+        child_turn(desk, id, status);
+    }
+    const auto& rows = desk.threads()[1].entries;
+    check(rows.size() == 5 && rows[1].status == "Failed" && rows[2].text.ends_with("https://example.org/first") &&
+          rows[3].status == "Completed" && rows[4].text.ends_with("https://example.org/second"),
+          "a parent success must not overwrite a different run's failure or merge searches");
 }
 
 void invalid_first_search() {
@@ -402,6 +421,26 @@ void wake_during_submission() {
                   (c.hold != 0) == (reply == Reply::Rejected), "start failure must not discard observed work");
         }
         check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
+    }
+}
+
+void wake_before_disconnect() {
+    for (bool finished : {false, true}) {
+        auto desk = project(false, {.subagents = true, .web = true});
+        terminal(desk, "run", "completed");
+        check(desk.act("send", 2, "new input").accepted, "start before disconnect");
+        next(desk, "turn/start");
+        wake(desk);
+        item(desk, "wake", {{"type", "webSearch"}, {"id", "web"}, {"query", "source"}, {"action", nullptr},
+                            {"results", Json::array({{{"url", "https://example.org/wake"}}})}});
+        item(desk, "wake", {{"type", "agentMessage"}, {"id", "msg"}, {"text", "Resumed"}});
+        if (finished) terminal(desk, "wake", "completed");
+        desk.disconnect("EOF");
+        const auto& c = desk.threads()[1];
+        check(c.offline && c.lost_work == !finished && c.entries.size() == 6 &&
+              c.entries[2].status == "Unconfirmed" && c.entries[3].status == (finished ? "Completed" : "Unconfirmed") &&
+              c.entries[4].text.ends_with("https://example.org/wake") && c.entries[5].text == "Resumed" &&
+              desk.take_output().empty(), "loss keeps known wake evidence separate from the unanswered start");
     }
 }
 
@@ -735,9 +774,11 @@ int main() {
     project_activity();
     child_identity();
     delayed_child_search();
+    delayed_child_outcomes();
     invalid_first_search();
     automatic_work();
     wake_during_submission();
+    wake_before_disconnect();
     search_actions();
     steering();
     tools_and_approvals();

@@ -179,6 +179,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
     Brush pen{target, type, dirty, {}};
     const auto& thread = chat();
     const auto& c = session();
+    const auto& selectedWork = seen.work[desk.current() - 1];
     const auto& field = layout.composer;
     const int width = layout.width;
     const int height = layout.height;
@@ -196,7 +197,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             const char* status = phase(seen.activity);
             if (c.hold) status = "SEND ON HOLD";
             if (c.offline) status = desk.auth() == "offline" ? "OFFLINE" : "SEND BLOCKED";
-            if (c.automatic) status = "AUTO-RESUMED";
+            if (selectedWork.automatic) status = "AUTO-RESUMED";
             if (c.stopping) status = "STOPPING";
             int left = width - 314;
             pen.fill({left, 28, 8, 8}, attention ? amber : bright);
@@ -237,10 +238,9 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.label(field.x, 92, shortText(c.title, (field.w - reserved) / 12), type.title.get(), white);
             std::string subtitle = "Just Chatting  ·  No project access";
             if (!c.project.empty()) {
-                const auto& work = seen.work[desk.current() - 1];
                 subtitle = c.project_tools.subagents ? "Agent · Subagents on" : "Agent · Subagents off";
-                if (work.lost) subtitle += " · Tracking lost";
-                else if (c.project_tools.subagents) subtitle += " · " + std::to_string(work.agents) + " running";
+                if (selectedWork.lost) subtitle += " · Tracking lost";
+                else if (c.project_tools.subagents) subtitle += " · " + std::to_string(selectedWork.agents) + " running";
                 subtitle += c.project_tools.web ? " · Web on · " : " · Web off · ";
                 subtitle += pathTail(c.project, field.w / 8 - static_cast<int>(SDL_utf8strlen(subtitle.c_str())));
             }
@@ -287,7 +287,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             if (c.starting) hint = "Starting...  Draft kept.";
             if (c.running) hint = c.project.empty() ? "Esc  Stop    Draft kept" : "Ctrl+Enter  Intervene     Esc  Stop";
             if (c.running && c.project_tools.subagents) hint += " turn";
-            if (c.automatic) hint = "Resumed automatically. Esc  Stop turn";
+            if (selectedWork.automatic) hint = "Resumed automatically. Esc  Stop turn";
             if (!desk.message().empty()) hint = desk.message();
             if (!toast.empty()) hint = toast;
             const int room = field.w - (thread.saved.empty() ? 0 : 160);

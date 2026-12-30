@@ -91,24 +91,31 @@ void Desk::cancel_login(std::string reason) {
 
 void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
+    auto& current = current_thread();
+    if (current.starting) {
+        current.entries.at(prompt).status = "Unconfirmed";
+        current.touch(prompt);
+        current.starting = 0;
+        // Without a reply we can still recognize older roots. Never dispatch
+        // a buffered server request after losing the connection.
+        std::erase_if(early, [](const Json& frame) { return frame.contains("id"); });
+        replay_early();
+        if (account == "offline") return; // Incompatible buffered notification.
+    }
     stop_transport();
-    foreground.settle_unfinished_tools(current_thread());
+    foreground.settle_unfinished_tools(current);
     abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
         stop_observing(c);
-        if (c.starting) {
-            c.entries.at(prompt).status = "Unconfirmed";
-            c.touch(prompt);
-        }
         for (const auto& [id, delivery] : c.awaiting_receipt) {
             c.entries[delivery.entry].status = "Unconfirmed";
             c.touch(delivery.entry);
         }
         if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
         c.prompts.clear();
-        c.starting = c.running = c.stopping = 0;
+        c.running = c.stopping = 0;
         c.offline = true;
     }
     account = "offline";
@@ -116,7 +123,6 @@ void Desk::disconnect(std::string reason) {
     pending_login = {};
     output.clear();
     requests.clear();
-    early.clear();
 }
 
 Result Desk::open(Conversation next) {

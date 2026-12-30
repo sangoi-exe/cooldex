@@ -102,10 +102,13 @@ std::string agent_label(const Subagent& agent) {
     return agent.model.empty() ? agent.path : agent.path + "  ·  " + agent.model;
 }
 
-void finish_child(Conversation& c, AgentTurn& run, const std::string& status) {
+void finish_child(Conversation& c, AgentTurn& run, std::optional<std::string> terminal_status) {
     if (run.phase == AgentTurn::Phase::Closed) return;
     settle_searches(c, run.searches);
-    if (run.phase == AgentTurn::Phase::Running) c.entries[run.entry].status = status;
+    // The parent's success notice identifies a child, not which run succeeded.
+    // Only a terminal for this run can supersede it, not a transport loss.
+    if (terminal_status || run.phase == AgentTurn::Phase::Running)
+        c.entries[run.entry].status = terminal_status.value_or("Unconfirmed");
     run.phase = AgentTurn::Phase::Closed;
     c.touch(run.entry);
 }
@@ -161,8 +164,8 @@ void Desk::stop_observing(Conversation& c) {
         c.automatic.reset();
     }
     for (auto& [thread, agent] : c.agents) {
-        if (agent.launch) finish_child(c, *agent.launch, "Unconfirmed");
-        for (auto& [id, run] : agent.turns) finish_child(c, run, "Unconfirmed");
+        if (agent.launch) finish_child(c, *agent.launch, std::nullopt);
+        for (auto& [id, run] : agent.turns) finish_child(c, run, std::nullopt);
     }
 }
 

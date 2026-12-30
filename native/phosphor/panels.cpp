@@ -109,7 +109,7 @@ void Studio::show(Pane pane, Word key) {
     }
     case Pane::Exit: {
         panel.title = "Quit Cooldex?";
-        body = "You’ll lose temporary chats and drafts. You’ll stay signed in.";
+        body = "You’ll lose temporary chats and drafts. Quitting won’t clear saved sign-in details.";
         if (session().running || session().starting || std::ranges::any_of(seen.work, &Observation::automatic))
             body += "\n\nA main turn is active. Quitting may not stop it.";
         if (std::ranges::any_of(seen.work, &Observation::agents))

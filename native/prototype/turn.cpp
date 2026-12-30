@@ -117,7 +117,7 @@ Effect Desk::fact(Event event) {
 }
 
 Result Desk::submit(const std::string& text, bool intervene, const Prompt* answer) {
-    if (current_thread().automatic)
+    if (current_thread().automatic_target())
         return {false, "The agent resumed work. Your draft is still here."};
     auto first = text.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {false, "Enter a message first."};
@@ -282,7 +282,7 @@ void Desk::turn_event(const Json& frame) {
         const auto* root = turn.at("rootTurnId").get_ptr<const std::string*>();
         if (turn.at("status") != "inProgress" || id.empty() || !root || id == *root || !c.project_turns.contains(*root)) return;
         if (!c.project_turns.emplace(id, *root).second) return;
-        auto row = c.add({"system", "The agent resumed this project automatically.", "Running"});
+        auto row = c.add({"system", "The agent resumed this project automatically.", c.running ? "Awaiting result" : "Running"});
         c.automatic = AutomaticTurn{id, ++sequence, row, {}};
         return;
     }
