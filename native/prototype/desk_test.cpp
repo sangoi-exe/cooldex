@@ -359,7 +359,7 @@ void grouped_answers() {
 void question_activity() {
     for (bool blocking : {false, true}) {
         auto desk = project();
-        Json questions = Json::array({{{"id", "route"}, {"question", "Which route?"}}});
+        Json questions = Json::array({{{"id", "route"}, {"header", "Route"}, {"question", "Which route?"}}});
         desk.receive({{"method", "item/tool/requestUserInput"}, {"id", 72},
                       {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"},
                                   {"isBlocking", blocking}, {"questions", questions}}}});

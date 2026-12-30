@@ -22,6 +22,7 @@ struct Post {
     static constexpr int textTop = 44;
     Flow body;
     int top = 0;
+    Selection selection;
 };
 
 // A command can keep growing above an already selected intervention.
@@ -29,14 +30,6 @@ struct HistoryPoint {
     size_t post = 0;
     int byte = 0;
     auto operator<=>(const HistoryPoint&) const = default;
-};
-
-struct HistorySelection {
-    HistoryPoint anchor, cursor;
-    void move(HistoryPoint to, bool extend) {
-        cursor = to;
-        if (!extend) anchor = to;
-    }
 };
 
 // The view parks only presentation and unpublished drafts. Desk owns the
@@ -47,14 +40,14 @@ struct View : Editor {
         int byte, offset;
     };
     std::vector<Post> posts;
-    HistorySelection reading;
+    HistoryPoint readingAnchor, readingCursor;
     int scroll = 0, wrappedWidth = 0, wrappedZoom = 0;
     std::optional<Bookmark> bookmark;
     std::vector<std::string> saved;
     std::map<Word, std::string> replies;
 
     HistoryPoint end() const;
-    Selection range(size_t index) const;
+    void select(HistoryPoint anchor, HistoryPoint cursor);
     std::string selected() const;
 };
 

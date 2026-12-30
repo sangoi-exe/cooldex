@@ -26,23 +26,34 @@ HistoryPoint View::end() const {
     return {posts.size() - 1, posts.back().body.size()};
 }
 
-Selection View::range(size_t index) const {
-    const auto size = posts[index].body.size();
-    auto local = [&](HistoryPoint point) {
-        if (point.post < index) return 0;
-        if (point.post > index) return size;
-        return std::min(point.byte, size);
-    };
-    return {local(reading.anchor), local(reading.cursor)};
+void View::select(HistoryPoint anchor, HistoryPoint cursor) {
+    if (readingAnchor != readingCursor) {
+        auto [first, last] = std::minmax(readingAnchor.post, readingCursor.post);
+        for (size_t i = first; i <= last; ++i) posts[i].selection = {};
+    }
+    readingAnchor = anchor;
+    readingCursor = cursor;
+    if (anchor == cursor) return;
+
+    // Freeze the actual byte ranges at selection time. In particular, a drag
+    // starting on a trailing blank row must not pick up later command output.
+    auto [start, end] = std::minmax(anchor, cursor);
+    for (size_t i = start.post; i <= end.post; ++i) {
+        auto& post = posts[i];
+        const int size = post.body.size();
+        int from = i == start.post ? std::min(start.byte, size) : 0;
+        int to = i == end.post ? std::min(end.byte, size) : size;
+        post.selection = {from, to};
+    }
 }
 
 std::string View::selected() const {
     std::string result;
-    for (size_t i = 0; i < posts.size(); ++i) {
-        auto selection = range(i);
+    for (const auto& post : posts) {
+        const auto& selection = post.selection;
         if (selection.empty()) continue;
         if (!result.empty()) result += "\n\n";
-        result.append(posts[i].body.bytes, selection.start(), selection.end() - selection.start());
+        result.append(post.body.bytes, selection.start(), selection.end() - selection.start());
     }
     return result;
 }
@@ -270,8 +281,9 @@ void Studio::sync() {
         const int previous = flow.count();
         int first = 0;
         const bool changed = fresh || replaced || entry.text.size() != flow.bytes.size();
-        if (replaced && !view.range(index).empty() && !entry.text.starts_with(flow.bytes)) {
-            view.reading = {};
+        if (replaced && !post.selection.empty() &&
+            !entry.text.starts_with(std::string_view(flow.bytes).substr(0, post.selection.end()))) {
+            view.select({}, {});
             drag = Drag::None;
             invalidate(layout.feed);
         }
@@ -281,7 +293,7 @@ void Studio::sync() {
         } else if (changed) {
             first = flow.append(type, layout.textWidth(), std::string_view(entry.text).substr(flow.bytes.size()));
         }
-        if (fresh || previous != flow.count() || replaced || (changed && index + 1 < view.posts.size())) {
+        if (fresh || previous != flow.count() || replaced) {
             geometry = true;
             reposition = std::min(reposition, index);
         } else {

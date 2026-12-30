@@ -26,7 +26,7 @@ int Studio::editWidth() const {
 void Studio::editChanged() {
     focus = {};
     if (panel.kind == Pane::None) {
-        chat().reading = {};
+        chat().select({}, {});
         writing = true;
         arrange();
     } else {
@@ -152,7 +152,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
         if (!writing) {
             if (ctrl && key == SDLK_A) {
-                chat().reading = {{}, chat().end()};
+                chat().select({}, chat().end());
                 return refresh();
             }
             if (ctrl && key == SDLK_C) {
@@ -274,7 +274,8 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks)
             drag = Drag::History;
             writing = false;
             thread.editing.move(thread.editing.cursor);
-            thread.reading.move(historyAt(x, y), extend);
+            const auto point = historyAt(x, y);
+            thread.select(extend ? thread.readingAnchor : point, point);
             return refresh();
         }
     }
@@ -288,7 +289,7 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks)
     } else if (drag == Drag::History) {
         if (y < layout.feed.y) scroll(thread.scroll - type.step);
         if (y >= layout.feed.y + layout.feed.h) scroll(thread.scroll + type.step);
-        thread.reading.move(historyAt(x, y), true);
+        thread.select(thread.readingAnchor, historyAt(x, y));
         invalidate(layout.feed);
     }
 }

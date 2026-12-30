@@ -178,18 +178,42 @@ void search_during_output() {
     w.type("até");
     w.key(SDLK_RETURN);
     Image original, refound;
+    original.draw(w.studio);
     auto verify = [&] {
         w.studio.sync();
-        original.full(w.studio);
+        original.draw(w.studio);
         w.key(SDLK_F3);
         refound.full(w.studio);
         expect(original == refound, "earlier output displaced the only search match");
+        original.draw(w.studio);
     };
     w.receive("item/commandExecution/outputDelta", {{"itemId", "cmd"}, {"delta", "file"}});
     verify();
     command.update({{"status", "completed"}, {"aggregatedOutput", "a longer filename\n"}});
     w.receive("item/completed", {{"item", command}});
     verify();
+}
+
+void boundary_selection() {
+    Typeset type;
+    for (bool reverse : {false, true}) {
+        View view;
+        view.posts.resize(2);
+        auto& command = view.posts.front().body;
+        command.bytes = "Primeira linha.\n";
+        command.wrap(type, 400);
+        view.posts.back().body.bytes = "farol azul";
+        HistoryPoint blank{0, command.rows.back().at(0)};
+        auto last = view.end();
+        if (reverse) std::swap(blank, last);
+        view.select(blank, last);
+        expect(view.selected() == "farol azul", "empty first row of selection");
+        command.append(type, 400, "Segunda linha.\n");
+        expect(view.posts.front().selection.empty() && view.selected() == "farol azul", "append entered selection");
+        command.bytes = "Primeira linha confirmada com mais texto.\n";
+        command.wrap(type, 400);
+        expect(view.posts.front().selection.empty() && view.selected() == "farol azul", "replacement entered selection");
+    }
 }
 } // namespace
 
@@ -199,7 +223,7 @@ int main() {
         return 1;
     }
     int failures = 0;
-    for (auto test : {project_clicks, approval_clicks, held_send, concurrent_output, search_during_output}) {
+    for (auto test : {project_clicks, approval_clicks, held_send, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

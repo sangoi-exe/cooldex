@@ -43,7 +43,7 @@ The child uses a separate home, temporary directory, neutral working directory a
 
 **Recovery.** Each slot has its own draft. **Parcial** marks unconfirmed output. **Registrada** means the server reported that exact message, not that it saved a history file. A refused start returns the input to the editor or **F7** if the editor already has a draft. **Liberar** clears the hold without resending. A refused intervention returns its text without starting another turn. An unaccepted asynchronous answer returns to its question. **Sem confirmação** means evidence is missing, not that the operation failed. Check before submitting again.
 
-For a group of questions, the client sends one response after the final question. If the request ends before submission, use **F7** to recover the earlier answers. A pending question need not stop the cart when the server reports concurrent work. The client never answers on a timer.
+When one server request presents questions in sequence, the client sends the answers together after the final question. If that request ends before submission, use **F7** to recover the earlier answers. You can answer asynchronous questions independently, even when they arrive in a single message. A pending question need not stop the cart when the server reports concurrent work. The client never answers on a timer.
 
 The activity view follows the foreground turn. If a command outlives that turn, its row stays **Sem confirmação**. The window does not monitor background commands after the turn ends.
 

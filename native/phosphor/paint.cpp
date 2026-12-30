@@ -245,7 +245,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
                 pen.icon(x, y + 15, user || tool ? chevron : star, user ? soft : bright);
                 pen.label(x + 26, y + 23, speaker(entry.role), small, user ? soft : bright);
                 pen.label(x + 120, y + 23, entry.status, small, soft);
-                painted += post.body.paint(target, type, x, y + Post::textTop, tool ? soft : body, thread.range(i));
+                painted += post.body.paint(target, type, x, y + Post::textTop, tool ? soft : body, post.selection);
             }
             if (thread.posts.empty()) {
                 int middle = layout.feed.y + layout.feed.h / 2;

@@ -165,7 +165,7 @@ void Studio::reveal(int index) {
 void Studio::find() {
     auto& view = chat();
     if (findText.empty()) return show(Pane::Find);
-    auto after = std::max(view.reading.anchor, view.reading.cursor);
+    auto after = std::max(view.readingAnchor, view.readingCursor);
     for (int pass = 0; pass < 2; ++pass) {
         for (size_t i = pass ? 0 : after.post; i < view.posts.size(); ++i) {
             const auto& post = view.posts[i];
@@ -175,7 +175,7 @@ void Studio::find() {
             auto* result = SDL_strcasestr(start + offset, findText.c_str());
             if (!result) continue;
             int match = static_cast<int>(result - start);
-            view.reading = {{i, match}, {i, match + static_cast<int>(findText.size())}};
+            view.select({i, match}, {i, match + static_cast<int>(findText.size())});
             writing = false;
             scroll(post.top + Post::textTop + post.body.rowAt(match) * type.step - layout.feed.h / 3);
             refresh();
