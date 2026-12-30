@@ -2,7 +2,7 @@
 
 This standalone Linux x86-64 module runs **without a Codex session**. It does not send messages to a model. The C++20 [trace program](../native/queue/scenarios.cpp) supplies events and prints actual effects. The [assembly reducer](../native/queue/queue.S) decides which occurrence, if any, to dispatch, retry or return to an editor.
 
-The [Fósforo window](../native/prototype/TRY.md) links this reducer to the app-server. It starts one foreground turn at a time. In a project, **Ctrl+Enter** sends a one-shot intervention. Ordinary **Enter** during a turn keeps the draft. The window does not expose the reducer's retryable steering, queued backlog or reconnection policies.
+The [Phosphor window](../native/prototype/TRY.md) links this reducer to the app-server. It starts one foreground turn at a time. In a project turn you started, **Ctrl+Enter** sends a one-shot intervention. An automatic main turn has no local delivery row. Ordinary **Enter** during a turn keeps the draft. The window does not expose the reducer's retryable steering, queued backlog or reconnection policies.
 
 ## Build and run
 

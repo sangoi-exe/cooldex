@@ -64,7 +64,7 @@ Json send_first(Desk& desk, const std::string& text, const std::string& id = "al
 }
 
 void admit(Desk& desk, const Json& request, const char* id) {
-    respond(desk, request, {{"turn", {{"id", id}, {"status", "inProgress"}}}});
+    respond(desk, request, {{"turn", {{"id", id}, {"rootTurnId", id}, {"status", "inProgress"}}}});
 }
 
 void item(Desk& desk, const char* turn, const Json& data, const char* kind = "item/completed") {
@@ -225,7 +225,7 @@ void project_activity() {
     check(c.entries.size() == 2 && c.running_agents() == 1, "spawn completion is not child completion");
     child_turn(desk, "one", "inProgress");
     check(c.entries.size() == 2 && c.entries[1].text.find("/root/leitor") != std::string::npos &&
-          c.entries[1].status == "Em execução", "one named running child");
+          c.entries[1].status == "Running", "one named running child");
 
     Json search{{"type", "webSearch"}, {"id", "job"}, {"query", ""}, {"action", nullptr}, {"results", nullptr}};
     item(desk, "run", search, "item/started");
@@ -241,7 +241,7 @@ void project_activity() {
     search["results"] = Json::array({nullptr, 7, {{"title", 4}}, {{"type", "text_result"}, {"title", "Guia"},
                                        {"url", "https://example.org/rota"}, {"future", true}}});
     item(desk, "run", search);
-    check(c.entries[2].text == "ponto de partida\núltima parada\n\nFontes:\nGuia\nhttps://example.org/rota" &&
+    check(c.entries[2].text == "ponto de partida\núltima parada\n\nSources:\nGuia\nhttps://example.org/rota" &&
           desk.activity() == Activity::Waiting, "full multi-query and supplied source, not the abbreviated label");
     desk.receive({{"id", 92}, {"method", "item/commandExecution/requestApproval"},
                   {"params", {{"threadId", "child"}, {"turnId", "one"}, {"itemId", "cmd"},
@@ -259,8 +259,8 @@ void project_activity() {
     child_turn(desk, "one", "completed");
     spawn.update({{"kind", "completed"}, {"id", "done"}});
     item(desk, "run", spawn);
-    check(c.entries[3].text == "/root/leitor\nhttps://example.org/filho\n\nSem fontes informadas." &&
-          c.entries[1].status == "Concluído" && !c.running_agents(), "late attributed child result with no fabricated sources");
+    check(c.entries[3].text == "/root/leitor\nhttps://example.org/filho\n\nNo sources reported." &&
+          c.entries[1].status == "Completed" && !c.running_agents(), "late attributed child result with no fabricated sources");
     check(desk.threads()[0].entries.empty() && desk.take_changes().empty() && desk.take_output().empty(),
           "parked changes stay out of the current chat");
     check(desk.act("focus", 2).accepted && desk.take_changes().at(3), "pending replacement delivered upon return");
@@ -276,7 +276,7 @@ void child_identity() {
                   {"agentThreadId", "child"}, {"agentPath", "/root/leitor"}};
     item(desk, "run", activity);
     child_turn(desk, "first", "failed");
-    check(c.entries.at(1).text == "/root/leitor" && c.entries[1].status == "Falhou" && !c.running_agents(),
+    check(c.entries.at(1).text == "/root/leitor" && c.entries[1].status == "Failed" && !c.running_agents(),
           "late path metadata and actual child failure");
     activity.update({{"kind", "interacted"}, {"id", "note"}});
     item(desk, "run", activity);
@@ -285,10 +285,124 @@ void child_identity() {
     child_turn(desk, "first", "failed");
     activity.update({{"kind", "interrupted"}, {"id", "stop"}});
     item(desk, "run", activity);
-    check(c.running_agents() == 1 && c.entries.at(2).status == "Em execução", "each child run owns its terminal state");
+    check(c.running_agents() == 1 && c.entries.at(2).status == "Running", "each child run owns its terminal state");
     desk.disconnect("EOF");
-    check(!c.running_agents() && c.entries[1].status == "Falhou" && c.entries[2].status == "Sem confirmação",
+    check(c.lost_work && !c.running_agents() && c.entries[1].status == "Failed" && c.entries[2].status == "Unconfirmed",
           "only unresolved work loses confirmation");
+}
+
+void child_search(Desk& desk, const Json& search) {
+    desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "child"}, {"turnId", "read"}, {"item", search}}}});
+}
+
+void delayed_child_search() {
+    Json search{{"type", "webSearch"}, {"id", "search"}, {"query", "horários"}, {"action", nullptr},
+                {"results", Json::array({{{"title", "Estação"}, {"url", "https://example.org/ride"}}})}};
+    for (bool delayed_listener : {false, true}) {
+        auto desk = project(false, {.subagents = true, .web = true});
+        const auto& c = desk.threads()[1];
+        Json launch{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                    {"agentThreadId", "child"}, {"agentPath", "/root/reader"}};
+        item(desk, "run", launch);
+        if (!delayed_listener) child_turn(desk, "read", "inProgress");
+        terminal(desk, "run", "completed");
+        if (delayed_listener) {
+            launch.update({{"kind", "completed"}, {"id", "done"}});
+            item(desk, "run", launch);
+            child_turn(desk, "read", "inProgress");
+            check(!c.running_agents() && c.entries[1].status == "Completed", "delayed stream cannot restart a completed child");
+        } else {
+            check(desk.act("send", 2, "next").accepted, "new turn while child runs");
+            reject(desk, next(desk, "turn/start"), -32603);
+            check(c.running_agents() == 1 && !desk.act("send", 2, "retry").accepted, "only delivery is quarantined");
+        }
+        check(desk.act("focus", 1).accepted, "park project");
+        child_search(desk, search);
+        child_turn(desk, "read", "completed");
+        check(desk.act("focus", 2).accepted && c.entries[1].status == "Completed" &&
+              c.entries.back().text == "/root/reader\nhorários\n\nSources:\nEstação\nhttps://example.org/ride" &&
+              c.offline == !delayed_listener && desk.take_output().empty(), "late source and outcome belong to the prior turn");
+        desk.disconnect("EOF");
+        check(!c.lost_work && c.entries[1].status == "Completed", "a known outcome survives loss");
+    }
+}
+
+void invalid_first_search() {
+    for (bool child : {false, true}) {
+        auto desk = project(false, {.subagents = child, .web = true});
+        Json malformed{{"type", "webSearch"}, {"id", "invalid"}, {"query", "missing action"}};
+        if (child) {
+            child_turn(desk, "read", "inProgress");
+            child_search(desk, malformed);
+        } else item(desk, "run", malformed);
+        check(desk.auth() == "offline" && desk.take_output().empty() &&
+              desk.threads()[1].entries.back().role == "system", "incompatible search must disconnect cleanly");
+    }
+}
+
+void wake(Desk& desk, const char* root = "run") {
+    desk.receive({{"method", "turn/started"}, {"params", {{"threadId", "alpha"},
+                  {"turn", {{"id", "wake"}, {"rootTurnId", root}, {"status", "inProgress"}}}}}});
+}
+
+void automatic_work() {
+    auto desk = project(false, {.subagents = true, .web = true});
+    const auto& c = desk.threads()[1];
+    item(desk, "run", {{"type", "agentMessage"}, {"id", "ask"}, {"text", "Question"},
+                       {"questions", Json::array({{{"title", "Which route?"}}})}});
+    terminal(desk, "run", "completed");
+    wake(desk, "foreign");
+    check(!c.main_turn(), "unrelated root cannot start work");
+    wake(desk);
+    wake(desk);
+    check(c.entries.size() == 3 && !c.running && c.main_turn() && !desk.act("send", 2, "draft").accepted &&
+          !desk.act("respond", 2, "north", c.prompts.at(0).key).accepted && desk.take_output().empty(),
+          "one automatic turn, no local delivery or implicit steer");
+    check(desk.act("stop", 2, {}, c.main_turn()).accepted, "target automatic work");
+    auto stop = next(desk, "turn/interrupt");
+    check(stop.at("params") == Json{{"threadId", "alpha"}, {"turnId", "wake"}}, "stop only the resumed parent");
+    check(desk.act("focus", 1).accepted, "switch away from resumed project");
+    auto start = send_first(desk, "keep my draft", "beta");
+    admit(desk, start, "other");
+    reject(desk, stop, -32600);
+    item(desk, "wake", {{"type", "webSearch"}, {"id", "same"}, {"query", "timetable"}, {"action", nullptr}});
+    item(desk, "wake", {{"type", "agentMessage"}, {"id", "answer"}, {"text", "On time"}});
+    terminal(desk, "wake", "completed");
+    wake(desk);
+    check(c.entries[2].status == "Completed" && !c.main_turn() && !c.stopping && c.prompts.size() == 1 &&
+          c.entries.back().text == "On time" && c.entries[c.entries.size() - 2].text.starts_with("timetable"),
+          "parked wake receives its own results and cannot reopen");
+    check(desk.current() == 1 && desk.threads()[0].running && desk.threads()[0].entries.size() == 1 &&
+          desk.message().empty() && desk.activity() == Activity::Waiting && desk.take_output().empty(),
+          "automatic result and stop refusal cannot affect another foreground turn");
+}
+
+void wake_during_submission() {
+    enum class Reply { Joined, Separate, Rejected, Unknown };
+    for (auto reply : {Reply::Joined, Reply::Separate, Reply::Rejected, Reply::Unknown}) {
+        auto desk = project(false, {.subagents = true});
+        const auto& c = desk.threads()[1];
+        terminal(desk, "run", "completed");
+        check(desk.act("send", 2, "new input").accepted, "ordinary start");
+        auto start = next(desk, "turn/start");
+        wake(desk);
+        item(desk, "wake", {{"type", "agentMessage"}, {"id", "msg"}, {"text", "Resumed"}});
+        if (reply == Reply::Joined) {
+            item(desk, "wake", {{"type", "userMessage"}, {"clientId", start.at("params").at("clientUserMessageId")}});
+            respond(desk, start, {{"turn", {{"id", "wake"}, {"rootTurnId", "run"}, {"status", "inProgress"}}}});
+            check(c.running && !c.automatic && c.entries.at(2).status == "Recorded" && c.entries.size() == 4,
+                  "a joined start must share the same stream and recording receipt");
+        } else if (reply == Reply::Separate) {
+            terminal(desk, "wake", "completed");
+            admit(desk, start, "new");
+            check(c.running && !c.automatic && c.entries.back().text == "Resumed", "prior terminal must not finish the new start");
+        } else {
+            reject(desk, start, reply == Reply::Rejected ? -32602 : -32603);
+            check(c.automatic && !c.running && c.offline == (reply == Reply::Unknown) &&
+                  (c.hold != 0) == (reply == Reply::Rejected), "start failure must not discard observed work");
+        }
+        check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
+    }
 }
 
 void search_actions() {
@@ -298,13 +412,13 @@ void search_actions() {
                 {"action", {{"type", "findInPage"}, {"pattern", "estação"}, {"url", "https://example.org/mapa"}}}};
     item(desk, "run", search);
     item(desk, "run", search);
-    check(c.entries.size() == 2 && c.entries[1].text == "estação\nhttps://example.org/mapa\n\nSem fontes informadas.",
+    check(c.entries.size() == 2 && c.entries[1].text == "estação\nhttps://example.org/mapa\n\nNo sources reported.",
           "one result for a completed find, even without a start");
     search.update({{"id", "next"}, {"action", nullptr}, {"query", ""}});
     item(desk, "run", search, "item/started");
     terminal(desk, "run", "failed");
-    check(c.entries.at(2).status == "Sem confirmação" && c.entries[2].text == "Consulta ainda não informada." &&
-          c.entries[1].status == "Busca encerrada",
+    check(c.entries.at(2).status == "Unconfirmed" && c.entries[2].text == "Query not yet reported." &&
+          c.entries[1].status == "Search ended",
           "a failed turn does not invent a search outcome");
 }
 
@@ -328,17 +442,21 @@ void steering() {
     respond(desk, first, {{"turnId", "run"}});
     respond(desk, second, {{"turnId", "run"}});
     item(desk, "old", a);
-    check(c.entries.at(1).status == "Enviada" && c.entries.at(2).status == "Enviada", "ACK is not recording");
+    check(c.entries.at(1).status == "Sent" && c.entries.at(2).status == "Sent", "ACK is not recording");
     item(desk, "run", b);
-    check(c.entries[1].status == "Enviada" && c.entries[2].status == "Registrada", "exact steer receipt");
+    check(c.entries[1].status == "Sent" && c.entries[2].status == "Recorded", "exact steer receipt");
     reject(desk, steer(), -32602);
     auto edits = desk.take_restored();
     check(edits.size() == 1 && edits[0].slot == 2 && edits[0].text == "same" &&
           desk.take_restored().empty() && desk.take_output().empty(), "refused steer returned once");
+    auto late = steer();
+    auto pending = c.entries.size() - 1;
     terminal(desk, "run", "completed");
-    check(desk.act("focus", 1).accepted && c.entries[1].status == "Sem confirmação", "park project");
+    respond(desk, late, {{"turnId", "run"}});
+    check(c.entries[pending].status == "Unconfirmed", "a late acknowledgment is not a recording receipt");
+    check(desk.act("focus", 1).accepted && c.entries[1].status == "Unconfirmed", "park project");
     item(desk, "run", a);
-    check(c.entries[1].status == "Registrada" && desk.current() == 1 && desk.take_output().empty(), "late steer receipt, no retry");
+    check(c.entries[1].status == "Recorded" && desk.current() == 1 && desk.take_output().empty(), "late steer receipt, no retry");
 }
 
 void tools_and_approvals() {
@@ -384,17 +502,17 @@ void tools_and_approvals() {
     check(desk.activity() == Activity::Compact, "stale completion cannot end compaction");
     command.update({{"status", "completed"}, {"exitCode", 0}, {"aggregatedOutput", "README\n"}});
     item(desk, "run", command);
-    check(desk.activity() == Activity::Compact && c.entries[1].status == "Concluído · saída 0" &&
+    check(desk.activity() == Activity::Compact && c.entries[1].status == "Completed · exit code 0" &&
           c.entries[1].text == c.project + "\n$ ls -a\nREADME\n", "command snapshot during compaction");
     item(desk, "run", compact);
     check(desk.activity() == Activity::Tool, "patch still active");
     patch["status"] = "declined";
     item(desk, "run", patch);
-    check(c.entries.at(2).status == "Recusado" && desk.activity() == Activity::Waiting, "last tool completed");
+    check(c.entries.at(2).status == "Declined" && desk.activity() == Activity::Waiting, "last tool completed");
     item(desk, "run", {{"type", "commandExecution"}, {"id", "later"}, {"command", "sleep 1"},
                        {"cwd", c.project}, {"status", "inProgress"}}, "item/started");
     desk.disconnect("EOF");
-    check(c.entries.at(3).status == "Sem confirmação" && c.entries.at(2).status == "Recusado" &&
+    check(c.entries.at(3).status == "Unconfirmed" && c.entries.at(2).status == "Declined" &&
           desk.activity() == Activity::Stopped, "loss only retires unfinished tools");
 }
 
@@ -495,7 +613,7 @@ void streaming() {
     desk.receive(delta);
     check(c.starting && c.entries.size() == 1, "wait for real binding");
     admit(desk, rpc, "a");
-    check(c.running && c.entries[0].status == "Registrada" && c.entries.at(1).text == "Olá", "early stream");
+    check(c.running && c.entries[0].status == "Recorded" && c.entries.at(1).text == "Olá", "early stream");
     item(desk, "a", receipt);
     delta["params"]["delta"] = ", ";
     desk.receive(delta);
@@ -520,19 +638,19 @@ void streaming() {
     item(desk, "b", receipt);
     terminal(desk, "a", "interrupted");
     desk.receive(delta);
-    check(c.running && c.entries.size() == 4 && c.entries.back().status == "Enviada", "stale evidence ignored");
+    check(c.running && c.entries.size() == 4 && c.entries.back().status == "Sent", "stale evidence ignored");
     desk.act("stop", 1);
     reject(desk, next(desk, "turn/interrupt"), -32600);
     check(c.running && !c.stopping && desk.act("stop", 1).accepted, "stop refused, try again deliberately");
     auto late_stop = next(desk, "turn/interrupt");
     terminal(desk, "b", "interrupted");
-    check(!c.running && c.entries[3].status == "Sem confirmação" && c.entries[4].role == "system", "missing receipt");
+    check(!c.running && c.entries[3].status == "Unconfirmed" && c.entries[4].role == "system", "missing receipt");
     check(desk.act("new", 1).accepted && desk.current() == 2, "new slot");
     send_first(desk, "novo", "beta");
     reject(desk, late_stop, -32600);
     receipt["clientId"] = another.at("params").at("clientUserMessageId");
     item(desk, "b", receipt);
-    check(desk.threads()[0].entries[3].status == "Registrada" && desk.threads()[1].starting, "late parked receipt");
+    check(desk.threads()[0].entries[3].status == "Recorded" && desk.threads()[1].starting, "late parked receipt");
 }
 
 void stream_fragments() {
@@ -547,7 +665,7 @@ void stream_fragments() {
     admit(desk, rpc, "one");
     check(entries.at(1).text == "Não continue", "initial text plus early delta");
     terminal(desk, "one", "interrupted");
-    check(entries[1].text == "Não continue" && entries[1].status == "Parcial", "interrupted prefix remains visible");
+    check(entries[1].text == "Não continue" && entries[1].status == "Partial", "interrupted prefix remains visible");
 
     for (bool warned : {false, true}) {
         auto retry = connect();
@@ -568,7 +686,7 @@ void stream_fragments() {
         item(retry, "one", answer);
         if (warned) check(retry.activity() == Activity::Waiting, "replacement completed without reviving old activity");
         terminal(retry, "one", "completed");
-        check(messages.size() == 3 && messages[1].text == "continue" && messages[1].status == "Parcial" &&
+        check(messages.size() == 3 && messages[1].text == "continue" && messages[1].status == "Partial" &&
               messages[2].text == "Outra resposta." && messages[2].status.empty(), "keep incomplete and completed items distinct");
     }
 
@@ -604,7 +722,7 @@ void recovery() {
     check(stops == 1, "global disconnect retires the transport");
     admit(desk, rpc, "late");
     check(desk.auth() == "offline" && desk.threads()[1].entries[0].text == text &&
-          desk.threads()[1].entries[0].status == "Sem confirmação" && desk.act("focus", 1).accepted &&
+          desk.threads()[1].entries[0].status == "Unconfirmed" && desk.act("focus", 1).accepted &&
           !desk.act("send", 1, text).accepted && desk.take_output().empty(), "inspect after loss, never replay");
 }
 } // namespace
@@ -616,6 +734,10 @@ int main() {
     project(true);
     project_activity();
     child_identity();
+    delayed_child_search();
+    invalid_first_search();
+    automatic_work();
+    wake_during_submission();
     search_actions();
     steering();
     tools_and_approvals();

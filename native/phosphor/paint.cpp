@@ -91,29 +91,37 @@ std::string shortText(std::string_view text, int cells) {
     return std::string(text.data(), p) + (length ? "…" : "");
 }
 
+std::string pathTail(const std::string& path, int cells) {
+    if (cells <= 0) return {};
+    if (SDL_utf8strlen(path.c_str()) <= static_cast<size_t>(cells)) return path;
+    const char* start = path.c_str() + path.size();
+    for (int i = 1; i < cells; ++i) SDL_StepBackUTF8(path.c_str(), &start);
+    return std::string("…") + start;
+}
+
 const char* phase(cooldex::Activity state) {
     using enum cooldex::Activity;
     switch (state) {
-    case Idle: return "PRONTO";
-    case Waiting: return "AGUARDANDO";
-    case Streaming: return "ESCREVENDO";
-    case Tool: return "EXECUTANDO";
-    case Decision: return "SUA VEZ";
-    case Compact: return "COMPACTANDO";
-    case Complete: return "CONCLUÍDO";
-    case Stopped: return "INTERROMPIDO";
+    case Idle: return "READY";
+    case Waiting: return "WAITING";
+    case Streaming: return "WRITING";
+    case Tool: return "RUNNING";
+    case Decision: return "YOUR TURN";
+    case Compact: return "COMPACTING";
+    case Complete: return "COMPLETE";
+    case Stopped: return "STOPPED";
     }
     return "";
 }
 
 const char* speaker(const std::string& role) {
-    if (role == "user") return "VOCÊ";
+    if (role == "user") return "YOU";
     if (role == "agent") return "COOLDEX";
-    if (role == "file") return "ARQUIVOS";
-    if (role == "command") return "COMANDO";
-    if (role == "subagent") return "SUBAGENTE";
-    if (role == "web") return "BUSCA WEB";
-    return "SISTEMA";
+    if (role == "file") return "FILES";
+    if (role == "command") return "COMMAND";
+    if (role == "subagent") return "SUBAGENT";
+    if (role == "web") return "WEB SEARCH";
+    return "SYSTEM";
 }
 } // namespace
 
@@ -147,10 +155,10 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
         }
     }
     if (pen.clip(box)) {
-        std::string footer = "Esc  voltar   ↑↓  escolher   PgUp/Dn  ler";
+        std::string footer = "Esc  Back   ↑↓  Choose   PgUp/Dn  Scroll";
         if (panel.actions.size() > static_cast<size_t>(panel.rows))
             footer += "   " + std::to_string(panel.first + 1) + "–" + std::to_string(panel.first + panel.rows) +
-                      " de " + std::to_string(panel.actions.size());
+                      " of " + std::to_string(panel.actions.size());
         if (!toast.empty()) footer = toast;
         pen.label(box.x + 24, box.y + box.h - 22, shortText(footer, (box.w - 48) / 8), small, toast.empty() ? soft : amber);
     }
@@ -158,7 +166,7 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
         if (!pen.clip(rect)) continue;
         const bool back = control.action == Action::Back;
         bool active = control == hot || (!back && panel.focus == control.index);
-        std::string name = back ? "Esc  Voltar" : panel.actions[control.index].label;
+        std::string name = back ? "Esc  Back" : panel.actions[control.index].label;
         if (auto* allowed = panel.projectOption(control.index))
             name = (*allowed ? "[x] " : "[ ] ") + name;
         pen.panel(rect, active ? raised : Bevel{black, edge, edge});
@@ -186,27 +194,28 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
         if (workspaceOpen) {
             const bool attention = !c.prompts.empty() || c.offline;
             const char* status = phase(seen.activity);
-            if (c.stopping) status = "PARANDO";
-            if (c.hold) status = "RECUSADO";
-            if (c.offline) status = "OFFLINE";
+            if (c.hold) status = "SEND ON HOLD";
+            if (c.offline) status = desk.auth() == "offline" ? "OFFLINE" : "SEND BLOCKED";
+            if (c.automatic) status = "AUTO-RESUMED";
+            if (c.stopping) status = "STOPPING";
             int left = width - 314;
             pen.fill({left, 28, 8, 8}, attention ? amber : bright);
             pen.label(left + 19, 32, status, small, attention ? amber : soft);
             pen.fill({width - 169, 21, 1, 22}, edge);
-        } else pen.label(width - 153, 32, "PERFIL PRIVADO", small, soft);
+        } else pen.label(width - 153, 32, "PRIVATE PROFILE", small, soft);
     }
     if (!workspaceOpen) {
         if (pen.clip({0, 64, width, height - 64})) {
             pen.fill({0, 64, width, height - 64}, black);
             auto auth = desk.auth();
-            std::string status = "Iniciando o serviço de conversa...";
-            if (auth == "signedOut") status = "O link de login será copiado. Use o navegador da sua escolha.";
-            if (auth == "loginStarting") status = "Preparando o link de login...";
-            if (auth == "checking") status = "Verificando a conta...";
-            if (auth == "cancelling") status = "Cancelando a tentativa...";
-            if (auth == "waiting") status = desk.can_copy_login() ? "Copie o link e entre no navegador." : "Link indisponível. Cancele esta tentativa.";
+            std::string status = "Starting chat service...";
+            if (auth == "signedOut") status = "We’ll copy the sign-in link. Use your preferred browser.";
+            if (auth == "loginStarting") status = "Preparing sign-in link...";
+            if (auth == "checking") status = "Checking your account...";
+            if (auth == "cancelling") status = "Canceling sign-in...";
+            if (auth == "waiting") status = desk.can_copy_login() ? "Copy the link and sign in using your browser." : "Link unavailable. Cancel sign-in and try again.";
             if (auth == "waiting" && !loginNote.empty()) status = loginNote;
-            if (auth == "offline") status = "Sem conexão. Feche e reabra o Cooldex.";
+            if (auth == "offline") status = "Disconnected. Close and reopen Cooldex.";
             pen.label(width / 2, height / 2 - 62, "ChatGPT", type.title.get(), white, true);
             pen.label(width / 2, height / 2 - 21, status, label, loginError ? amber : soft, true);
             pen.label(width / 2, height - 42, shortText(desk.message(), (width - 60) / 8), small, amber, true);
@@ -216,7 +225,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.fill({0, 64, layout.rail, height - 64}, rail);
             pen.fill({layout.rail - 1, 64, 1, height - 64}, edge);
             if (wide) {
-                pen.label(24, 180, "CONVERSAS", small, soft);
+                pen.label(24, 180, "CHATS", small, soft);
                 pen.label(213, 180, std::to_string(chats.size()) + "/8", small, muted);
                 if (rideBox().w) coaster.draw(pen.canvas, height - 51);
                 pen.fill({0, height - 50, layout.rail - 1, 1}, edge);
@@ -226,15 +235,16 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.fill({layout.rail, 64, width - layout.rail, 76}, black);
             int reserved = (thread.bookmark ? 138 : 0) + (c.prompts.empty() ? 60 : 164);
             pen.label(field.x, 92, shortText(c.title, (field.w - reserved) / 12), type.title.get(), white);
-            std::string subtitle = "Just Chatting  ·  sem acesso ao projeto";
+            std::string subtitle = "Just Chatting  ·  No project access";
             if (!c.project.empty()) {
-                subtitle = "Agente  ·  Subagentes: ";
-                if (c.project_tools.subagents) subtitle += "sim (" + std::to_string(seen.agents[desk.current() - 1]) + " em curso)";
-                else subtitle += "não";
-                subtitle += c.project_tools.web ? "  ·  Web: sim" : "  ·  Web: não";
-                subtitle += "  ·  " + c.project;
+                const auto& work = seen.work[desk.current() - 1];
+                subtitle = c.project_tools.subagents ? "Agent · Subagents on" : "Agent · Subagents off";
+                if (work.lost) subtitle += " · Tracking lost";
+                else if (c.project_tools.subagents) subtitle += " · " + std::to_string(work.agents) + " running";
+                subtitle += c.project_tools.web ? " · Web on · " : " · Web off · ";
+                subtitle += pathTail(c.project, field.w / 8 - static_cast<int>(SDL_utf8strlen(subtitle.c_str())));
             }
-            pen.label(field.x, 122, shortText(subtitle, field.w / 8), small, soft);
+            pen.label(field.x, 122, subtitle, small, c.lost_work ? amber : soft);
             pen.fill({field.x, 139, field.w, 1}, edge);
         }
         if (pen.clip(layout.feed)) {
@@ -260,10 +270,10 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             }
             if (thread.posts.empty()) {
                 int middle = layout.feed.y + layout.feed.h / 2;
-                pen.label(field.x, middle - 28, c.project.empty() ? "Just Chatting" : "Projeto aberto", type.title.get(), white);
-                pen.label(field.x, middle + 10, c.project.empty() ? "O que você quer perguntar ao ChatGPT?" :
-                          "Comandos e edições na pasta. Comandos sem rede por padrão.", small, soft);
-                pen.label(field.x, middle + 42, "F1  atalhos    F2  conversas    Ctrl+F  buscar", small, muted);
+                pen.label(field.x, middle - 28, c.project.empty() ? "Just Chatting" : "Project open", type.title.get(), white);
+                pen.label(field.x, middle + 10, c.project.empty() ? "What would you like to ask ChatGPT?" :
+                          "Run commands and edit files. Shell network off by default.", small, soft);
+                pen.label(field.x, middle + 42, "F1  Shortcuts    F2  Chats    Ctrl+F  Find", small, muted);
             }
             if (maxScroll()) pen.fill(thumb(), 0xff43785a);
         }
@@ -273,10 +283,11 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             Color border = composing ? 0xff59af79 : edge;
             pen.panel(field, {rail, border, border});
             pen.icon(field.x + 13, layout.input.y + type.step / 2 - 8, chevron, bright);
-            std::string hint = "Enter  enviar     Shift+Enter  nova linha";
-            if (c.starting) hint = "Iniciando...  O rascunho fica com você.";
-            if (c.running) hint = c.project.empty() ? "Esc  parar    Rascunho preservado" : "Ctrl+Enter  intervir     Esc  parar";
-            if (c.running && c.project_tools.subagents) hint += " turno";
+            std::string hint = "Enter  Send     Shift+Enter  New line";
+            if (c.starting) hint = "Starting...  Draft kept.";
+            if (c.running) hint = c.project.empty() ? "Esc  Stop    Draft kept" : "Ctrl+Enter  Intervene     Esc  Stop";
+            if (c.running && c.project_tools.subagents) hint += " turn";
+            if (c.automatic) hint = "Resumed automatically. Esc  Stop turn";
             if (!desk.message().empty()) hint = desk.message();
             if (!toast.empty()) hint = toast;
             const int room = field.w - (thread.saved.empty() ? 0 : 160);
@@ -284,7 +295,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             if (pen.clip(layout.input)) {
                 if (thread.draft.bytes.empty() && composition.empty())
                     pen.label(layout.input.x + type.cell + 4, layout.input.y + type.step / 2,
-                              layout.input.w >= type.cell * 25 ? "Escreva uma mensagem..." : "Mensagem...", type.body.get(), muted);
+                              layout.input.w >= type.cell * 25 ? "Write a message..." : "Message...", type.body.get(), muted);
                 int cursor = composing && thread.editing.empty() ? thread.editing.cursor : -1;
                 thread.draft.paint(target, type, layout.input.x, layout.input.y - thread.draftRow * type.step, white, thread.editing, cursor);
                 if (!composition.empty() && panel.kind == Pane::None) {
@@ -321,37 +332,50 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.label(rect.x + rect.w / 2, cy, std::to_string(zoom) + "%", label, active ? bright : white, true);
             break;
         case Action::New: button(wide ? "Just Chatting" : "", raised, bright, &plus); break;
-        case Action::Project: button(wide ? "Abrir projeto" : "", {rail, edge, edge}, body, &folder); break;
+        case Action::Project: button(wide ? "Open project" : "", {rail, edge, edge}, body, &folder); break;
         case Action::Help:
-            pen.label(rect.x + 8, cy, wide ? "F1  Ajuda" : "F1", small, active ? bright : soft);
-            if (wide) pen.label(163, cy, "FÓSFORO", small, muted);
+            pen.label(rect.x + 8, cy, wide ? "F1  Help" : "F1", small, active ? bright : soft);
+            if (wide) pen.label(163, cy, "PHOSPHOR", small, muted);
             break;
         case Action::Switch: {
             if (selected || active) pen.fill(rect, selected ? 0xff193f2b : surface);
             if (selected) pen.fill({rect.x, rect.y, 3, rect.h}, bright);
             const auto& slot = desk.threads()[control.index];
-            const auto agents = seen.agents[control.index];
+            const auto& work = seen.work[control.index];
             if (wide) {
                 pen.icon(rect.x + 14, cy - 8, slot.project.empty() ? bubble : folder, selected ? bright : soft);
-                pen.label(rect.x + 42, cy, shortText(slot.title, agents ? 15 : 19), label, selected ? bright : body);
-                if (agents) pen.label(rect.x + rect.w - 24, cy, "+" + std::to_string(agents), small, amber, true);
-            } else pen.label(rect.x + rect.w / 2, cy, std::to_string(control.index + 1), label, selected ? bright : body, true);
-            if (!wide && agents) pen.fill({rect.x + rect.w - 9, cy - 3, 6, 6}, amber);
+                std::string badge;
+                if (work.lost) badge = "Unknown";
+                else {
+                    if (work.automatic) badge = "Auto";
+                    if (work.agents) badge += "+" + std::to_string(work.agents);
+                }
+                int available = rect.w - 52 - static_cast<int>(badge.size()) * 8;
+                pen.label(rect.x + 42, cy, shortText(slot.title, available / 9), label, selected ? bright : body);
+                pen.label(rect.x + 46 + available, cy, badge, small, amber);
+            } else {
+                pen.label(rect.x + rect.w / 2, cy, std::to_string(control.index + 1), label, selected ? bright : body, true);
+                if (work.lost) pen.label(rect.x + 5, cy, "?", small, amber);
+                else {
+                    if (work.automatic) pen.label(rect.x + 5, cy, "A", small, amber);
+                    if (work.agents) pen.fill({rect.x + rect.w - 9, cy - 3, 6, 6}, amber);
+                }
+            }
             break;
         }
-        case Action::Submit: button("Enviar", glow, black, &send); break;
+        case Action::Submit: button("Send", glow, black, &send); break;
         case Action::Stop:
-            button(c.project_tools.subagents ? "Parar turno" : "Parar", {0xff2d2819, 0xff77653d, 0xff514127}, amber,
+            button(c.project_tools.subagents ? "Stop turn" : "Stop", {0xff2d2819, 0xff77653d, 0xff514127}, amber,
                    c.project_tools.subagents ? nullptr : &stop);
             break;
-        case Action::Intervene: button("Intervir", raised, bright); break;
-        case Action::Latest: button("Ir ao fim", raised, bright, &down); break;
-        case Action::Pending: button("F8  Responder", {0xff2d2819, 0xff77653d, 0xff514127}, amber); break;
-        case Action::Saved: button("F7  Rascunhos", raised, bright); break;
-        case Action::Release: button("Liberar", raised, amber); break;
-        case Action::Login: button("Entrar com ChatGPT", glow, black); break;
-        case Action::Link: button("Copiar link", glow, black); break;
-        case Action::Cancel: button("Cancelar login", raised, white); break;
+        case Action::Intervene: button("Intervene", raised, bright); break;
+        case Action::Latest: button("Jump to end", raised, bright, &down); break;
+        case Action::Pending: button("F8  Review", {0xff2d2819, 0xff77653d, 0xff514127}, amber); break;
+        case Action::Saved: button("F7  Drafts", raised, bright); break;
+        case Action::Release: button("Release", raised, amber); break;
+        case Action::Login: button("Sign in with ChatGPT", glow, black); break;
+        case Action::Link: button("Copy link", glow, black); break;
+        case Action::Cancel: button("Cancel sign-in", raised, white); break;
         case Action::Find: case Action::Copy:
             if (active) pen.fill(rect, surface);
             pen.icon(rect.x + (rect.w - 16) / 2, cy - 8, control.action == Action::Find ? search : copyMark, active ? bright : soft);

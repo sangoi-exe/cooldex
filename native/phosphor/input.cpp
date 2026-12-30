@@ -49,7 +49,7 @@ void Studio::insert(std::string_view value) {
         } else clean += value[i];
     }
     if (panel.kind == Pane::Project && clean.find('\n') != clean.npos)
-        return flash("Informe o caminho em uma só linha.");
+        return flash("Enter the path on one line.");
     editor().replace(type, editWidth(), clean);
     editChanged();
 }
@@ -57,7 +57,7 @@ void Studio::insert(std::string_view value) {
 bool Studio::copy(std::string_view value) {
     if (value.empty()) return false;
     bool copied = SDL_SetClipboardText(std::string(value).c_str());
-    flash(copied ? "Texto copiado" : "Falha ao copiar");
+    flash(copied ? "Text copied" : "Couldn’t copy text");
     return copied;
 }
 
@@ -90,7 +90,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
     if (key == SDLK_ESCAPE) {
         if (modal) return dismiss();
         if (desk.auth() == "waiting") return activate({Action::Cancel});
-        if (c.running) return activate({Action::Stop, 0, c.running});
+        if (c.main_turn()) return activate({Action::Stop, 0, c.main_turn()});
         focus = {};
         return refresh();
     }
@@ -115,6 +115,10 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
     } else {
         if (key == SDLK_F1) return show(Pane::Help);
+        if (ctrl && enter && workspaceOpen) {
+            if (c.running && !c.stopping && !c.project.empty()) return activate({Action::Intervene, 0, c.running});
+            return flash("Intervene only during a project turn you started.");
+        }
         if (enter && focus.action != Action::None) return activate(focus);
         if (!workspaceOpen) {
             if (enter && desk.auth() == "signedOut") return activate({Action::Login});
@@ -123,7 +127,6 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
         if (ctrl && key >= SDLK_1 && key <= SDLK_8 && key - SDLK_1 < chats.size())
             return activate({Action::Switch, static_cast<int>(key - SDLK_1)});
-        if (ctrl && enter) return activate({Action::Intervene, 0, c.running});
         if (ctrl) {
             switch (key) {
             case SDLK_N: return activate({Action::New});
@@ -148,7 +151,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
         if (enter) {
             if (shift) return insert("\n");
-            if (c.running || c.starting) return flash("Rascunho mantido. Aguarde o fim do turno.");
+            if (c.main_turn() || c.starting) return flash("Draft kept. Wait for the turn to finish.");
             return activate({Action::Submit});
         }
         if (!writing) {

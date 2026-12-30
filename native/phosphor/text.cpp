@@ -28,7 +28,7 @@ std::vector<int> boundaries(const std::string& bytes, int from) {
     std::unique_ptr<UText, decltype(&utext_close)> text(
         utext_openUTF8(nullptr, bytes.data() + from, bytes.size() - from, &status), utext_close);
     std::unique_ptr<UBreakIterator, decltype(&ubrk_close)> breaks(
-        ubrk_open(UBRK_CHARACTER, "pt_BR", nullptr, 0, &status), ubrk_close);
+        ubrk_open(UBRK_CHARACTER, "en_US", nullptr, 0, &status), ubrk_close);
     if (U_SUCCESS(status)) ubrk_setUText(breaks.get(), text.get(), &status);
     if (U_FAILURE(status)) throw std::runtime_error(u_errorName(status));
     std::vector<int> result;

@@ -36,62 +36,62 @@ void Studio::show(Pane pane, Word key) {
     auto& choices = panel.actions;
     switch (pane) {
     case Pane::Help:
-        panel.title = "Atalhos";
-        body = "Ctrl+N   Just Chatting, sem projeto\nCtrl+O   Abrir projeto no modo agente\n"
-               "F2       Escolher conversa por nome ou número\nCtrl+1 a 8   Trocar de conversa\n"
-               "Ctrl+F   Buscar no histórico    F3   Próxima ocorrência\nF7       Rascunhos recuperados\n"
-               "F8       Perguntas e autorizações\n\n"
-               "Enter    Enviar     Shift+Enter   Nova linha\nCtrl+Enter   Intervir no turno do agente\n"
-               "Esc      Fechar painel ou interromper o turno\nTab / Shift+Tab   Mudar o foco\n"
-               "Ctrl+Z / Ctrl+Shift+Z   Desfazer / refazer\nCtrl+C / Ctrl+V   Copiar / colar\n"
-               "PgUp / PgDn   Rolar    Ctrl+End   Ir ao fim\nCtrl++ / Ctrl+- / Ctrl+0   Zoom do texto\n"
-               "Ctrl+Q   Sair\n\nAs conversas são temporárias. Liberar envio não reenvia o texto.";
+        panel.title = "Shortcuts";
+        body = "Ctrl+N   Just Chatting (no project)\nCtrl+O   Open project in agent mode\n"
+               "F2       Choose a chat by name or number\nCtrl+1–8     Switch chats\n"
+               "Ctrl+F   Find in chat    F3   Find next\nF7       Recovered drafts\n"
+               "F8       Questions and approvals\n\n"
+               "Enter    Send       Shift+Enter   New line\nCtrl+Enter   Intervene in a project turn you started\n"
+               "Esc      Close panel or stop the main turn\nTab / Shift+Tab   Move focus\n"
+               "Ctrl+Z / Ctrl+Shift+Z   Undo / redo\nCtrl+C / Ctrl+V   Copy / paste\n"
+               "PgUp / PgDn   Scroll    Ctrl+End   Jump to end\nCtrl++ / Ctrl+- / Ctrl+0   Text zoom\n"
+               "Ctrl+Q   Quit\n\nChats are temporary. Release lets you send again. It does not resend your message.";
         break;
     case Pane::Find:
-        panel.title = "Buscar na conversa";
+        panel.title = "Find in chat";
         panel.field = true;
         panel.draft.bytes = findText;
         panel.editing = {0, panel.draft.size()};
-        body = "Digite um trecho. Pressione F3 para continuar a busca.";
-        choices.push_back({"Localizar", ""});
+        body = "Enter text to find. Press F3 for the next match.";
+        choices.push_back({"Find", ""});
         break;
     case Pane::Picker:
-        panel.title = "Conversas";
+        panel.title = "Chats";
         panel.field = true;
-        body = "Filtre por nome ou número. Use ↑ e ↓ para escolher.";
+        body = "Filter by name or number. Use ↑ and ↓ to choose.";
         filter();
         break;
     case Pane::Drafts:
-        panel.title = "Rascunhos recuperados";
-        body = chat().saved.empty() ? "Nenhum rascunho extra nesta conversa." : "Escolha um rascunho para inspecionar.";
+        panel.title = "Recovered drafts";
+        body = chat().saved.empty() ? "No recovered drafts in this chat." : "Choose a draft to review.";
         for (const auto& draft : chat().saved) choices.push_back({draft, ""});
         break;
     case Pane::Draft:
-        panel.title = "Rascunho recuperado";
+        panel.title = "Recovered draft";
         body = chat().saved.at(key);
-        choices = {{"Editar e guardar o rascunho atual", ""}, {"Copiar", ""}};
+        choices = {{"Edit this draft and save the current one", ""}, {"Copy", ""}};
         break;
     case Pane::Project:
-        panel.title = "Abrir projeto";
+        panel.title = "Open project";
         panel.field = true;
-        body = "Cole o caminho absoluto de uma pasta no Linux.\n\n"
-               "O agente pode executar comandos e gravar no projeto. Pode ler arquivos fora da pasta. "
-               "Comandos começam sem rede. Cada exceção exige sua decisão.";
-        choices.push_back({"Conferir pasta", ""});
+        body = "Paste the absolute path to a Linux folder.\n\n"
+               "The agent can run commands, edit the project and read files outside the folder. "
+               "Commands start without network access. You decide on each exception.";
+        choices.push_back({"Review folder", ""});
         break;
     case Pane::ConfirmProject:
-        panel.title = "Projeto do agente";
+        panel.title = "Agent project";
         break;
     case Pane::Inbox:
-        panel.title = "Pendências";
-        body = session().prompts.empty() ? "Nenhuma solicitação pendente." : "Escolha uma solicitação para examinar.";
+        panel.title = "Review";
+        body = session().prompts.empty() ? "No pending requests." : "Choose a request to review.";
         for (const auto& p : session().prompts)
             choices.push_back({p.title, std::to_string(p.key)});
         break;
     case Pane::Reply: {
         const auto& p = *prompt(key);
         bool approval = p.kind == cooldex::PromptKind::Approval;
-        panel.title = approval ? "Autorizar uma ação" : "Pergunta do agente";
+        panel.title = approval ? "Review an action" : "Agent question";
         body = p.title + "\n\n" + p.detail;
         if (p.kind == cooldex::PromptKind::Async) {
             for (const auto& option : p.choices) body += "\n• " + option.label;
@@ -101,21 +101,23 @@ void Studio::show(Pane pane, Word key) {
             auto it = chat().replies.find(key);
             panel.draft.bytes = it == chat().replies.end() ? p.draft : it->second;
             panel.editing.move(panel.draft.size());
-            choices.push_back({"Enviar resposta escrita", ""});
+            choices.push_back({"Send written answer", ""});
         }
         choices.insert(choices.end(), p.choices.begin(), p.choices.end());
-        if (!approval) choices.push_back({"Pular pergunta", ""});
+        if (!approval) choices.push_back({"Skip question", ""});
         break;
     }
     case Pane::Exit: {
-        panel.title = "Sair do Cooldex?";
-        body = "As conversas temporárias e os rascunhos serão descartados. O login continuará salvo.";
-        if (session().running || session().starting)
-            body += "\n\nHá um turno ativo. Fechar a janela não garante que o processamento será interrompido.";
-        if (std::ranges::any_of(seen.agents, [](size_t count) { return count > 0; }))
-            body += "\n\nHá subagentes ativos. Fechar a janela não garante que eles parem.";
-        if (!session().prompts.empty()) body += "\nHá decisões ou perguntas pendentes.";
-        choices = {{"Ficar", ""}, {"Sair e descartar", ""}};
+        panel.title = "Quit Cooldex?";
+        body = "You’ll lose temporary chats and drafts. You’ll stay signed in.";
+        if (session().running || session().starting || std::ranges::any_of(seen.work, &Observation::automatic))
+            body += "\n\nA main turn is active. Quitting may not stop it.";
+        if (std::ranges::any_of(seen.work, &Observation::agents))
+            body += "\n\nSubagents are running. Quitting may not stop them.";
+        if (std::ranges::any_of(seen.work, &Observation::lost))
+            body += "\n\nConnection lost. Some work may still be running.";
+        if (!session().prompts.empty()) body += "\nYou have pending questions or approvals.";
+        choices = {{"Stay", ""}, {"Quit and discard", ""}};
         panel.focus = 0;
         break;
     }
@@ -184,7 +186,7 @@ void Studio::find() {
             return;
         }
     }
-    flash("Nenhum resultado nesta conversa.");
+    flash("No matches in this chat.");
 }
 
 bool* Panel::projectOption(int index) {
@@ -208,18 +210,18 @@ void Studio::choose(int index) {
         std::error_code error;
         const fs::path path(panel.draft.bytes);
         if (!path.is_absolute() || !fs::is_directory(path, error))
-            return flash("Informe uma pasta existente com caminho absoluto.");
+            return flash("Enter the absolute path to an existing folder.");
         auto canonical = fs::canonical(path, error);
-        if (error) return flash("Não foi possível resolver a pasta.");
+        if (error) return flash("Couldn’t resolve the folder path.");
         show(Pane::ConfirmProject);
-        panel.info.bytes = canonical.string() + "\nO agente pode editar a pasta e ler fora dela.\n"
-            "O shell começa sem rede. Use F8 para exceções.\n"
-            "Subagentes não recebem exceções.\n"
-            "Parar o turno não interrompe os subagentes.";
-        panel.actions = {{"Trocar pasta", ""},
-                         {"Subagentes · usam cota e podem editar o projeto", ""},
-                         {"Busca web · pode enviar texto recente da conversa", ""},
-                         {"Abrir como agente", canonical.string()}};
+        panel.info.bytes = canonical.string() + "\nThe agent can edit here and read outside this folder.\n"
+            "Shell network off by default. F8 reviews exceptions.\n"
+            "No exceptions for subagents.\n"
+            "Stopping the turn may not stop subagents.";
+        panel.actions = {{"Change folder", ""},
+                         {"Subagents · Use quota and may edit project files", ""},
+                         {"Web search · May send recent chat text to the service", ""},
+                         {"Open as agent", canonical.string()}};
         panel.focus = 0;
         layoutPanel();
         return;

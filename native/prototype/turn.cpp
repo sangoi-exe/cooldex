@@ -6,7 +6,8 @@
 
 namespace cooldex {
 namespace {
-constexpr auto retry_notice = "O servidor está tentando retomar a resposta.";
+constexpr auto retry_notice = "The server is trying to resume the response.";
+constexpr auto intervention_pending = "Sending intervention";
 
 std::string client_id(Word attempt) {
     return "cooldex-" + std::to_string(attempt);
@@ -15,12 +16,12 @@ std::string client_id(Word attempt) {
 std::string failure_reason(const Json& turn) {
     if (turn.contains("error") && turn.at("error").contains("codexErrorInfo")) {
         const auto& code = turn.at("error").at("codexErrorInfo");
-        if (code == "unauthorized") return "A conta não autorizou a resposta. Verifique o acesso ao Codex.";
+        if (code == "unauthorized") return "Your account didn’t authorize the response. Check your Codex access.";
         if (code == "usageLimitExceeded" || code == "rateLimitExceeded")
-            return "Limite de uso atingido. Tente novamente mais tarde.";
-        if (code == "contextWindowExceeded") return "A conversa atingiu o limite de contexto. Inicie outra conversa.";
+            return "Usage limit reached. Try again later.";
+        if (code == "contextWindowExceeded") return "Context limit reached. Start a new conversation.";
     }
-    return "Não foi possível concluir a resposta. A mensagem não será reenviada automaticamente.";
+    return "The response didn’t finish. Cooldex won’t resend the message automatically.";
 }
 
 bool definite_refusal(const Json& frame) {
@@ -116,18 +117,20 @@ Effect Desk::fact(Event event) {
 }
 
 Result Desk::submit(const std::string& text, bool intervene, const Prompt* answer) {
+    if (current_thread().automatic)
+        return {false, "The agent resumed work. Your draft is still here."};
     auto first = text.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {false, "Digite uma mensagem antes de enviar."};
+    if (first == std::string::npos) return {false, "Enter a message first."};
     Event input{Word(intervene ? Q_INTERVENE : Q_ENTER), selected, ++sequence, Word(answer ? Q_ANSWER : Q_PROMPT)};
     Effect effect{};
     auto result = cooldex_queue_step(&book, &input, &effect);
-    if (result == Q_FULL) return {false, "Há envios sem confirmação demais. Inicie outra conversa."};
+    if (result == Q_FULL) return {false, "Too many unconfirmed messages. Start a new conversation."};
     if (result != Q_OK || effect.kind != static_cast<Word>(intervene ? Q_STEER : Q_START))
         throw std::logic_error("The selected slot must match the delivery requested");
 
     auto& c = current_thread();
     notice.clear();
-    const auto index = c.add({"user", text, intervene ? "Intervenção" : "Iniciando", effect.id, effect.attempt});
+    const auto index = c.add({"user", text, intervene ? intervention_pending : "Starting", effect.id, effect.attempt});
     if (answer) pending_answers.emplace(effect.attempt, *answer);
     if (intervene) {
         auto params = turn_input(c, c.entries[index], answer);
@@ -165,8 +168,14 @@ void Desk::restore(Word slot, size_t index, Effect effect) {
     } else {
         restored.push_back({slot, effect.source, entry.text});
     }
-    entry.status = "Devolvida";
+    entry.status = "Returned";
     c.touch(index);
+}
+
+void Desk::replay_early() {
+    // The reply can join a server-initiated turn, start a different one, or
+    // fail. Only after that decision can we associate buffered work correctly.
+    for (const auto& event : std::exchange(early, {})) receive(event);
 }
 
 void Desk::refuse_start() {
@@ -176,8 +185,8 @@ void Desk::refuse_start() {
     c.hold = c.starting;
     c.starting = 0;
     c.terminal = Activity::Stopped;
-    early.clear();
-    notice = "Envio recusado. Confira o rascunho e libere o envio.";
+    notice = "Message rejected. Check your draft and select Release.";
+    replay_early();
 }
 
 void Desk::steer_reply(const Request& pending, const Json& frame) {
@@ -189,26 +198,30 @@ void Desk::steer_reply(const Request& pending, const Json& frame) {
     if (frame.contains("error") && definite_refusal(frame)) {
         restore(pending.slot, index, fact({Q_REJECT, pending.slot, pending.token}));
         c.awaiting_receipt.erase(it);
-        if (selected == pending.slot) notice = "Intervenção recusada. O texto foi devolvido.";
+        if (selected == pending.slot) notice = "Intervention rejected. Your text was returned.";
         return;
     }
     if (frame.contains("error") || frame.at("result").at("turnId") != it->second.turn) {
         fact({Q_UNCERTAIN, pending.slot, pending.token});
-        entry.status = "Sem confirmação";
-    } else if (entry.status == "Intervenção") {
-        entry.status = "Enviada";
+        entry.status = "Unconfirmed";
+    } else if (entry.status == intervention_pending) {
+        entry.status = "Sent";
     }
     c.touch(index);
 }
 
 void Desk::turn_reply(const Request& pending, const Json& frame) {
     if (pending.method == "turn/steer") return steer_reply(pending, frame);
-    auto& c = current_thread();
+    auto& c = conversations.at(pending.slot - 1);
     if (pending.method == "turn/interrupt") {
-        if (pending.slot == selected && pending.token == c.stopping && frame.contains("error")) {
-            fact({Q_INTERRUPT_REFUSED, selected, pending.token});
+        if (pending.token == c.main_turn() && c.stopping && frame.contains("error")) {
+            if (c.running) {
+                fact({Q_INTERRUPT_REFUSED, pending.slot, c.stopping});
+                notice = "The server declined the stop request. The turn is still running.";
+            } else {
+                c.add({"system", "The server declined the stop request.", ""});
+            }
             c.stopping = 0;
-            notice = "O servidor recusou a interrupção. A resposta continua.";
         }
         return; // An acknowledgement doesn't establish the terminal outcome.
     }
@@ -219,35 +232,35 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         if (id.empty() || std::any_of(conversations.begin(), conversations.end(),
                                       [&](const auto& other) { return other.thread_id == id; }) ||
             !matches_scope(result, c.project, work))
-            return disconnect("O servidor não confirmou as permissões. Nenhum texto foi enviado.");
+            return disconnect("The server didn’t confirm permissions. No text was sent.");
         c.thread_id = std::move(id);
         return start_turn();
     }
     if (frame.contains("error")) {
         if (definite_refusal(frame)) return refuse_start();
         fact({Q_DISCONNECT, selected});
-        c.entries.at(prompt).status = "Sem confirmação";
+        c.entries.at(prompt).status = "Unconfirmed";
         c.touch(prompt);
-        c.add({"system", "Envio incerto. Copie o texto e inicie outra conversa.", ""});
-        stop_observing(c);
+        c.add({"system", "Delivery is uncertain. Copy your text and start another conversation.", ""});
         c.offline = true;
         c.starting = 0;
-        early.clear();
+        replay_early();
         return;
     }
 
     const auto& turn = frame.at("result").at("turn");
     turn_id = turn.at("id").get<std::string>();
     if (turn_id.empty() || turn.at("status") != "inProgress")
-        return disconnect("O servidor não confirmou o início da resposta.");
+        return disconnect("The server didn’t confirm the start of the turn.");
+    if (c.project_tools.subagents)
+        c.project_turns.emplace(turn_id, turn.at("rootTurnId").get<std::string>());
     c.running = ++sequence;
-    if (c.project_tools.subagents) c.project_turns.insert(turn_id);
     fact({Q_STARTED, selected, c.starting, c.running});
     c.awaiting_receipt.emplace(client_id(c.starting), Delivery{turn_id, prompt});
-    c.entries[prompt].status = "Enviada";
+    c.entries[prompt].status = "Sent";
     c.touch(prompt);
     c.starting = 0;
-    for (const auto& event : std::exchange(early, {})) receive(event);
+    replay_early();
 }
 
 void Desk::turn_event(const Json& frame) {
@@ -257,8 +270,22 @@ void Desk::turn_event(const Json& frame) {
     auto it = std::find_if(conversations.begin(), conversations.end(),
                            [&](const auto& c) { return !c.thread_id.empty() && c.thread_id == thread_id; });
     if (it == conversations.end()) return child_event(frame);
-    if (method == "turn/started") return;
     auto& c = *it;
+    if (method == "turn/started") {
+        if (!c.project_tools.subagents) return;
+        if (c.starting) {
+            early.push_back(frame);
+            return;
+        }
+        const auto& turn = params.at("turn");
+        const auto& id = turn.at("id").get_ref<const std::string&>();
+        const auto* root = turn.at("rootTurnId").get_ptr<const std::string*>();
+        if (turn.at("status") != "inProgress" || id.empty() || !root || id == *root || !c.project_turns.contains(*root)) return;
+        if (!c.project_turns.emplace(id, *root).second) return;
+        auto row = c.add({"system", "The agent resumed this project automatically.", "Running"});
+        c.automatic = AutomaticTurn{id, ++sequence, row, {}};
+        return;
+    }
     const auto& id = method == "turn/completed" ? params.at("turn").at("id") : params.at("turnId");
     auto external_turn = id.get<std::string>();
 
@@ -271,7 +298,7 @@ void Desk::turn_event(const Json& frame) {
                 auto slot = static_cast<Word>(it - conversations.begin()) + 1;
                 auto& entry = c.entries[waiting->second.entry];
                 fact({Q_RECEIPT, slot, entry.attempt});
-                entry.status = "Registrada";
+                entry.status = "Recorded";
                 c.touch(waiting->second.entry);
                 pending_answers.erase(entry.attempt);
                 c.awaiting_receipt.erase(waiting);
@@ -279,33 +306,34 @@ void Desk::turn_event(const Json& frame) {
             }
         }
     }
-    if (&c != &current_thread() || c.offline) return;
     if (c.starting) {
         // Only the RPC result identifies our turn. Replay early evidence in wire order.
         early.push_back(frame);
         return;
     }
-    if (!c.running || turn_id != external_turn) return;
-    if (method == "turn/completed") return finish(params.at("turn"));
+    const bool automatic = c.automatic && c.automatic->id == external_turn;
+    if (!automatic && (!c.running || turn_id != external_turn)) return;
+    if (method == "turn/completed") return finish(c, params.at("turn"), automatic);
+    auto& activity = automatic ? c.automatic->activity : foreground;
     if (method == "error") {
         if (params.at("willRetry").get<bool>()) {
-            streaming.clear();
-            notice = retry_notice;
+            activity.streaming.clear();
+            if (!automatic) notice = retry_notice;
         }
         return;
     }
     if (method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated")
-        return tool_event(frame);
+        return activity.tool_event(c, frame);
     const bool delta = method == "item/agentMessage/delta";
     const auto& item = delta ? params : params.at("item");
-    if (!delta && item.at("type") != "agentMessage") return tool_event(frame);
+    if (!delta && item.at("type") != "agentMessage") return activity.tool_event(c, frame);
     const auto& text = item.at(delta ? "delta" : "text").get_ref<const std::string&>();
     if (text.empty() && (method == "item/started" || delta)) return;
-    if (!text.empty() && notice == retry_notice) notice.clear();
+    if (!automatic && !text.empty() && notice == retry_notice) notice.clear();
 
     const auto& item_id = item.at(delta ? "itemId" : "id").get_ref<const std::string&>();
-    auto [pos, inserted] = assistant_items.emplace(item_id, c.entries.size());
-    if (inserted) c.add({"agent", "", "Parcial"});
+    auto [pos, inserted] = activity.assistant_items.emplace(item_id, c.entries.size());
+    if (inserted) c.add({"agent", "", "Partial"});
     auto& entry = c.entries[pos->second];
     if (entry.status.empty()) return;
     if (method == "item/completed") {
@@ -314,46 +342,57 @@ void Desk::turn_event(const Json& frame) {
             c.touch(pos->second, true);
         }
         entry.status.clear();
-        streaming.erase(item_id);
-        if (item.contains("questions") && item.at("questions").is_array() && !item.at("questions").empty())
+        activity.streaming.erase(item_id);
+        if (!automatic && item.contains("questions") && item.at("questions").is_array() && !item.at("questions").empty())
             async_questions(item);
     } else if (inserted || delta) {
         entry.text += text;
-        streaming.insert(item_id);
+        activity.streaming.insert(item_id);
     }
     c.touch(pos->second);
 }
 
-void Desk::finish(const Json& turn) {
-    auto& c = current_thread();
+void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
     const auto& status = turn.at("status");
     if (status != "completed" && status != "interrupted" && status != "failed")
-        return disconnect("O servidor não confirmou o fim da resposta.");
+        return disconnect("The server didn’t confirm the end of the turn.");
+    auto outcome = status == "completed" ? Activity::Complete : Activity::Stopped;
+    if (automatic) {
+        c.automatic->activity.settle_unfinished_tools(c);
+        auto index = c.automatic->entry;
+        if (status == "completed") c.entries[index].status = "Completed";
+        else if (status == "interrupted") c.entries[index].status = "Interrupted";
+        else c.entries[index].status = "Failed";
+        c.touch(index);
+        c.automatic.reset();
+        if (!c.running) {
+            c.terminal = outcome;
+            c.stopping = 0;
+        }
+        return;
+    }
     Word terminal = status == "interrupted" ? Q_INTERRUPTED : Q_COMPLETED;
     fact({terminal, selected, c.running});
-    c.terminal = status == "completed" ? Activity::Complete : Activity::Stopped;
+    c.terminal = outcome;
     for (const auto& [id, delivery] : c.awaiting_receipt) {
         if (delivery.turn != turn_id) continue;
-        c.entries[delivery.entry].status = "Sem confirmação";
+        c.entries[delivery.entry].status = "Unconfirmed";
         c.touch(delivery.entry);
     }
-    settle_unfinished_tools();
+    foreground.settle_unfinished_tools(c);
     if (status == "interrupted")
-        c.add({"system", "Resposta interrompida.", ""});
+        c.add({"system", "Response interrupted.", ""});
     else if (status == "failed")
         c.add({"system", failure_reason(turn), ""});
-    else if (std::none_of(assistant_items.begin(), assistant_items.end(), [&](const auto& item) {
+    else if (std::none_of(foreground.assistant_items.begin(), foreground.assistant_items.end(), [&](const auto& item) {
         const auto& entry = c.entries[item.second];
         return entry.status.empty() && !entry.text.empty();
     }))
-        c.add({"system", "O servidor encerrou o turno sem concluir uma resposta de texto.", ""});
+        c.add({"system", "The server ended the turn without a complete text response.", ""});
     abandon_requests();
     notice.clear();
     turn_id.clear();
-    assistant_items.clear();
-    tools.clear();
-    streaming.clear();
-    compacting.clear();
+    foreground = {};
     c.running = c.stopping = 0;
 }
 } // namespace cooldex

@@ -51,18 +51,18 @@ size_t Conversation::add(Entry entry) {
 
 Activity Desk::activity() const {
     const auto& c = conversations[selected - 1];
-    if (c.offline) return Activity::Stopped;
     if (c.starting) return Activity::Waiting;
-    if (!c.running) return c.terminal;
+    if (!c.main_turn()) return c.offline ? Activity::Stopped : c.terminal;
+    const auto& activity = c.running ? foreground : c.automatic->activity;
     bool awaiting_answer = false;
     for (const auto& request : c.prompts) {
         if (request.kind == PromptKind::Approval || request.blocking) return Activity::Decision;
         if (request.kind == PromptKind::Question) awaiting_answer = true;
     }
-    if (!compacting.empty()) return Activity::Compact;
-    if (!active_tools.empty() || std::ranges::any_of(searches, [](const auto& pair) { return !pair.second.finished; }))
+    if (!activity.compacting.empty()) return Activity::Compact;
+    if (!activity.active_tools.empty() || std::ranges::any_of(activity.searches, [](const auto& pair) { return !pair.second.finished; }))
         return Activity::Tool;
-    if (!streaming.empty()) return Activity::Streaming;
+    if (!activity.streaming.empty()) return Activity::Streaming;
     return awaiting_answer ? Activity::Decision : Activity::Waiting;
 }
 
@@ -92,21 +92,21 @@ void Desk::cancel_login(std::string reason) {
 void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
     stop_transport();
-    settle_unfinished_tools();
+    foreground.settle_unfinished_tools(current_thread());
     abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
         stop_observing(c);
         if (c.starting) {
-            c.entries.at(prompt).status = "Sem confirmação";
+            c.entries.at(prompt).status = "Unconfirmed";
             c.touch(prompt);
         }
         for (const auto& [id, delivery] : c.awaiting_receipt) {
-            c.entries[delivery.entry].status = "Sem confirmação";
+            c.entries[delivery.entry].status = "Unconfirmed";
             c.touch(delivery.entry);
         }
-        if (c.running) c.add({"system", "Conexão perdida antes do fim da resposta.", ""});
+        if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
         c.prompts.clear();
         c.starting = c.running = c.stopping = 0;
         c.offline = true;
@@ -120,9 +120,9 @@ void Desk::disconnect(std::string reason) {
 }
 
 Result Desk::open(Conversation next) {
-    if (account != "ready") return denied("Entre com o ChatGPT para começar.");
-    if (current_thread().starting || current_thread().running) return denied("Aguarde a resposta ou interrompa o turno.");
-    if (conversations.size() == QUEUE_THREADS) return denied("Limite de oito conversas nesta janela.");
+    if (account != "ready") return denied("Sign in with ChatGPT to get started.");
+    if (current_thread().starting || current_thread().running) return denied("Wait for the response or stop the turn.");
+    if (conversations.size() == QUEUE_THREADS) return denied("This window can hold up to eight conversations.");
     conversations.push_back(std::move(next));
     return act("focus", conversations.size());
 }
@@ -130,16 +130,16 @@ Result Desk::open(Conversation next) {
 Result Desk::open_project(const std::string& path, ProjectTools tools) {
     namespace fs = std::filesystem;
     std::error_code error;
-    if (!fs::path(path).is_absolute()) return denied("Informe o caminho absoluto da pasta no Linux.");
+    if (!fs::path(path).is_absolute()) return denied("Enter the folder’s absolute Linux path.");
     const auto resolved = fs::canonical(path, error);
-    if (error || !fs::is_directory(resolved, error)) return denied("A pasta do projeto não está disponível.");
-    if (resolved != path) return denied("O destino da pasta mudou. Volte e confira o novo caminho.");
+    if (error || !fs::is_directory(resolved, error)) return denied("The project folder is unavailable.");
+    if (resolved != path) return denied("The folder now points elsewhere. Go back and check the new path.");
     const auto base = fs::path(profile).parent_path();
     auto contains = [](const fs::path& parent, const fs::path& child) {
         return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
     };
     if (contains(base, resolved) || contains(resolved, base))
-        return denied("Escolha uma pasta separada dos dados privados do Cooldex.");
+        return denied("Choose a folder separate from Cooldex’s private data.");
     Conversation next;
     next.project = path;
     next.title = resolved.filename().string();
@@ -148,7 +148,7 @@ Result Desk::open_project(const std::string& path, ProjectTools tools) {
 }
 
 Result Desk::act(const std::string& action, Word slot, const std::string& value, Word token) {
-    if (!slot || slot > conversations.size()) return denied("Conversa inexistente.");
+    if (!slot || slot > conversations.size()) return denied("Conversation not found.");
     if (action == "login" && account == "signedOut") {
         notice = login_blocker();
         if (!notice.empty()) return denied(notice);
@@ -157,43 +157,47 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         return {};
     }
     if (action == "copyLink") {
-        if (!can_copy_login()) return denied("O link de login não está mais disponível.");
+        if (!can_copy_login()) return denied("The sign-in link is no longer available.");
         pending_login.copy_requested = true;
         return {};
     }
     if (action == "cancel" && account == "waiting") {
-        cancel_login("Login cancelado.");
+        cancel_login("Sign-in canceled.");
         return {};
     }
 
     if (action == "new") return open({});
     auto& c = current_thread();
     if (action == "focus") {
-        if (c.starting || c.running) return denied("Aguarde a resposta ou interrompa o turno.");
+        if (c.starting || c.running) return denied("Wait for the response or stop the turn.");
         selected = slot;
         fact({Q_FOCUS, selected, account == "ready" && !current_thread().offline});
         if (account == "ready") notice.clear();
         return {};
     }
-    if (slot != selected) return denied("Abra a conversa antes de continuar.");
-    if (account != "ready" || c.offline) return denied("Esta conversa não está disponível para envio.");
+    if (slot != selected) return denied("Open the conversation first.");
+    if (action == "stop" && c.main_turn() && (!token || token == c.main_turn()) && !c.stopping) {
+        if (c.running) {
+            auto effect = fact({Q_ESC, slot});
+            if (effect.kind != Q_INTERRUPT) return denied("There’s no active turn to stop.");
+            c.stopping = effect.attempt;
+        } else {
+            c.stopping = c.automatic->token;
+        }
+        request("turn/interrupt", {{"threadId", c.thread_id}, {"turnId", c.running ? turn_id : c.automatic->id}}, c.main_turn());
+        return {};
+    }
+    if (account != "ready" || c.offline) return denied("You can’t send messages in this conversation.");
     if (action == "respond" || action == "skip") return respond(token, value, action == "skip");
     if (action == "steer") {
         if (c.project.empty() || !c.running || c.running != token || c.stopping)
-            return denied("Este turno não aceita mais intervenções. O rascunho foi mantido.");
+            return denied("You can’t intervene in this turn. Your draft is still here.");
         return submit(value, true);
     }
     if (action == "send") {
-        if (c.starting || c.running) return denied("Aguarde o fim da resposta. Seu rascunho foi mantido.");
-        if (c.hold) return denied("Libere o envio antes de continuar.");
+        if (c.starting || c.running) return denied("Wait for the response. Your draft is still here.");
+        if (c.hold) return denied("Select Release before sending.");
         return submit(value, false);
-    }
-    if (action == "stop" && (!token || token == c.running)) {
-        auto effect = fact({Q_ESC, slot});
-        if (effect.kind != Q_INTERRUPT) return denied("Não há outra resposta para interromper.");
-        c.stopping = effect.attempt;
-        request("turn/interrupt", {{"threadId", c.thread_id}, {"turnId", turn_id}}, c.stopping);
-        return {};
     }
     if (action == "release" && token && token == c.hold) {
         fact({Q_RELEASE, slot, token});
@@ -201,7 +205,7 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         notice.clear();
         return {};
     }
-    return denied("Ação indisponível.");
+    return denied("Action unavailable.");
 }
 
 void Desk::reply(const Request& pending, const Json& frame) {
@@ -209,11 +213,11 @@ void Desk::reply(const Request& pending, const Json& frame) {
     bool failed = frame.contains("error");
     if (method == "initialize") {
         if (failed || frame.at("result").at("codexHome") != profile)
-            return disconnect("Não foi possível confirmar o perfil privado do Cooldex.");
+            return disconnect("Couldn’t verify the private Cooldex profile.");
         output.push_back({{"method", "initialized"}});
         read_account();
     } else if (method == "account/read") {
-        if (failed) return disconnect("Não foi possível verificar a conta. Reabra o Cooldex.");
+        if (failed) return disconnect("Couldn’t verify your account. Reopen Cooldex.");
         const auto& user = frame.at("result").at("account");
         if (user.is_null()) {
             account = "signedOut";
@@ -222,21 +226,21 @@ void Desk::reply(const Request& pending, const Json& frame) {
             notice.clear();
             fact({Q_FOCUS, selected, 1});
         } else {
-            disconnect("O perfil do Cooldex exige uma conta do ChatGPT.");
+            disconnect("This Cooldex profile requires a ChatGPT account.");
         }
     } else if (method == "account/login/start") {
         if (failed) {
             account = "signedOut";
-            notice = "Não foi possível iniciar o login. Verifique se já existe um login em andamento.";
+            notice = "Couldn’t start sign-in. Check for another sign-in in progress.";
             return;
         }
         const auto& login = frame.at("result");
         pending_login.id = login.at("loginId").get<std::string>();
         if (pending_login.id.empty() || login.at("type") != "chatgpt")
-            return disconnect("O servidor não iniciou o login do ChatGPT.");
+            return disconnect("The server didn’t start ChatGPT sign-in.");
         auto url = login.at("authUrl").get<std::string>();
         if (!authorization_url(url))
-            return cancel_login("O endereço de login recebido não é de auth.openai.com.");
+            return cancel_login("The sign-in link doesn’t point to auth.openai.com.");
         pending_login.url = std::move(url);
         pending_login.copy_requested = true;
         account = "waiting";
@@ -245,12 +249,12 @@ void Desk::reply(const Request& pending, const Json& frame) {
         if (account != "cancelling") return;
         if (failed) {
             account = "waiting";
-            notice = "O servidor não confirmou o cancelamento. Tente cancelar novamente.";
+            notice = "The server didn’t confirm cancellation. Try canceling again.";
             return;
         }
         const auto& status = frame.at("result").at("status");
         if (status != "canceled" && status != "notFound")
-            return disconnect("Resposta de cancelamento inválida.");
+            return disconnect("Invalid cancellation response.");
         read_account();
     } else {
         turn_reply(pending, frame);
@@ -263,12 +267,12 @@ void Desk::notify(const Json& frame) {
         const auto& params = frame.at("params");
         if (pending_login.id.empty() || params.at("loginId") != pending_login.id) return;
         if (!params.at("success").get<bool>() && account != "cancelling")
-            notice = "O login não foi concluído. Tente entrar novamente.";
+            notice = "Sign-in didn’t finish. Try signing in again.";
         read_account();
     } else if (method == "account/updated") {
         if (account == "signedOut") read_account();
         if (account == "ready" && frame.at("params").at("authMode") != "chatgpt")
-            disconnect("A sessão do ChatGPT mudou. Reabra o Cooldex para entrar.");
+            disconnect("Your ChatGPT session changed. Reopen Cooldex to sign in.");
     } else if (method == "serverRequest/resolved") {
         const auto& params = frame.at("params");
         const auto& thread = params.at("threadId").get_ref<const std::string&>();
@@ -297,11 +301,11 @@ void Desk::receive(const Json& frame) {
         }
         const auto& id = frame.at("id");
         if (!id.is_number_integer() || frame.contains("result") == frame.contains("error"))
-            return disconnect("Resposta inválida do servidor. Reabra o Cooldex.");
+            return disconnect("Invalid server response. Reopen Cooldex.");
         auto pending = requests.extract(id.get<Word>());
         if (!pending.empty()) reply(pending.mapped(), frame);
     } catch (const Json::exception&) {
-        disconnect("O protocolo do servidor é incompatível com esta janela.");
+        disconnect("This window doesn’t support the server’s protocol.");
     }
 }
 } // namespace cooldex

@@ -28,14 +28,14 @@ std::vector<std::pair<Control, Rect>> Studio::windowControls() const {
         return result;
     }
     const auto& c = session();
-    const bool busy = c.starting || c.running;
+    const bool busy = c.starting || c.main_turn();
     if (!busy && !c.offline && desk.auth() == "ready") {
         if (!c.hold) result.push_back({{Action::Submit}, {right - 124, area.y + area.h - 54, 108, 38}});
         else result.push_back({{Action::Release, 0, c.hold}, {right - 130, area.y + area.h - 54, 118, 38}});
-    } else if (c.running && !c.stopping) {
+    } else if (c.main_turn() && !c.stopping) {
         const int stopWidth = c.project_tools.subagents ? 118 : 108;
-        result.push_back({{Action::Stop, 0, c.running}, {right - 16 - stopWidth, area.y + area.h - 42, stopWidth, 32}});
-        if (!c.project.empty())
+        result.push_back({{Action::Stop, 0, c.main_turn()}, {right - 16 - stopWidth, area.y + area.h - 42, stopWidth, 32}});
+        if (c.running && !c.project.empty())
             result.push_back({{Action::Intervene, 0, c.running}, {right - 124, area.y + 8, 108, 32}});
     }
     if (!c.prompts.empty())
@@ -85,7 +85,7 @@ void Studio::activate(Control control) {
     case Action::Help: return show(Pane::Help);
     case Action::Saved: return show(Pane::Drafts);
     case Action::Project:
-        if (c.running || c.starting || desk.auth() != "ready") return flash("Termine o turno antes de abrir outro projeto.");
+        if (c.running || c.starting || desk.auth() != "ready") return flash("Finish the turn before opening another project.");
         return show(Pane::Project);
     case Action::Find: return show(Pane::Find);
     case Action::Pending:

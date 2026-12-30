@@ -226,13 +226,18 @@ void Studio::sync() {
     State state{desk.current(), c.starting, c.running, c.stopping, c.hold,
                 c.offline, desk.activity(), desk.auth(), desk.message(), {}};
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
-    for (size_t i = 0; i < desk.threads().size(); ++i)
-        state.agents[i] = desk.threads()[i].running_agents();
-    if (state.agents != seen.agents) {
-        seen.agents = state.agents;
-        if (panel.kind == Pane::Exit) show(Pane::Exit);
+    for (size_t i = 0; i < desk.threads().size(); ++i) {
+        const auto& slot = desk.threads()[i];
+        state.work[i] = {slot.running_agents(), slot.automatic ? slot.automatic->token : 0, slot.lost_work};
+    }
+    const bool exitChanged = state.work != seen.work || state.running != seen.running ||
+                             state.starting != seen.starting || state.requests != seen.requests;
+    if (state.work != seen.work) {
+        if (state.work[state.slot - 1].automatic != seen.work[state.slot - 1].automatic) focus = {};
+        seen.work = state.work;
         refresh();
     }
+    if (panel.kind == Pane::Exit && exitChanged) show(Pane::Exit);
     if (state.slot != seen.slot) {
         cancelPointer();
         coaster = {};
@@ -248,8 +253,8 @@ void Studio::sync() {
     }
     if (const auto link = desk.take_login_copy(); !link.empty()) {
         loginError = !SDL_SetClipboardText(link.c_str());
-        loginNote = loginError ? "Falha ao copiar. Tente de novo em Copiar link." :
-                                "Link copiado. Cole no navegador em que você usa o ChatGPT.";
+        loginNote = loginError ? "Couldn’t copy the link. Try Copy link again." :
+                                "Link copied. Paste it into the browser you use for ChatGPT.";
         refresh();
     }
     if (seen != state) {
@@ -344,7 +349,7 @@ void Studio::tick(Uint64 now) {
 
 int Studio::wait(Uint64 now) const {
     const auto& c = session();
-    int timeout = (c.running || c.starting) ? 16 : 96;
+    int timeout = (c.main_turn() || c.starting) ? 16 : 96;
     if (coaster.moving() && rideBox().w) timeout = std::min(timeout, 40);
     if (toastUntil) timeout = std::min(timeout, static_cast<int>(toastUntil > now ? toastUntil - now : 0));
     return timeout;

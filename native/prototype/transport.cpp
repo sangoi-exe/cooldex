@@ -251,14 +251,14 @@ void Transport::pump() {
 std::string Transport::login_blocker() {
     // The installed server tries to cancel a login already listening on 1455.
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return "Não foi possível verificar a porta de login.";
+    if (fd < 0) return "Couldn’t check the sign-in port.";
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(1455);
     bool available = bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0;
     close(fd);
-    if (!available) return "Porta 1455 indisponível. Termine o outro login antes de tentar novamente.";
+    if (!available) return "Port 1455 is busy. Finish the other sign-in and try again.";
     return {};
 }
 

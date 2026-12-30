@@ -44,7 +44,7 @@ public:
 
 void run() {
     std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
-        SDL_CreateWindow("Cooldex  ·  Fósforo", 1180, 788, SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
+        SDL_CreateWindow("Cooldex  ·  Phosphor", 1180, 788, SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
     check(window != nullptr);
     check(SDL_SetWindowMinimumSize(window.get(), 640, 480));
     cooldex::Transport server;
@@ -57,9 +57,9 @@ void run() {
         try {
             desk.receive(cooldex::Json::parse(line));
         } catch (const std::exception&) {
-            desk.disconnect("Resposta inválida do serviço. Reabra o Cooldex.");
+            desk.disconnect("Invalid service response. Reopen Cooldex.");
         }
-    }, [&] { desk.disconnect("Conexão perdida. Verifique o codex instalado e reabra o Cooldex."); });
+    }, [&] { desk.disconnect("Connection lost. Check the installed codex and reopen Cooldex."); });
 
     // Keep all session transitions, clipboard effects and rendering on one
     // thread. A terminal or malformed frame can still retire unsent data.

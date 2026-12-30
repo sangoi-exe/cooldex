@@ -73,7 +73,7 @@ struct Window {
                {"thread", {{"id", "thread"}, {"ephemeral", true}, {"canAcceptDirectInput", true}, {"cwd", folder}, {"environments", local}}},
                {"sandbox", {{"type", "workspaceWrite"}, {"writableRoots", Json::array()}, {"networkAccess", false},
                             {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}});
-        reply({{"turn", {{"id", "turn"}, {"status", "inProgress"}}}});
+        reply({{"turn", {{"id", "turn"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
         studio.sync();
     }
 
@@ -219,6 +219,37 @@ void parked_search() {
            calls.front().at("params").at("input").at(0).at("text") == "continue", "next send must target the parent");
 }
 
+void parked_wake() {
+    Window w;
+    w.project_turn({.subagents = true});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.type("send after wake");
+    w.key(SDLK_1, SDL_KMOD_CTRL);
+    expect(w.desk.current() == 1, "park the project before it resumes");
+    w.desk.receive({{"method", "turn/started"}, {"params", {{"threadId", "thread"},
+                    {"turn", {{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}}}});
+    w.studio.sync();
+    w.key(SDLK_2, SDL_KMOD_CTRL);
+    expect(w.desk.current() == 2 && w.desk.threads()[1].automatic, "return to the resumed project");
+    w.key(SDLK_RETURN);
+    w.key(SDLK_RETURN, SDL_KMOD_CTRL);
+    expect(w.desk.take_output().empty(), "Enter and Ctrl+Enter must not steer automatic work");
+    w.key(SDLK_ESCAPE);
+    const auto stop = w.desk.take_output();
+    expect(stop.size() == 1 && stop.front().at("method") == "turn/interrupt" &&
+           stop.front().at("params") == Json{{"threadId", "thread"}, {"turnId", "wake"}}, "stop only the resumed main turn");
+    w.key(SDLK_RETURN);
+    expect(w.desk.take_output().empty(), "stop must wait for completion");
+    w.desk.receive({{"method", "turn/completed"}, {"params", {{"threadId", "thread"},
+                    {"turn", {{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "interrupted"}}}}}});
+    w.studio.sync();
+    w.key(SDLK_RETURN);
+    const auto send = w.desk.take_output();
+    expect(send.size() == 1 && send.front().at("method") == "turn/start" &&
+           send.front().at("params").at("input").at(0).at("text") == "send after wake", "send the preserved draft after completion");
+}
+
 void concurrent_output() {
     Window w;
     w.project_turn();
@@ -293,7 +324,7 @@ int main() {
         return 1;
     }
     int failures = 0;
-    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, concurrent_output, search_during_output, boundary_selection}) {
+    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, parked_wake, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

@@ -70,28 +70,28 @@ bool command_details(Prompt& p, const Json& params) {
         if (!concrete(field(network, "host"))
             || (protocol != "http" && protocol != "https" && protocol != "socks5Tcp" && protocol != "socks5Udp"))
             return false;
-        p.title = "Exceção à sandbox · acesso à rede";
-        p.detail = "Permitir esta conexão externa?\nDestino: " + network.dump();
-        if (!command.is_null()) p.detail += "\nComando: " + command.dump();
-        if (!cwd.is_null()) p.detail += "\nDiretório: " + cwd.dump();
+        p.title = "Sandbox exception · network access";
+        p.detail = "Allow this external connection?\nDestination: " + network.dump();
+        if (!command.is_null()) p.detail += "\nCommand: " + command.dump();
+        if (!cwd.is_null()) p.detail += "\nDirectory: " + cwd.dump();
     } else {
         if (!concrete(command) || !concrete(cwd))
             return false;
-        p.title = "Exceção à sandbox · executar comando";
-        p.detail = "O comando pode alterar arquivos e acessar recursos fora do projeto.\nDiretório: "
-                   + cwd.get<std::string>() + "\nComando:\n" + command.get<std::string>();
+        p.title = "Sandbox exception · run a command";
+        p.detail = "This command can change files and access resources outside the project.\nDirectory: "
+                   + cwd.get<std::string>() + "\nCommand:\n" + command.get<std::string>();
     }
     const auto& environment = field(params, "environmentId");
     if (!environment.is_null()) {
         if (environment != "local")
             return false;
-        p.detail += "\nAmbiente: " + environment.get<std::string>();
+        p.detail += "\nEnvironment: " + environment.get<std::string>();
     }
     const auto& permissions = field(params, "additionalPermissions");
     if (!permissions.is_null()) {
         if (!permissions.is_object())
             return false;
-        p.detail += "\nPermissões adicionais solicitadas:\n" + permissions.dump(2);
+        p.detail += "\nAdditional permissions requested:\n" + permissions.dump(2);
     }
     return true;
 }
@@ -115,7 +115,7 @@ void Desk::server_request(const Json& frame) {
     const bool command = method == "item/commandExecution/requestApproval";
     const bool file = method == "item/fileChange/requestApproval";
     if (!command && !file && method != "item/tool/requestUserInput") {
-        error(-32601, "Método não suportado");
+        error(-32601, "Unsupported method");
         return;
     }
 
@@ -156,30 +156,30 @@ void Desk::server_request(const Json& frame) {
     if (eligible && command) {
         eligible = command_details(p, params);
     } else if (eligible && file) {
-        auto it = tools.find(item.get<std::string>());
-        eligible = it != tools.end() && active_tools.contains(it->first)
+        auto it = foreground.tools.find(item.get<std::string>());
+        eligible = it != foreground.tools.end() && foreground.active_tools.contains(it->first)
                    && c.entries[it->second].role == "file" && !blank(c.entries[it->second].text)
                    && !params.contains("kind") && field(params, "additionalPermissions").is_null();
         if (eligible) {
-            p.title = "Exceção à sandbox · alterar arquivos";
-            p.detail = "Aplicar estas alterações no disco?\n" + c.entries[it->second].text;
+            p.title = "Sandbox exception · change files";
+            p.detail = "Apply these changes on disk?\n" + c.entries[it->second].text;
         }
     }
     if (offered(decisions, "decline"))
-        p.choices.push_back({"Recusar e continuar", "decline"});
+        p.choices.push_back({"Decline and continue", "decline"});
     if (offered(decisions, "cancel"))
-        p.choices.push_back({"Recusar e interromper", "cancel"});
+        p.choices.push_back({"Decline and stop", "cancel"});
     if (!eligible || p.choices.empty()) {
         if (p.choices.empty())
-            error(-32602, "Decisões incompatíveis");
+            error(-32602, "Unsupported decision options");
         else
             output.push_back(decision_reply(id, p.choices.front().value));
         return;
     }
     if (offered(decisions, "accept"))
-        p.choices.push_back({"Permitir uma vez", "accept"});
+        p.choices.push_back({"Allow once", "accept"});
     if (reason.is_string())
-        p.detail += "\nMotivo informado: " + reason.get<std::string>();
+        p.detail += "\nReason: " + reason.get<std::string>();
     p.key = ++sequence;
     c.prompts.push_back(std::move(p));
 }
@@ -222,19 +222,19 @@ Result Desk::respond(Word key, const std::string& value, bool skip) {
     auto& c = current_thread();
     auto it = std::ranges::find(c.prompts, key, &Prompt::key);
     if (it == c.prompts.end() || c.offline)
-        return {false, "Esta solicitação não está mais disponível."};
+        return {false, "This request is no longer available."};
     if (!skip && (blank(value) || (!it->free_text && std::ranges::find(it->choices, value, &Choice::value) == it->choices.end())))
-        return {false, "Escolha uma resposta válida."};
+        return {false, "Choose a valid answer."};
     if (it->kind == PromptKind::Async) {
         if (!skip) {
             if (c.starting || c.stopping || c.hold)
-                return {false, "Aguarde a transição da conversa."};
+                return {false, "Wait until this conversation can accept an answer."};
             auto result = submit(value, c.running != 0, &*it);
             if (!result.accepted)
                 return result;
         }
     } else if (!c.running || c.stopping || c.project.empty()) {
-        return {false, "A solicitação não está ativa."};
+        return {false, "This request is no longer active."};
     } else if (it->kind == PromptKind::Approval) {
         // Refusal is always the first choice, even when only cancel is available.
         output.push_back(decision_reply(it->rpc_id, skip ? it->choices.front().value : value));

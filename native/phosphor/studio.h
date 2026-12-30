@@ -118,13 +118,19 @@ private:
     int thumbGrab = 0;
     Control hot, pressed, clickOrigin, focus;
     Word panelSerial = 0;
+    struct Observation {
+        size_t agents;
+        Word automatic;
+        bool lost;
+        bool operator==(const Observation&) const = default;
+    };
     struct State {
         Word slot, starting, running, stopping, hold;
         bool offline;
         cooldex::Activity activity;
         std::string auth, notice;
         std::vector<Word> requests;
-        std::array<size_t, QUEUE_THREADS> agents{};
+        std::array<Observation, QUEUE_THREADS> work{};
         bool operator==(const State&) const = default;
     };
     State seen{};

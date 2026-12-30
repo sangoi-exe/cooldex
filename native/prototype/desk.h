@@ -57,9 +57,10 @@ struct Search {
 using Searches = std::map<std::string, Search>;
 
 struct AgentTurn {
+    enum class Phase { Running, ReportedComplete, Closed };
     std::string root;
     size_t entry;
-    bool finished = false;
+    Phase phase = Phase::Running;
     Searches searches;
 };
 
@@ -69,12 +70,32 @@ struct Subagent {
     std::map<std::string, AgentTurn> turns;
 };
 
+struct Conversation;
+
+struct TurnActivity {
+    std::map<std::string, size_t> assistant_items, tools;
+    std::set<std::string> active_tools, compacting, streaming;
+    Searches searches;
+
+    void tool_event(Conversation& c, const Json& frame);
+    void settle_unfinished_tools(Conversation& c);
+};
+
+// A child error can wake its parent without a new local submission.
+// The work is observable and interruptible, but has no delivery queue row.
+struct AutomaticTurn {
+    std::string id;
+    Word token;
+    size_t entry;
+    TurnActivity activity;
+};
+
 // A completed snapshot can replace a prefix. Coalesce edits in their owning
 // conversation until its view is selected, including late child activity.
 using Changes = std::map<size_t, bool>;
 
 struct Conversation {
-    std::string title = "Nova conversa";
+    std::string title = "New conversation";
     std::string thread_id, project;
     ProjectTools project_tools;
     Word running = 0, starting = 0, stopping = 0, hold = 0;
@@ -86,9 +107,16 @@ struct Conversation {
     std::map<std::string, Delivery> awaiting_receipt;
     std::vector<Prompt> prompts;
     Activity terminal = Activity::Idle;
-    std::set<std::string> project_turns;
+    // Maps each admitted main turn (including a wake) to its original lineage.
+    std::map<std::string, std::string> project_turns;
+    std::optional<AutomaticTurn> automatic;
+    bool lost_work = false;
     std::map<std::string, Subagent> agents;
 
+    Word main_turn() const {
+        if (running) return running;
+        return automatic ? automatic->token : 0;
+    }
     size_t add(Entry entry);
     void touch(size_t index, bool replaced = false);
     size_t running_agents() const;
@@ -150,9 +178,7 @@ private:
     // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
     std::string turn_id;
-    std::map<std::string, size_t> assistant_items, tools;
-    std::set<std::string> active_tools, compacting, streaming;
-    Searches searches;
+    TurnActivity foreground;
     std::map<Word, Prompt> pending_answers;
     std::vector<Json> early;
 
@@ -166,16 +192,15 @@ private:
     Effect fact(Event event);
     Result submit(const std::string& text, bool intervene, const Prompt* answer = nullptr);
     void start_turn();
+    void replay_early();
     void refuse_start();
     void restore(Word slot, size_t index, Effect effect);
     void steer_reply(const Request& pending, const Json& frame);
     void turn_reply(const Request& pending, const Json& frame);
     void turn_event(const Json& frame);
-    void finish(const Json& turn);
+    void finish(Conversation& c, const Json& turn, bool automatic);
     void child_event(const Json& frame);
     void stop_observing(Conversation& c);
-    void tool_event(const Json& frame);
-    void settle_unfinished_tools();
     void server_request(const Json& frame);
     void abandon_requests(const Json* rpc_id = nullptr);
     void async_questions(const Json& item);
