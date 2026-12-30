@@ -34,23 +34,28 @@ void Desk::request(const std::string& method, Json params, Word token) {
 
 std::vector<Json> Desk::take_output() { return std::exchange(output, {}); }
 std::vector<Restored> Desk::take_restored() { return std::exchange(restored, {}); }
-Login Desk::take_login() { return std::exchange(browser, {}); }
+
+bool Desk::can_copy_login() const {
+    return account == "waiting" && !pending_login.url.empty();
+}
+
+std::string Desk::take_login_copy() {
+    // A redraw or failed cancellation must not overwrite a newer clipboard.
+    if (!std::exchange(pending_login.copy_requested, false)) return {};
+    return pending_login.url;
+}
 
 void Desk::read_account() {
-    login_id.clear();
+    pending_login = {};
     account = "checking";
     request("account/read", {{"refreshToken", false}});
 }
 
 void Desk::cancel_login(std::string reason) {
     account = "cancelling";
+    pending_login.copy_requested = false;
     notice = std::move(reason);
-    request("account/login/cancel", {{"loginId", login_id}});
-}
-
-void Desk::browser_failed(const std::string& id) {
-    if (account == "waiting" && id == login_id)
-        cancel_login("Não foi possível abrir o navegador. Verifique o PowerShell do Windows.");
+    request("account/login/cancel", {{"loginId", pending_login.id}});
 }
 
 void Desk::disconnect(std::string reason) {
@@ -68,7 +73,7 @@ void Desk::disconnect(std::string reason) {
     }
     account = "offline";
     notice = std::move(reason);
-    browser = {};
+    pending_login = {};
     output.clear();
     requests.clear();
     early.clear();
@@ -81,6 +86,11 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         if (!notice.empty()) return denied(notice);
         account = "loginStarting";
         request("account/login/start", {{"type", "chatgpt"}});
+        return {};
+    }
+    if (action == "copyLink") {
+        if (!can_copy_login()) return denied("O link de login não está mais disponível.");
+        pending_login.copy_requested = true;
         return {};
     }
     if (action == "cancel" && account == "waiting") {
@@ -152,14 +162,15 @@ void Desk::reply(const Request& pending, const Json& frame) {
             return;
         }
         const auto& login = frame.at("result");
-        login_id = login.at("loginId").get<std::string>();
-        if (login_id.empty() || login.at("type") != "chatgpt")
+        pending_login.id = login.at("loginId").get<std::string>();
+        if (pending_login.id.empty() || login.at("type") != "chatgpt")
             return disconnect("O servidor não iniciou o login do ChatGPT.");
         auto url = login.at("authUrl").get<std::string>();
         if (!authorization_url(url))
             return cancel_login("O endereço de login recebido não é de auth.openai.com.");
+        pending_login.url = std::move(url);
+        pending_login.copy_requested = true;
         account = "waiting";
-        browser = {login_id, std::move(url)};
     } else if (method == "account/login/cancel") {
         // The completion notification can precede this reply.
         if (account != "cancelling") return;
@@ -181,7 +192,7 @@ void Desk::notify(const Json& frame) {
     const auto& method = frame.at("method");
     if (method == "account/login/completed") {
         const auto& params = frame.at("params");
-        if (login_id.empty() || params.at("loginId") != login_id) return;
+        if (pending_login.id.empty() || params.at("loginId") != pending_login.id) return;
         if (!params.at("success").get<bool>() && account != "cancelling")
             notice = "O login não foi concluído. Tente entrar novamente.";
         read_account();

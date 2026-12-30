@@ -11,10 +11,21 @@ proc bgerror {message} {
     puts stderr "Erro da interface: $::errorCode"
     if {[winfo exists .flash.text]} {flash "Erro na interface. Confira o estado da conversa antes de continuar."}
 }
-proc copyText {text} {
+proc writeClipboard {text} {
     clipboard clear -displayof .
     clipboard append -displayof . -- $text
+}
+proc copyText {text} {
+    writeClipboard $text
     flash "Copiado."
+}
+
+proc copyLoginLink {url} {
+    if {[catch {writeClipboard $url}]} {
+        .welcome.note configure -text "Não foi possível copiar o link. Tente novamente em “Copiar link”." -fg $::ink(amber)
+        return
+    }
+    .welcome.note configure -text "Link copiado. Cole na barra de endereços do navegador de sua escolha. Depois de entrar, volte aqui." -fg $::ink(soft)
 }
 
 proc focusPrimary {} {
@@ -24,7 +35,7 @@ proc focusPrimary {} {
     } elseif {$::auth eq "signedOut"} {
         focus .welcome.login
     } elseif {$::auth eq "waiting"} {
-        focus .welcome.cancel
+        if {[winfo manager .welcome.copy] ne ""} {focus .welcome.copy} else {focus .welcome.cancel}
     } else {
         focus .foot.help
     }
@@ -77,13 +88,13 @@ proc takeSaved {index} {
     focusPrimary
 }
 
-proc showAccount {} {
+proc showAccount {canCopyLogin} {
     global auth chat ink
     lassign [dict get {
         connecting    {CONECTANDO {Iniciando o serviço de conversa…}}
-        signedOut     {{SEM SESSÃO} {Entre pelo navegador em auth.openai.com. O Cooldex usa um perfil separado do terminal (TUI).}}
-        loginStarting {{ABRINDO LOGIN} {Preparando o login no navegador…}}
-        waiting       {AGUARDANDO {Conclua o login em auth.openai.com no navegador e volte a esta janela.}}
+        signedOut     {{SEM SESSÃO} {O Cooldex vai copiar o link de login de auth.openai.com. Use o navegador em que você já entrou no ChatGPT.}}
+        loginStarting {{PREPARANDO LINK} {Gerando o link de login…}}
+        waiting       {AGUARDANDO {Copie o link e cole na barra de endereços do navegador de sua escolha.}}
         cancelling    {CANCELANDO {Cancelando o login…}}
         checking      {VERIFICANDO {Verificando a conta do ChatGPT…}}
         ready         {CHATGPT {}}
@@ -97,10 +108,17 @@ proc showAccount {} {
     } else {
         grid remove .body
         grid .welcome -row 2 -column 0 -sticky nsew
-        .welcome.note configure -text $note
-        grid remove .welcome.login .welcome.cancel
+        .welcome.note configure -text $note -fg $ink(soft)
+        grid remove .welcome.login .welcome.copy .welcome.cancel
         if {$auth eq "signedOut"} {grid .welcome.login -row 3 -column 0 -pady 6}
-        if {$auth eq "waiting"} {grid .welcome.cancel -row 3 -column 0 -pady 6}
+        if {$auth eq "waiting"} {
+            if {$canCopyLogin} {
+                grid .welcome.copy -row 3 -column 0 -pady 6
+            } else {
+                .welcome.note configure -text "Link indisponível. Cancele esta tentativa de login."
+            }
+            grid .welcome.cancel -row 4 -column 0 -pady 6
+        }
     }
     scheduleLayout
     if {$auth ne "offline" || !$chat} {focusPrimary}
@@ -120,7 +138,10 @@ proc refresh {} {
     }
     if {$auth ne [dict get $data auth]} {
         set auth [dict get $data auth]
-        showAccount
+        showAccount [dict get $data canCopyLogin]
+    }
+    if {[dict exists $data loginCopy]} {
+        copyLoginLink [dict get $data loginCopy]
     }
     set message [dict get $data message]
     if {$message eq ""} {

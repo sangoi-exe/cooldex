@@ -18,8 +18,7 @@ public:
     void start(std::function<void(std::string)> on_line, std::function<void()> on_loss);
     void stop();
     void send(std::string line);
-    std::string login_blocker() const;
-    void open_browser(const std::string& url, std::function<void()> on_failure);
+    static std::string login_blocker();
 
 private:
     struct State;

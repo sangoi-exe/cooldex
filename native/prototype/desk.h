@@ -37,10 +37,6 @@ struct Result {
     std::string notice;
 };
 
-struct Login {
-    std::string id, url;
-};
-
 class Desk {
 public:
     Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
@@ -52,11 +48,11 @@ public:
 
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
-    void browser_failed(const std::string& id);
     void disconnect(std::string reason);
     std::vector<Restored> take_restored();
     std::vector<Json> take_output();
-    Login take_login();
+    bool can_copy_login() const;
+    std::string take_login_copy();
 
 private:
     struct Request {
@@ -67,8 +63,11 @@ private:
     std::string profile, work;
     std::function<std::string()> login_blocker;
     std::function<void()> stop_transport;
-    std::string account = "connecting", notice, login_id;
-    Login browser;
+    std::string account = "connecting", notice;
+    struct PendingLogin {
+        std::string id, url;
+        bool copy_requested = false;
+    } pending_login;
     Word request_id = 0;
     std::map<Word, Request> requests;
     std::vector<Json> output;

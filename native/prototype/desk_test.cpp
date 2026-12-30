@@ -82,53 +82,60 @@ void login() {
     auto occupied = connect(false, [] { return "port busy"; });
     check(!occupied.act("login", 1).accepted && occupied.take_output().empty(), "occupied callback port");
     auto desk = connect(false);
-    check(desk.auth() == "signedOut" && desk.take_output().empty(), "no automatic login");
+    check(desk.auth() == "signedOut" && !desk.act("copyLink", 1).accepted && desk.take_output().empty(), "no automatic login");
     check(desk.act("login", 1).accepted && !desk.act("login", 1).accepted, "one explicit login");
     auto start = next(desk, "account/login/start");
     check(start.at("params") == Json{{"type", "chatgpt"}}, "managed ChatGPT");
-    const std::string url = "https://auth.openai.com/oauth/authorize?fixture";
+    const std::string url = "https://auth.openai.com/oauth/authorize?fixture=1&redirect_uri=http%3A%2F%2Flocalhost";
     respond(desk, start, {{"type", "chatgpt"}, {"loginId", "L"}, {"authUrl", url}});
-    auto target = desk.take_login();
-    check(target.id == "L" && target.url == url && desk.take_login().url.empty(), "browser opens once");
+    check(desk.can_copy_login() && desk.take_login_copy() == url && desk.take_login_copy().empty(), "copy exactly once at start");
+    check(desk.act("copyLink", 1).accepted && desk.take_login_copy() == url && desk.take_output().empty(), "copy the same link without an RPC");
     Json completed = {{"method", "account/login/completed"}, {"params", {{"loginId", "old"}, {"success", true}}}};
     desk.receive(completed);
-    check(desk.auth() == "waiting" && desk.take_output().empty(), "ignore stale login");
+    check(desk.auth() == "waiting" && desk.take_login_copy().empty() && desk.take_output().empty(), "ignore stale login");
+    desk.act("copyLink", 1);
     completed["params"]["loginId"] = "L";
     desk.receive(completed);
+    check(!desk.can_copy_login() && desk.take_login_copy().empty() && !desk.act("copyLink", 1).accepted, "settlement retires pending copy");
     check(!desk.act("send", 1, "early").accepted, "confirmation still needed");
     respond(desk, next(desk, "account/read"), {{"account", {{"type", "chatgpt"}}}});
     check(desk.auth() == "ready", "read-back confirms account");
 }
 
 void cancel() {
-    bool launching = false;
-    auto desk = connect(false, [&] { return launching ? "launcher busy" : ""; });
+    auto desk = connect(false);
     desk.act("login", 1);
     respond(desk, next(desk, "account/login/start"),
             {{"type", "chatgpt"}, {"loginId", "first"}, {"authUrl", "https://auth.openai.com.invalid/oauth/authorize?q"}});
-    check(desk.take_login().url.empty(), "other origin must not open");
+    check(!desk.can_copy_login() && desk.take_login_copy().empty(), "never copy an invalid origin");
     auto cancel = next(desk, "account/login/cancel");
     check(cancel.at("params").at("loginId") == "first", "cancel the correct login");
-    respond(desk, cancel, {{"status", "canceled"}});
+    reject(desk, cancel, -32603);
+    check(!desk.can_copy_login() && !desk.act("copyLink", 1).accepted, "failed cancel cannot expose a rejected link");
+    check(desk.act("cancel", 1).accepted, "retry cancellation");
+    respond(desk, next(desk, "account/login/cancel"), {{"status", "canceled"}});
     respond(desk, next(desk, "account/read"), {{"account", nullptr}});
     desk.act("login", 1);
+    const std::string url = "https://auth.openai.com/oauth/authorize?fixture=2";
     respond(desk, next(desk, "account/login/start"),
-            {{"type", "chatgpt"}, {"loginId", "second"}, {"authUrl", "https://auth.openai.com/oauth/authorize?q"}});
-    desk.take_login();
-    launching = true;
-    desk.browser_failed("first");
-    check(desk.auth() == "waiting" && desk.act("cancel", 1).accepted, "cancel active login");
+            {{"type", "chatgpt"}, {"loginId", "second"}, {"authUrl", url}});
+    check(desk.act("cancel", 1).accepted && !desk.can_copy_login() && desk.take_login_copy().empty(), "cancel before copy");
+    reject(desk, next(desk, "account/login/cancel"), -32603);
+    check(desk.can_copy_login() && desk.take_login_copy().empty(), "failed cancel does not overwrite clipboard");
+    check(desk.act("copyLink", 1).accepted && desk.take_login_copy() == url, "manual copy after failed cancel");
+    desk.act("cancel", 1);
     cancel = next(desk, "account/login/cancel");
     desk.receive({{"method", "account/login/completed"}, {"params", {{"loginId", "second"}, {"success", false}}}});
     respond(desk, cancel, {{"status", "notFound"}});
     respond(desk, next(desk, "account/read"), {{"account", nullptr}});
     check(desk.auth() == "signedOut" && desk.take_output().empty(), "racing cancellation settles once");
-    auto retry = desk.act("login", 1);
-    check(!retry.accepted && retry.notice == "launcher busy" && desk.auth() == "signedOut" &&
-          desk.take_output().empty(), "wait for launcher before another login RPC");
-    launching = false;
-    check(desk.act("login", 1).accepted, "deliberate retry after launcher exit");
-    next(desk, "account/login/start");
+    check(desk.act("login", 1).accepted, "fresh login");
+    respond(desk, next(desk, "account/login/start"),
+            {{"type", "chatgpt"}, {"loginId", "third"}, {"authUrl", url + "b"}});
+    check(desk.take_login_copy() == url + "b", "fresh login supplies a new link");
+    desk.act("copyLink", 1);
+    desk.disconnect("EOF");
+    check(!desk.can_copy_login() && desk.take_login_copy().empty(), "disconnect retires pending link");
 }
 
 void isolation() {

@@ -36,6 +36,7 @@ proc buildWindow {} {
     caption .welcome.title "ChatGPT" Title white -anchor center
     caption .welcome.note "" Copy soft -justify center -anchor center
     action .welcome.login "Entrar com ChatGPT" {doAction login} bright -font Bold -padx 22 -pady 12
+    action .welcome.copy "Copiar link" {doAction copyLink} bright -font Bold -padx 22 -pady 12
     action .welcome.cancel "Cancelar login" {doAction cancel} border -font Bold
     grid .welcome.title -row 1 -column 0 -pady 6
     grid .welcome.note -row 2 -column 0 -pady {6 18}

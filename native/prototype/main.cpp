@@ -7,7 +7,6 @@
 
 #include <iostream>
 #include <string_view>
-#include <utility>
 
 namespace {
 using namespace cooldex;
@@ -45,6 +44,8 @@ Tcl_Obj* state(Desk& desk) {
     put(result, "current", object(desk.current()));
     put(result, "auth", object(desk.auth()));
     put(result, "message", object(desk.message()));
+    put(result, "canCopyLogin", Tcl_NewBooleanObj(desk.can_copy_login()));
+    if (auto link = desk.take_login_copy(); !link.empty()) put(result, "loginCopy", object(link));
     auto* threads = Tcl_NewDictObj();
     Word slot = 0;
     for (const auto& thread : desk.threads()) {
@@ -79,8 +80,7 @@ Tcl_Obj* state(Desk& desk) {
 class ChatWindow {
 public:
     explicit ChatWindow(Tcl_Interp* interp)
-        : interp(interp), desk(server.profile(), server.work(), [this] { return server.login_blocker(); },
-                              [this] { server.stop(); }) {
+        : interp(interp), desk(server.profile(), server.work(), Transport::login_blocker, [this] { server.stop(); }) {
         Tcl_CreateObjCommand(interp, "desk", bridge, this, nullptr);
     }
 
@@ -124,14 +124,6 @@ private:
 
     void dispatch() {
         for (const auto& frame : desk.take_output()) server.send(frame.dump());
-        auto login = desk.take_login();
-        if (!login.id.empty()) {
-            server.open_browser(login.url, [this, id = login.id] {
-                desk.browser_failed(id);
-                dispatch();
-                redraw();
-            });
-        }
     }
 
     static int bridge(ClientData data, Tcl_Interp* interp, int count, Tcl_Obj* const args[]) try {

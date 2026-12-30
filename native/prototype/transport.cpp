@@ -55,36 +55,25 @@ struct Pipe {
 void redirect(int input, int output) {
     int sink = open("/dev/null", O_RDWR);
     if (sink < 0 || dup2(input, STDIN_FILENO) < 0 ||
-        dup2(output < 0 ? sink : output, STDOUT_FILENO) < 0 ||
+        dup2(output, STDOUT_FILENO) < 0 ||
         dup2(sink, STDERR_FILENO) < 0 || close_range(3, UINT_MAX, 0) != 0)
         _exit(127);
     signal(SIGPIPE, SIG_DFL);
 }
 
-bool reap(pid_t& pid, int& status) {
-    if (pid <= 0) {
-        status = -1;
-        return true;
-    }
-    pid_t result;
-    do {
-        result = waitpid(pid, &status, WNOHANG);
-    } while (result < 0 && errno == EINTR);
-    if (result == 0) return false;
-    if (result < 0) status = -1;
-    pid = -1;
-    return true;
-}
-
 void shutdown_child(pid_t pid) {
-    int status;
+    if (pid <= 0) return;
     for (int attempt = 0; attempt < 40; ++attempt) {
-        if (reap(pid, status)) return;
+        pid_t result;
+        do {
+            result = waitpid(pid, nullptr, WNOHANG);
+        } while (result < 0 && errno == EINTR);
+        if (result != 0) return;
         if (attempt == 20) kill(pid, SIGTERM);
         usleep(10000);
     }
     kill(pid, SIGKILL);
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
 }
 
 } // namespace
@@ -92,12 +81,11 @@ void shutdown_child(pid_t pid) {
 struct Transport::State {
     std::string base, profile, work, home, tmp;
     std::function<void(std::string)> on_line;
-    std::function<void()> on_loss, browser_failure;
-    pid_t server = -1, browser = -1;
+    std::function<void()> on_loss;
+    pid_t server = -1;
     int reader = -1, writer = -1;
     std::string incoming, outgoing;
     size_t written = 0;
-    Tcl_TimerToken timer = nullptr;
     struct sigaction old_pipe {};
 
     void disconnect() {
@@ -160,18 +148,6 @@ struct Transport::State {
             written = 0;
         }
     }
-
-    static void poll_browser(ClientData data) {
-        auto& self = *static_cast<State*>(data);
-        int status;
-        if (!reap(self.browser, status)) {
-            self.timer = Tcl_CreateTimerHandler(100, poll_browser, data);
-            return;
-        }
-        self.timer = nullptr;
-        auto failure = std::move(self.browser_failure);
-        if (status != 0) failure();
-    }
 };
 
 Transport::Transport() : state(std::make_unique<State>()) {
@@ -202,9 +178,7 @@ Transport::~Transport() {
 
 void Transport::stop() {
     state->disconnect();
-    if (state->timer) Tcl_DeleteTimerHandler(std::exchange(state->timer, nullptr));
     shutdown_child(std::exchange(state->server, -1));
-    shutdown_child(std::exchange(state->browser, -1));
 }
 
 const std::string& Transport::profile() const { return state->profile; }
@@ -254,40 +228,7 @@ void Transport::send(std::string line) {
     }
 }
 
-void Transport::open_browser(const std::string& url, std::function<void()> on_failure) try {
-    auto& s = *state;
-    if (url.size() >= PIPE_BUF || url.find_first_of("\r\n") != std::string::npos) {
-        on_failure();
-        return;
-    }
-    Pipe input;
-    auto line = url + '\n';
-    if (write(input.ends[1], line.data(), line.size()) != static_cast<ssize_t>(line.size())) {
-        on_failure();
-        return;
-    }
-    s.browser = fork();
-    if (s.browser < 0) {
-        on_failure();
-        return;
-    }
-    if (s.browser == 0) {
-        redirect(input.ends[0], -1);
-        execl(COOLDEX_BROWSER, COOLDEX_BROWSER, "-NoProfile", "-NonInteractive", "-Command",
-              "try { $url = [Console]::ReadLine(); Start-Process -FilePath $url -ErrorAction Stop } catch { exit 1 }",
-              nullptr);
-        _exit(127);
-    }
-    s.browser_failure = std::move(on_failure);
-    s.timer = Tcl_CreateTimerHandler(100, State::poll_browser, &s);
-} catch (const std::runtime_error&) {
-    on_failure();
-}
-
-std::string Transport::login_blocker() const {
-    // Cancelling OAuth releases the callback independently of the PowerShell launcher.
-    if (state->browser > 0) return "Aguarde a abertura anterior do navegador terminar e tente novamente.";
-
+std::string Transport::login_blocker() {
     // The installed server tries to cancel a login already listening on 1455.
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return "Não foi possível verificar a porta de login.";
