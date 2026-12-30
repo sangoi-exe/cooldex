@@ -1,0 +1,156 @@
+#pragma once
+
+#include "coaster.h"
+#include "desk.h"
+#include "text.h"
+
+#include <SDL3/SDL.h>
+
+#include <deque>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace phosphor {
+
+using Rect = SDL_Rect;
+using cooldex::Word;
+
+struct Post {
+    static constexpr int textTop = 44;
+    Flow body;
+    int top = 0, base = 0;
+};
+
+// The view parks only presentation and unpublished drafts. Desk owns the
+// active slot, project, messages, permission decisions and delivery facts.
+struct View : Editor {
+    struct Bookmark {
+        size_t post;
+        int byte, offset;
+    };
+    std::vector<Post> posts;
+    Selection reading;
+    int scroll = 0, wrappedWidth = 0, wrappedZoom = 0;
+    std::optional<Bookmark> bookmark;
+    std::vector<std::string> saved;
+    std::map<Word, std::string> replies;
+
+    int length() const;
+    std::string selected() const;
+};
+
+enum class Action {
+    None, New, Project, Switch, Submit, Intervene, Stop, Release, Minus, Plus, Scale, Copy,
+    Latest, Help, Find, Saved, Login, Link, Cancel, Pending, Option, Back
+};
+
+struct Control {
+    Action action = Action::None;
+    int index = 0;
+    Word key = 0;
+    bool operator==(const Control&) const = default;
+};
+
+struct Layout {
+    int width, height, rail, inset;
+    Rect feed, composer, input;
+    int textWidth() const { return composer.w - 40; }
+    int messageX() const { return composer.x + 20; }
+};
+
+enum class Pane { None, Help, Find, Picker, Drafts, Draft, Project, ConfirmProject, Inbox, Reply, Exit };
+
+struct Panel : Editor {
+    Pane kind = Pane::None;
+    Word key = 0;
+    std::string title;
+    Flow info;
+    bool field = false;
+    int scroll = 0, focus = -1, first = 0;
+    std::vector<cooldex::Choice> actions;
+    Rect box{}, content{}, input{};
+    int rows = 0;
+};
+
+class Studio {
+public:
+    explicit Studio(cooldex::Desk& desk);
+    void resize(int width, int height);
+    void event(const SDL_Event& event);
+    void sync();
+    void tick(Uint64 now);
+    int paint(SDL_Surface* target, Rect damage);
+    int wait(Uint64 now) const;
+    std::vector<Rect> take_damage();
+    Rect caretArea() const;
+    bool done() const { return closing; }
+
+private:
+    cooldex::Desk& desk;
+    Typeset type;
+    std::deque<View> chats{1};
+    Layout layout{};
+    Panel panel;
+    Coaster coaster;
+    Rect damage{};
+    bool trainDirty = false;
+    int zoom = 100;
+    Uint64 toastUntil = 0;
+    std::string toast, composition, loginNote, findText;
+    bool workspaceOpen = false, writing = true, closing = false, loginError = false;
+    enum class Drag { None, Draft, History, Scrollbar } drag = Drag::None;
+    int thumbGrab = 0;
+    Control hot, pressed, focus;
+    Word panelSerial = 0;
+    struct State {
+        Word slot, starting, running, stopping, hold;
+        bool offline;
+        cooldex::Activity activity;
+        std::string auth, notice;
+        std::vector<Word> requests;
+        bool operator==(const State&) const = default;
+    };
+    State seen{};
+
+    const cooldex::Conversation& session() const { return desk.threads()[desk.current() - 1]; }
+    View& chat() { return chats[desk.current() - 1]; }
+    const View& chat() const { return chats[desk.current() - 1]; }
+    Rect rideBox() const;
+    int maxScroll() const;
+    Rect thumb() const;
+    int topOf(const Post& post) const;
+    int bottomOf(const Post& post) const;
+    void positionPosts(size_t first = 0);
+    void arrange();
+    void invalidate(Rect rect);
+    void refresh();
+    void flash(std::string message);
+    void changeZoom(int percent);
+    void scroll(int to);
+    void editChanged();
+    void insert(std::string_view value);
+    bool copy(std::string_view text);
+    void key(SDL_Keycode key, SDL_Keymod mod);
+    int byteAt(int x, int y) const;
+    void pointer(int x, int y, SDL_EventType event, bool extend);
+    std::vector<std::pair<Control, Rect>> windowControls() const;
+    std::vector<std::pair<Control, Rect>> controls() const;
+    void activate(Control control);
+    bool act(const std::string& action, const std::string& value = {}, Word token = 0, Word slot = 0);
+    Editor& editor();
+    int editWidth() const;
+    void cycle(bool reverse);
+    void show(Pane pane, Word key = 0);
+    void dismiss();
+    void layoutPanel();
+    void choose(int index);
+    void filter();
+    void reveal(int index);
+    void find();
+    const cooldex::Prompt* prompt(Word key) const;
+    void paintPanel(SDL_Surface* surface, Rect dirty);
+};
+
+} // namespace phosphor

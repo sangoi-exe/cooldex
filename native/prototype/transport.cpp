@@ -1,6 +1,5 @@
 #include "transport.h"
 
-#include <tcl.h>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -10,6 +9,7 @@
 
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -46,7 +46,7 @@ struct Pipe {
     }
 
     void nonblocking(int end) {
-        if (fcntl(ends[end], F_SETFL, O_NONBLOCK) != 0 || ends[end] >= FD_SETSIZE)
+        if (fcntl(ends[end], F_SETFL, O_NONBLOCK) != 0)
             throw std::runtime_error("Cannot monitor the app-server pipe.");
     }
 };
@@ -85,65 +85,54 @@ struct Transport::State {
     pid_t server = -1;
     int reader = -1, writer = -1;
     std::string incoming, outgoing;
-    size_t written = 0;
+    size_t searched = 0, written = 0;
     struct sigaction old_pipe {};
 
     void disconnect() {
         for (int fd : {reader, writer}) {
             if (fd < 0) continue;
-            Tcl_DeleteFileHandler(fd);
             close(fd);
         }
         reader = writer = -1;
         incoming.clear();
+        searched = 0;
         outgoing.clear();
         written = 0;
     }
 
-    bool receive() {
-        char bytes[16384];
-        ssize_t count;
-        do {
-            count = read(reader, bytes, sizeof bytes);
-        } while (count < 0 && errno == EINTR);
-        if (count < 0 && errno == EAGAIN) return false;
-        if (count <= 0) {
-            disconnect();
-            on_loss();
-            return false;
-        }
+    void lost() {
+        disconnect();
+        on_loss();
+    }
+
+    void dispatch(int& frames) {
         size_t start = 0;
-        size_t search = incoming.size();
-        incoming.append(bytes, count);
-        for (;;) {
-            auto end = incoming.find('\n', search);
-            if (end == std::string::npos) break;
+        while (frames > 0) {
+            auto end = incoming.find('\n', searched);
+            if (end == std::string::npos) {
+                searched = incoming.size();
+                break;
+            }
             on_line(incoming.substr(start, end - start));
-            if (reader < 0) return false; // A fatal frame retired the session during the callback.
-            search = start = end + 1;
+            if (reader < 0) return; // A fatal frame retired the session during the callback.
+            --frames;
+            searched = start = end + 1;
         }
         incoming.erase(0, start);
-        return true;
+        searched -= start;
     }
 
     void flush() {
         auto count = write(writer, outgoing.data() + written, outgoing.size() - written);
         if (count < 0 && (errno == EAGAIN || errno == EINTR)) return;
         if (count <= 0) {
-            // A final reply may already be queued on stdout when stdin closes.
-            Tcl_DeleteFileHandler(writer);
+            // Drain any final stdout reply before reporting the broken pipe.
             close(writer);
             writer = -1;
-            while (receive()) {}
-            if (reader >= 0) {
-                disconnect();
-                on_loss();
-            }
             return;
         }
         written += count;
         if (written == outgoing.size()) {
-            Tcl_DeleteFileHandler(writer);
             outgoing.clear();
             written = 0;
         }
@@ -191,17 +180,19 @@ void Transport::start(std::function<void(std::string)> on_line, std::function<vo
     input.nonblocking(1);
     output.nonblocking(0);
     std::string home = "HOME=" + s.home, profile = "CODEX_HOME=" + s.profile, tmp = "TMPDIR=" + s.tmp;
-    char path[] = "PATH=/usr/bin:/bin", lang[] = "LANG=C.UTF-8", exec[] = "CODEX_EXEC_SERVER_URL=none";
-    char* env[] = {path, lang, exec, home.data(), profile.data(), tmp.data(), nullptr};
+    char path[] = "PATH=/usr/bin:/bin", lang[] = "LANG=C.UTF-8";
+    char* env[] = {path, lang, home.data(), profile.data(), tmp.data(), nullptr};
     s.server = fork();
     if (s.server < 0) throw std::runtime_error("Cannot start the private app-server.");
     if (s.server == 0) {
         redirect(input.ends[0], output.ends[1]);
         if (chdir(s.work.c_str()) != 0) _exit(127);
         execle(COOLDEX_CODEX, COOLDEX_CODEX, "app-server", "--listen", "stdio://", "--strict-config",
+               "-c", "projects.trust_level=\"untrusted\"", "-c", "agents.enabled=false",
                "-c", "tools.experimental_request_user_input.enabled=false", "-c", "web_search=\"disabled\"",
                "-c", "cli_auth_credentials_store=\"file\"", "--disable", "shell_tool", "--disable", "apps",
-               "--disable", "plugins", "--disable", "multi_agent", "--disable", "computer_use",
+               "--disable", "plugins", "--disable", "multi_agent", "--disable", "multi_agent_v2",
+               "--disable", "request_permissions_tool", "--disable", "computer_use",
                "--disable", "image_generation", "--disable", "view_image", "--disable", "goals",
                "--disable", "hooks", "--disable", "code_mode", nullptr, env);
         _exit(127);
@@ -210,21 +201,46 @@ void Transport::start(std::function<void(std::string)> on_line, std::function<vo
     s.on_loss = std::move(on_loss);
     s.reader = std::exchange(output.ends[0], -1);
     s.writer = std::exchange(input.ends[1], -1);
-    Tcl_CreateFileHandler(s.reader, TCL_READABLE, [](ClientData data, int) {
-        static_cast<State*>(data)->receive();
-    }, &s);
 }
 
 void Transport::send(std::string line) {
     auto& s = *state;
     if (s.writer < 0) return;
-    bool idle = s.outgoing.empty();
     s.outgoing += line;
     s.outgoing += '\n';
-    if (idle) {
-        Tcl_CreateFileHandler(s.writer, TCL_WRITABLE, [](ClientData data, int) {
-            static_cast<State*>(data)->flush();
-        }, &s);
+}
+
+bool Transport::pending_write() const { return !state->outgoing.empty(); }
+
+void Transport::pump() {
+    auto& s = *state;
+    int frames = 128;
+    int reads = 8;
+    while (s.reader >= 0) {
+        s.dispatch(frames);
+        if (s.reader < 0 || !frames || !reads) return;
+
+        // Never send past an unread fatal frame, even when both pipes are ready.
+        pollfd pipes[] = {{s.reader, POLLIN, 0}, {pending_write() ? s.writer : -1, POLLOUT, 0}};
+        if (poll(pipes, 2, 0) < 0) {
+            if (errno != EINTR) s.lost();
+            return;
+        }
+        if (!pipes[0].revents) {
+            if (s.writer < 0) s.lost();
+            else if (pipes[1].revents) s.flush();
+            return;
+        }
+
+        char bytes[16384];
+        auto count = read(s.reader, bytes, sizeof bytes);
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        if (count <= 0) {
+            s.lost();
+            return;
+        }
+        s.incoming.append(bytes, count);
+        --reads;
     }
 }
 

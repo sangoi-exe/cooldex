@@ -1,43 +1,60 @@
-# Cooldex native chat
+# Cooldex · Fósforo
 
-Run the Linux x86-64 client on WSLg from the repository root:
+Run the native Linux x86-64 window from the repository root on WSLg:
 
 ```sh
 ./build/native-chat/cooldex
 ```
 
-The green window uses the installed Codex app-server. It is not a terminal emulator. It sends plain text to a ChatGPT account with Codex access. The server chooses the model. The client does not open a project, request shell access, import the TUI history or attach to another session.
+The client connects to a private instance of the installed Codex app-server. The server selects the model. The window does not import TUI sessions. A ChatGPT account with Codex access is required.
 
-## First conversation
+## Choose what the agent can do
 
-1. Finish any other Codex login first. Select **Entrar com ChatGPT**. The window copies a sign-in link to the clipboard without opening a browser. Paste it in the address bar of the browser where you use ChatGPT. Check that the address starts with `https://auth.openai.com/` and complete sign-in there. Keep Cooldex open. While sign-in is pending, **Copiar link** copies the same link again without starting a new login. **Cancelar login** or **Esc** cancels the attempt.
-2. Type a message and press **Enter**. **Shift+Enter** adds a line. The response appears as text arrives. **Parcial** marks a fragment until the server confirms that message. If the server starts a replacement or the turn stops early, the unconfirmed fragment keeps its label. **Registrada** means the server reported your specific message in the conversation, not that it saved a history file.
-3. Ask a follow-up in the same conversation. You can type the next draft during a response. The client does not send it until the response ends and you deliberately press **Enter** or **Enviar**. Use **Esc** or **Parar** to request a stop. A response can finish before the stop takes effect.
-4. Use **Ctrl+N** to start with no prior messages. **F2** switches between the eight available slots. Each conversation keeps its own draft. **Ctrl+F** searches the transcript. **Ctrl+End** returns to the latest text. **F1** lists the shortcuts.
-5. **Ctrl+Q** asks before closing. Closing discards this window's temporary conversations and drafts. It does not log you out. This is not a guarantee about service-side or diagnostic retention.
+- **Just Chatting** is the default. **Ctrl+N** opens another isolated conversation with no project. The thread uses a neutral directory, no execution environment, a read-only sandbox, no tool network and no approvals.
+- **Abrir projeto** (**Ctrl+O**) opens a separate agent conversation. Enter an absolute Linux directory, select **Conferir pasta**, check the resolved path and select **Abrir como agente**. A project cannot contain or sit inside the private Cooldex data directory. Opening the project does not submit a message or change the permissions of another conversation.
+- **Project scope:** commands and file edits can run without a prompt in the selected workspace. The server uses `workspace-write`, one local execution environment, no extra writable roots and no general temporary-directory write grant. **Reads are not confined to the project.** Open only directories suitable for agent access. The client does not grant project configuration trust. The client checks the effective thread settings before sending the first prompt.
+- Tool network access starts off. This does not disable the server's connections for authentication and model responses. The client disables plugins and subagents. It does not offer persistent or session grants.
 
-If the server refuses a start, the text returns to the editor, or to **F7** if you already typed another draft. **Liberar envio** removes the hold. It does not resend anything. **Sem confirmação** means the client lacks recording evidence. Check the text before sending another message. If the whole session goes offline, the window discards pending writes and closes its private server. This does not undo messages that already reached the server. Copy what you need before closing. The window never reconnects or replays the conversation automatically.
+## Sign in
 
-## Account and process boundary
+Finish any other Codex login first. Select **Entrar com ChatGPT**. Cooldex copies a sign-in link without opening a browser. Paste the link into the address bar of the browser you use for ChatGPT. Check that the address starts with `https://auth.openai.com/` and complete sign-in there. Keep Cooldex open. **Copiar link** copies the same pending link again. **Cancelar login** or **Esc** cancels the attempt.
 
-The client starts a private stdio child from the Codex selector found at build time. It supplies an isolated home, temporary directory, neutral working directory and `CODEX_HOME` below `$HOME/.local/share/cooldex/`. The server stores credentials in the private `profile/` directory using file storage, not the TUI's login or the shared system keyring. Protect this directory. The client does not read credentials. It asks the server to verify the account before sending anything.
+The link replaces clipboard text and can remain in clipboard history. Do not share it. If copying fails, try **Copiar link**. Cooldex retires the link when the attempt ends. It does not clear or restore the clipboard. Sign-in requires clipboard sharing and browser access to the WSL loopback callback on port 1455. Cooldex checks the port but does not reserve it. Do not start another login during this attempt.
 
-The link replaces the current clipboard text and can remain in clipboard history. Do not share the link. If copying fails, select **Copiar link** to try again. After the attempt ends, the window no longer offers the link. It does not clear or restore your system clipboard.
+The child uses a separate home, temporary directory, neutral working directory and `CODEX_HOME` under `$HOME/.local/share/cooldex/`. The server stores credentials in `profile/`, not in the TUI profile or the system keyring. Protect this directory. The client asks the server to check the account. It does not read credentials.
 
-Sign-in needs clipboard sharing between the window and your browser and browser access to the WSL loopback callback on port 1455. If the port is busy, the client refuses to start login. Do not start another login during this one: the preflight check does not reserve the port. If an interrupted setup leaves the window offline, close it and check the installed selector before restarting.
+## Work in a conversation
 
-Each temporary thread requires an empty execution environment list, a read-only sandbox with network access off, and no approvals. The client checks the effective thread settings before sending the prompt. Those settings concern tools, not the server's own connections for authentication and model responses. The client declines command and file approvals and rejects unsupported server requests.
+| Action | Control |
+|---|---|
+| Send a message while idle or insert a newline | **Enter** or **Enviar**; **Shift+Enter** for a newline |
+| Intervene in a running project turn | **Ctrl+Enter** or **Intervir**. Ordinary Enter keeps the draft. There is no automatic follow-up. |
+| Review an approval or answer a question | **F8** or **Responder**. Use **↑/↓** to select, **PgUp/PgDn** to read, **Enter** to confirm and **Esc** to close without deciding. |
+| Request a stop | **Esc** outside a panel, or **Parar**. A turn can finish before the interruption takes effect. |
+| Change conversations | **F2** filters by name or number. **Ctrl+1** through **Ctrl+8** select slots. Finish or stop the active turn first. |
+| Edit and copy | **Ctrl+Z** undoes, **Ctrl+Shift+Z** redoes. Select text and use **Ctrl+C** or use a message's copy icon. **Ctrl+V** pastes. |
+| Find text or return to live output | **Ctrl+F**, then **F3** for the next match; **Ctrl+End** or **Ir ao fim** returns to the latest output. |
+| Scale text or show shortcuts | **Ctrl++**, **Ctrl+-**, **Ctrl+0**; **F1** lists shortcuts. |
+| Close the window | **Ctrl+Q**, then **Sair e descartar**. Closing discards temporary conversations and drafts, not the login or completed changes on disk. |
+
+**Decisions.** Review the command and its directory, network destination or file changes before choosing **Permitir uma vez**. Available choices depend on the server. Refusing and continuing is distinct from refusing and stopping. If the client cannot identify an action or represent its scope, it does not grant it. A reply to a blocking question goes to the pending request. An asynchronous question can remain after completion. Its answer intervenes in a running turn or starts a new turn in the same conversation. Closing a panel is not an answer.
+
+**Activity.** In a wide window with enough space, the cart waits at the station, climbs during a wait and moves during text output and tool activity. It stops at a red signal when a decision holds the turn and enters the tunnel during compaction. It returns after completion and brakes on interruption or failure. The phase comes from the server and delivery state, not message text. An open command item is not proof that a process ran. Check the reported outcome, command output and file changes. The header remains available when the rail is hidden.
+
+**Recovery.** Each slot has its own draft. **Parcial** marks unconfirmed output. **Registrada** means the server reported that exact message, not that it saved a history file. A refused start returns the input to the editor or **F7** if the editor already has a draft. **Liberar** clears the hold without resending. A refused intervention returns its text without starting another turn. An unaccepted asynchronous answer returns to its question. **Sem confirmação** means evidence is missing, not that the operation failed. Check before submitting again.
+
+If the connection drops, copy useful text before closing. The window discards unsent traffic and closes its child without reconnecting or replaying work. Closing does not undo accepted operations, guarantee interruption or control provider-side and diagnostic retention.
 
 ## Build and test
 
-Use CMake 3.20 or newer, GCC or Clang with C++20, pkg-config, Tcl/Tk 8.6 development files and nlohmann/json headers (tested with 3.11.3). The current target is WSLg with `$HOME/.cargo/bin/codex`. The [app-server protocol](https://developers.openai.com/codex/app-server/) was exercised with Codex 0.177.3, including experimental environment selection. A different version must support the same flags, handshake and thread settings.
-
-If the headers are outside the system include path, set `JSON_INCLUDE` to the directory containing `nlohmann/json.hpp`. Otherwise omit the `-D` option for that path.
+Use CMake 3.20+, a C++20 compiler, GNU-compatible x86-64 assembler, nlohmann/json headers, SDL3 and SDL3_ttf 3.2+ with FreeType and HarfBuzz, ICU, DejaVu Sans Mono (regular and bold), DejaVu Sans and GNU Unifont Upper. CMake locates the fonts and the `$HOME/.cargo/bin/codex` selector. The executable needs the libraries, font files and a graphical display at runtime. The tested X11 build used SDL 3.4.22, SDL_ttf 3.2.2, ICU 74 and nlohmann/json 3.11.3. The server must support experimental environment selection, effective sandbox readback and the fork's asynchronous answers.
 
 ```sh
-cmake -S native/prototype -B build/native-chat -DCMAKE_BUILD_TYPE=Release -DNLOHMANN_JSON_INCLUDE_DIR="${JSON_INCLUDE:?set the JSON include directory}"
+cmake -S native/prototype -B build/native-chat -DCMAKE_BUILD_TYPE=Release
 cmake --build build/native-chat --parallel 3
 ctest --test-dir build/native-chat --output-on-failure --no-tests=error
 ```
 
-The build embeds the Tk view. The executable still needs the system Tcl/Tk runtime and a graphical display. CTest exercises the [assembly queue](../../docs/native-queue.md) and the session adapter with local protocol examples. It does not launch a browser, sign in, or verify an account's access to a hosted model.
+For libraries outside the default search path, add `-DCMAKE_PREFIX_PATH="$SDL_PREFIX"` to the first command. For headers outside the system path, add `-DNLOHMANN_JSON_INCLUDE_DIR="$JSON_INCLUDE"`, where `JSON_INCLUDE` contains `nlohmann/json.hpp`. No build step downloads packages.
+
+CTest exercises the [assembly queue](../../docs/native-queue.md), protocol examples, clipped raster operations, incremental text and cart transitions. It does not sign in or call a hosted model. The [text renderer](../phosphor/text.cpp) keeps one text object per nonempty visual line and reflows the open line on append. The [window](main.cpp) presents the changed regions, including the rail separately from text. The compositor can still copy a larger area. Editing targets left-to-right monospaced text and monochrome emoji. Zoom changes reading and editing text, not the controls.

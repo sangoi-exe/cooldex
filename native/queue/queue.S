@@ -14,6 +14,7 @@
 .equ RECORDED, 9  // Receipt arrived before the turn binding.
 .equ ADMITTED, 10 // Turn bound, still waiting for the recording receipt.
 .equ REFUSED,  11 // Return this failed start before accepting its release.
+.equ ONE_SHOT, 12 // Only an exact receipt or rejection can retire this steer.
 
 .text
 .globl cooldex_queue_step
@@ -78,6 +79,8 @@ cooldex_queue_step:
     je .Lesc
     cmp rax, Q_ENTER
     je .Linput
+    cmp rax, Q_INTERVENE
+    je .Linput
     cmp rax, Q_TAB
     jne .Linvalid
 
@@ -87,6 +90,8 @@ cooldex_queue_step:
     jz .Linvalid
     cmp qword ptr [rsi + EVENT_DETAIL], Q_ANSWER
     ja .Linvalid
+    cmp rax, Q_INTERVENE
+    je .Lintervene
     cmp rax, Q_TAB
     je .Lenqueue
     cmp qword ptr [r8 + THREAD_START], 0
@@ -98,6 +103,17 @@ cooldex_queue_step:
     mov eax, STARTING
     jmp .Lappend
 
+.Lintervene:
+    cmp qword ptr [r8 + THREAD_RUNNING], 0
+    je .Lread_only
+    cmp qword ptr [r8 + THREAD_INTERRUPT], 0
+    jne .Lread_only
+    cmp qword ptr [r8 + THREAD_START], 0
+    jne .Lread_only
+    cmp qword ptr [r8 + THREAD_HOLD], 0
+    jne .Lread_only
+    mov eax, ONE_SHOT
+    jmp .Lappend
 .Lenqueue:
     mov eax, QUEUED
     jmp .Lappend
@@ -125,8 +141,11 @@ cooldex_queue_step:
     mov [rdx + EFFECT_SOURCE], rcx
     mov rcx, [r11 + ROW_ID]
     mov [rdx + EFFECT_ID], rcx
+    cmp qword ptr [r11 + ROW_PHASE], ONE_SHOT
+    je .Lemit_steer
     cmp qword ptr [r11 + ROW_PHASE], PENDING
     jne .Lstart
+.Lemit_steer:
     mov eax, Q_STEER
     jmp .Ltarget_running
 .Lstart:
@@ -278,6 +297,8 @@ cooldex_queue_step:
     mov qword ptr [r11 + ROW_UNCERTAIN], 1
     jmp .Lok
 .Lrejected:
+    cmp qword ptr [r11 + ROW_PHASE], ONE_SHOT
+    je .Lreturn_intervention
     cmp qword ptr [r11 + ROW_PHASE], ADMITTED
     je .Lok
     mov qword ptr [r11 + ROW_ATTEMPT], 0
@@ -308,6 +329,8 @@ cooldex_queue_step:
     cmp r11, r10
     je .Lcheck_retries
     mov rax, [r11 + ROW_PHASE]
+    cmp rax, ONE_SHOT
+    je .Lunresolved
     cmp rax, ELECTED
     je .Lretry
     cmp rax, PENDING
@@ -326,6 +349,9 @@ cooldex_queue_step:
 .Lbind:
     mov [r11 + ROW_COHORT], rcx
     jmp .Linterrupted_next
+.Lunresolved:
+    mov qword ptr [r11 + ROW_UNCERTAIN], 1
+    jmp .Linterrupted_next
 .Lmanual:
     mov qword ptr [r11 + ROW_PHASE], RESTORE
 .Linterrupted_next:
@@ -338,12 +364,15 @@ cooldex_queue_step:
     cmp r11, r10
     je .Lok
     mov rax, [r11 + ROW_PHASE]
+    cmp rax, ONE_SHOT
+    je .Luncertain
     cmp rax, PENDING
     je .Lwait_for_receipt
     cmp rax, ELECTED
     jne .Lnormal_next
 .Lwait_for_receipt:
     mov qword ptr [r11 + ROW_PHASE], ENDED
+.Luncertain:
     mov qword ptr [r11 + ROW_UNCERTAIN], 1
 .Lnormal_next:
     add r11, ROW_SIZE
@@ -394,6 +423,8 @@ cooldex_queue_step:
     cmp qword ptr [r8 + THREAD_HOLD], 0
     jne .Lok
     jmp .Ldispatch
+.Lreturn_intervention:
+    mov [rdx + EFFECT_ATTEMPT], rcx
 .Lreturn_edit:
     mov rcx, [r11 + ROW_ID]
     mov [rdx + EFFECT_ID], rcx
@@ -418,6 +449,8 @@ cooldex_queue_step:
     add r11, ROW_SIZE
     jmp .Lshift
 .Lremoved:
+    cmp qword ptr [rsi + EVENT_KIND], Q_REJECT
+    je .Lrestore
     cmp qword ptr [rsi + EVENT_KIND], Q_POLL
     je .Lrestore
     cmp rax, RETRY

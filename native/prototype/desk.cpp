@@ -1,6 +1,7 @@
 #include "desk.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include <utility>
 
@@ -28,12 +29,38 @@ Desk::Desk(std::string profile, std::string work, std::function<std::string()> l
 }
 
 void Desk::request(const std::string& method, Json params, Word token) {
-    requests.emplace(++request_id, Request{method, token});
+    requests.emplace(++request_id, Request{method, token, selected});
     output.push_back({{"id", request_id}, {"method", method}, {"params", std::move(params)}});
 }
 
 std::vector<Json> Desk::take_output() { return std::exchange(output, {}); }
 std::vector<Restored> Desk::take_restored() { return std::exchange(restored, {}); }
+Changes Desk::take_changes() { return std::exchange(changes, {}); }
+
+void Desk::touch(size_t index, bool replaced) {
+    auto& dirty = changes[{selected, index}];
+    dirty = dirty || replaced;
+}
+
+size_t Desk::add(Entry entry) {
+    auto& entries = current_thread().entries;
+    const size_t index = entries.size();
+    entries.push_back(std::move(entry));
+    touch(index);
+    return index;
+}
+
+Activity Desk::activity() const {
+    const auto& c = conversations[selected - 1];
+    if (c.offline) return Activity::Stopped;
+    if (c.starting) return Activity::Waiting;
+    if (!c.running) return c.terminal;
+    if (std::any_of(c.prompts.begin(), c.prompts.end(), [](const Prompt& p) { return p.kind != PromptKind::Async; }))
+        return Activity::Decision;
+    if (!compacting.empty()) return Activity::Compact;
+    if (!active_tools.empty()) return Activity::Tool;
+    return streaming.empty() ? Activity::Waiting : Activity::Streaming;
+}
 
 bool Desk::can_copy_login() const {
     return account == "waiting" && !pending_login.url.empty();
@@ -61,13 +88,20 @@ void Desk::cancel_login(std::string reason) {
 void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
     stop_transport();
+    settle_unfinished_tools();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
-        if (c.starting) c.entries.at(prompt).status = "Sem confirmação";
-        for (const auto& [id, index] : c.awaiting_receipt)
-            c.entries[index].status = "Sem confirmação";
-        if (c.running) c.entries.push_back({"system", "Conexão perdida antes do fim da resposta.", ""});
+        if (c.starting) {
+            c.entries.at(prompt).status = "Sem confirmação";
+            changes[{slot, prompt}] = false;
+        }
+        for (const auto& [id, delivery] : c.awaiting_receipt) {
+            c.entries[delivery.entry].status = "Sem confirmação";
+            changes[{slot, delivery.entry}] = false;
+        }
+        if (c.running) add({"system", "Conexão perdida antes do fim da resposta.", ""});
+        c.prompts.clear();
         c.starting = c.running = c.stopping = 0;
         c.offline = true;
     }
@@ -99,12 +133,28 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     }
 
     auto& c = current_thread();
-    if (action == "focus" || action == "new") {
+    if (action == "focus" || action == "new" || action == "project") {
         if (c.starting || c.running) return denied("Aguarde a resposta ou interrompa o turno.");
-        if (action == "new") {
+        if (action != "focus") {
             if (account != "ready") return denied("Entre com o ChatGPT para começar.");
             if (conversations.size() == QUEUE_THREADS) return denied("Limite de oito conversas nesta janela.");
-            conversations.emplace_back();
+            Conversation next;
+            if (action == "project") {
+                namespace fs = std::filesystem;
+                std::error_code error;
+                if (!fs::path(value).is_absolute()) return denied("Informe o caminho absoluto da pasta no Linux.");
+                const auto path = fs::canonical(value, error);
+                if (error || !fs::is_directory(path, error)) return denied("A pasta do projeto não está disponível.");
+                const auto base = fs::path(profile).parent_path();
+                auto contains = [](const fs::path& parent, const fs::path& child) {
+                    return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
+                };
+                if (contains(base, path) || contains(path, base))
+                    return denied("Escolha uma pasta separada dos dados privados do Cooldex.");
+                next.project = path.string();
+                next.title = path.filename().string();
+            }
+            conversations.push_back(std::move(next));
             slot = conversations.size();
         }
         selected = slot;
@@ -114,12 +164,18 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     }
     if (slot != selected) return denied("Abra a conversa antes de continuar.");
     if (account != "ready" || c.offline) return denied("Esta conversa não está disponível para envio.");
+    if (action == "respond" || action == "skip") return respond(token, value, action == "skip");
+    if (action == "steer") {
+        if (c.project.empty() || !c.running || c.running != token || c.stopping)
+            return denied("Este turno não aceita mais intervenções. O rascunho foi mantido.");
+        return submit(value, true);
+    }
     if (action == "send") {
         if (c.starting || c.running) return denied("Aguarde o fim da resposta. Seu rascunho foi mantido.");
         if (c.hold) return denied("Libere o envio antes de continuar.");
-        return submit(value);
+        return submit(value, false);
     }
-    if (action == "stop") {
+    if (action == "stop" && (!token || token == c.running)) {
         auto effect = fact({Q_ESC, slot});
         if (effect.kind != Q_INTERRUPT) return denied("Não há outra resposta para interromper.");
         c.stopping = effect.attempt;
@@ -200,7 +256,21 @@ void Desk::notify(const Json& frame) {
         if (account == "signedOut") read_account();
         if (account == "ready" && frame.at("params").at("authMode") != "chatgpt")
             disconnect("A sessão do ChatGPT mudou. Reabra o Cooldex para entrar.");
+    } else if (method == "serverRequest/resolved") {
+        const auto& params = frame.at("params");
+        const auto& thread = params.at("threadId").get_ref<const std::string&>();
+        if (current_thread().starting && current_thread().thread_id == thread) {
+            early.push_back(frame);
+            return;
+        }
+        for (auto& c : conversations) {
+            if (c.thread_id != thread) continue;
+            std::erase_if(c.prompts, [&](const Prompt& p) {
+                return p.kind != PromptKind::Async && p.rpc_id == params.at("requestId");
+            });
+        }
     } else if (method == "item/started" || method == "item/completed" ||
+               method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated" ||
                method == "item/agentMessage/delta" || method == "turn/completed" || method == "error") {
         turn_event(frame);
     }
@@ -211,16 +281,13 @@ void Desk::receive(const Json& frame) {
     try {
         if (frame.contains("method")) {
             if (!frame.contains("id")) return notify(frame);
-            // Server requests have a separate ID space. Never grant a tool or file operation.
-            const auto& method = frame.at("method");
-            Json response = {{"id", frame.at("id")}};
-            if (method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval")
-                response["result"] = {{"decision", "decline"}};
-            else
-                response["error"] = {{"code", -32601}, {"message", "Unsupported request"}};
-            output.push_back(std::move(response));
-            notice = "O servidor solicitou um recurso não disponível nesta conversa.";
-            return;
+            // Server callbacks have a separate ID space from client requests.
+            if (current_thread().starting && !current_thread().thread_id.empty() &&
+                frame.contains("params") && frame.at("params").value("threadId", "") == current_thread().thread_id) {
+                early.push_back(frame);
+                return;
+            }
+            return server_request(frame);
         }
         const auto& id = frame.at("id");
         if (!id.is_number_integer() || frame.contains("result") == frame.contains("error"))

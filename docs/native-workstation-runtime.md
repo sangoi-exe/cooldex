@@ -6,7 +6,7 @@
 
 ## Evaluate the connection first
 
-The [temporary chat client](../native/prototype/TRY.md) uses a dedicated local app-server over stdio. Its isolated profile, browser login, empty environment list and one active turn do not establish the broader capabilities below. For the proposed workstation, compare a dedicated process with attachment to an existing service. Evaluate starting, attaching, reconnecting and leaving independently. Do not assume an in-process Rust helper can be used as a C++20 API or that the older Rust checkout in this repository matches either comparison tree.
+[Fósforo](../native/prototype/TRY.md) uses a dedicated local app-server over stdio, an isolated profile and one active turn. Just Chatting has no execution environment. Project conversations select one local environment and verify the effective workspace, sandbox and review settings before sending input. The client does not attach to other writers or reconnect. For the proposed workstation, compare a dedicated process with attachment to an existing service. Evaluate starting, attaching, reconnecting and leaving independently. Do not assume an in-process Rust helper can be used as a C++20 API or that the older Rust checkout in this repository matches either comparison tree.
 
 | Question | Evidence on F and M | Required decision or observation |
 |---|---|---|

@@ -1,0 +1,239 @@
+#include "desk.h"
+
+#include <algorithm>
+
+namespace cooldex {
+namespace {
+const Json& field(const Json& object, const char* name) {
+    static const Json absent;
+    auto it = object.find(name);
+    return it == object.end() ? absent : *it;
+}
+
+bool blank(const std::string& text) {
+    return text.find_first_not_of(" \t\r\n\v\f") == std::string::npos;
+}
+
+bool concrete(const Json& value) {
+    return value.is_string() && !blank(value.get_ref<const std::string&>())
+           && value.get_ref<const std::string&>().find('\0') == std::string::npos;
+}
+
+bool valid_questions(const Json& questions) {
+    if (!questions.is_array() || questions.empty())
+        return false;
+    std::set<std::string> ids;
+    for (const auto& question : questions) {
+        const auto& options = field(question, "options");
+        if (!concrete(field(question, "id")) || !ids.insert(question.at("id")).second
+            || !concrete(field(question, "question"))
+            || (question.contains("header") && !question.at("header").is_string())
+            || (question.contains("isSecret") && question.at("isSecret") != false)
+            || (question.contains("isOther") && !question.at("isOther").is_boolean())
+            || (!options.is_null() && !options.is_array()))
+            return false;
+        for (const auto& option : options) {
+            if (!concrete(field(option, "label")) || !field(option, "description").is_string())
+                return false;
+        }
+    }
+    return true;
+}
+
+void next_question(Prompt& p, Word key) {
+    const auto& question = p.remaining.front();
+    const auto& options = field(question, "options");
+    p.key = key;
+    p.question_id = question.at("id");
+    p.title = question.at("question");
+    p.detail = question.value("header", "");
+    p.draft.clear();
+    p.free_text = options.empty() || question.value("isOther", false);
+    p.choices.clear();
+    for (const auto& option : options) {
+        const std::string label = option.at("label");
+        p.choices.push_back({label, label});
+        p.detail += "\n" + label + ": " + option.at("description").get<std::string>();
+    }
+    p.remaining.erase(p.remaining.begin());
+}
+
+bool command_details(Prompt& p, const Json& params) {
+    // writeStdin has no independently identified recipient and input in this callback.
+    if (params.contains("kind") && params.at("kind") != "command")
+        return false;
+    const auto& network = field(params, "networkApprovalContext");
+    const auto& command = field(params, "command");
+    const auto& cwd = field(params, "cwd");
+    if (!network.is_null()) {
+        const auto& protocol = field(network, "protocol");
+        if (!concrete(field(network, "host"))
+            || (protocol != "http" && protocol != "https" && protocol != "socks5Tcp" && protocol != "socks5Udp"))
+            return false;
+        p.title = "Exceção à sandbox · acesso à rede";
+        p.detail = "Permitir esta conexão externa?\nDestino: " + network.dump();
+        if (!command.is_null()) p.detail += "\nComando: " + command.dump();
+        if (!cwd.is_null()) p.detail += "\nDiretório: " + cwd.dump();
+    } else {
+        if (!concrete(command) || !concrete(cwd))
+            return false;
+        p.title = "Exceção à sandbox · executar comando";
+        p.detail = "O comando pode alterar arquivos e acessar recursos fora do projeto.\nDiretório: "
+                   + cwd.get<std::string>() + "\nComando:\n" + command.get<std::string>();
+    }
+    const auto& environment = field(params, "environmentId");
+    if (!environment.is_null()) {
+        if (environment != "local")
+            return false;
+        p.detail += "\nAmbiente: " + environment.get<std::string>();
+    }
+    const auto& permissions = field(params, "additionalPermissions");
+    if (!permissions.is_null()) {
+        if (!permissions.is_object())
+            return false;
+        p.detail += "\nPermissões adicionais solicitadas:\n" + permissions.dump(2);
+    }
+    return true;
+}
+
+bool offered(const Json& decisions, const std::string& decision) {
+    return decisions.is_null() || (decisions.is_array() && std::ranges::find(decisions, Json(decision)) != decisions.end());
+}
+
+Json decision_reply(const Json& id, const std::string& decision) {
+    return {{"id", id}, {"result", {{"decision", decision}}}};
+}
+} // namespace
+
+void Desk::server_request(const Json& frame) {
+    const auto& method = field(frame, "method");
+    const auto& id = field(frame, "id");
+    const auto& params = field(frame, "params");
+    auto error = [&](int code, const char* message) {
+        output.push_back({{"id", id}, {"error", {{"code", code}, {"message", message}}}});
+    };
+    const bool command = method == "item/commandExecution/requestApproval";
+    const bool file = method == "item/fileChange/requestApproval";
+    if (!command && !file && method != "item/tool/requestUserInput") {
+        error(-32601, "Método não suportado");
+        return;
+    }
+
+    auto& c = current_thread();
+    if (!id.is_null() && std::ranges::find(c.prompts, id, &Prompt::rpc_id) != c.prompts.end())
+        return;
+    const auto& item = field(params, "itemId");
+    const bool bound = (id.is_number_integer() || id.is_string()) && !c.project.empty() && c.running
+                       && !c.stopping && !c.offline && !c.thread_id.empty() && !turn_id.empty()
+                       && field(params, "threadId") == c.thread_id && field(params, "turnId") == turn_id
+                       && concrete(item);
+    Prompt p;
+    p.rpc_id = id;
+    if (!command && !file) {
+        const auto& questions = field(params, "questions");
+        if (!bound || !valid_questions(questions)) {
+            output.push_back({{"id", id}, {"result", {{"answers", Json::object()}}}});
+            return;
+        }
+        p.kind = PromptKind::Question;
+        p.remaining = questions;
+        next_question(p, ++sequence);
+        c.prompts.push_back(std::move(p));
+        return;
+    }
+
+    const auto& decisions = field(params, "availableDecisions");
+    const auto& reason = field(params, "reason");
+    bool eligible = bound && field(params, "grantRoot").is_null() && (reason.is_null() || reason.is_string());
+    if (decisions.is_array()) {
+        for (const auto& decision : decisions) {
+            if (decision != "accept" && decision != "decline" && decision != "cancel" && decision != "acceptForSession"
+                && !decision.contains("acceptWithExecpolicyAmendment") && !decision.contains("applyNetworkPolicyAmendment"))
+                eligible = false;
+        }
+    }
+    if (eligible && command) {
+        eligible = command_details(p, params);
+    } else if (eligible && file) {
+        auto it = tools.find(item.get<std::string>());
+        eligible = it != tools.end() && active_tools.contains(it->first)
+                   && c.entries[it->second].role == "file" && !blank(c.entries[it->second].text)
+                   && !params.contains("kind") && field(params, "additionalPermissions").is_null();
+        if (eligible) {
+            p.title = "Exceção à sandbox · alterar arquivos";
+            p.detail = "Aplicar estas alterações no disco?\n" + c.entries[it->second].text;
+        }
+    }
+    if (offered(decisions, "decline"))
+        p.choices.push_back({"Recusar e continuar", "decline"});
+    if (offered(decisions, "cancel"))
+        p.choices.push_back({"Recusar e interromper", "cancel"});
+    if (!eligible || p.choices.empty()) {
+        if (p.choices.empty())
+            error(-32602, "Decisões incompatíveis");
+        else
+            output.push_back(decision_reply(id, p.choices.front().value));
+        return;
+    }
+    if (offered(decisions, "accept"))
+        p.choices.push_back({"Permitir uma vez", "accept"});
+    if (reason.is_string())
+        p.detail += "\nMotivo informado: " + reason.get<std::string>();
+    p.key = ++sequence;
+    c.prompts.push_back(std::move(p));
+}
+
+void Desk::async_questions(const Json& item) {
+    const auto& questions = field(item, "questions");
+    if (current_thread().project.empty() || !concrete(field(item, "id")) || !questions.is_array())
+        return;
+    for (size_t i = 0; i < questions.size(); ++i) {
+        const auto& question = questions[i];
+        const auto& options = field(question, "options");
+        if (!concrete(field(question, "title")) || (!options.is_null() && !options.is_array())
+            || !std::ranges::all_of(options, concrete))
+            continue;
+        Prompt p;
+        p.kind = PromptKind::Async;
+        p.key = ++sequence;
+        p.question_id = Json::array({"request_user_input_async", item.at("id"), i}).dump();
+        p.title = question.at("title");
+        p.free_text = true;
+        for (const auto& option : options)
+            p.choices.push_back({option, option});
+        current_thread().prompts.push_back(std::move(p));
+    }
+}
+
+Result Desk::respond(Word key, const std::string& value, bool skip) {
+    auto& c = current_thread();
+    auto it = std::ranges::find(c.prompts, key, &Prompt::key);
+    if (it == c.prompts.end() || c.offline)
+        return {false, "Esta solicitação não está mais disponível."};
+    if (!skip && (blank(value) || (!it->free_text && std::ranges::find(it->choices, value, &Choice::value) == it->choices.end())))
+        return {false, "Escolha uma resposta válida."};
+    if (it->kind == PromptKind::Async) {
+        if (!skip) {
+            if (c.starting || c.stopping || c.hold)
+                return {false, "Aguarde a transição da conversa."};
+            auto result = submit(value, c.running != 0, &*it);
+            if (!result.accepted)
+                return result;
+        }
+    } else if (!c.running || c.stopping || c.project.empty()) {
+        return {false, "A solicitação não está ativa."};
+    } else if (it->kind == PromptKind::Approval) {
+        // Refusal is always the first choice, even when only cancel is available.
+        output.push_back(decision_reply(it->rpc_id, skip ? it->choices.front().value : value));
+    } else {
+        it->answers[it->question_id] = {{"answers", skip ? Json::array() : Json::array({value})}};
+        if (!it->remaining.empty()) {
+            next_question(*it, ++sequence);
+            return {};
+        }
+        output.push_back({{"id", it->rpc_id}, {"result", {{"answers", it->answers}}}});
+    }
+    c.prompts.erase(it);
+    return {};
+}
+} // namespace cooldex

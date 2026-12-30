@@ -1,5 +1,6 @@
 #include "desk.h"
 
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -27,11 +28,11 @@ Json next(Desk& desk, const char* method) {
 
 Desk connect(bool signed_in = true, std::function<std::string()> blocker = [] { return ""; },
              std::function<void()> stop = [] {}) {
-    Desk desk("/private", "/empty", std::move(blocker), std::move(stop));
+    Desk desk("/private/profile", "/empty", std::move(blocker), std::move(stop));
     auto init = next(desk, "initialize");
     check(init.at("params").at("capabilities").at("experimentalApi") == true, "environment selection");
     check(!desk.act("send", 1, "early").accepted, "no unauthenticated send");
-    respond(desk, init, {{"codexHome", "/private"}});
+    respond(desk, init, {{"codexHome", "/private/profile"}});
     auto frames = desk.take_output();
     check(frames.size() == 2 && frames[0].at("method") == "initialized" &&
           frames[1].at("method") == "account/read" && frames[1].at("params").at("refreshToken") == false,
@@ -158,6 +159,165 @@ void isolation() {
           error[0].at("error").at("code") == -32601, "refuse unsupported callback");
     admit(desk, pending, "real");
     check(desk.threads()[0].running, "overlapping server IDs do not consume client requests");
+    check(!desk.act("steer", 1, "stay isolated", desk.threads()[0].running).accepted &&
+          desk.take_output().empty(), "manual steering requires a project");
+}
+
+Desk project(bool extra_root = false) {
+    auto desk = connect();
+    const auto path = std::filesystem::canonical(std::filesystem::current_path()).string();
+    check(desk.act("project", 1, path).accepted && desk.current() == 2 &&
+          desk.threads()[0].project.empty() && desk.threads()[1].project == path, "project is a new slot");
+    check(desk.act("send", 2, "inspect changes").accepted, "project send");
+    auto start = next(desk, "thread/start");
+    const auto& params = start.at("params");
+    const auto& config = params.at("config");
+    Json roots = Json::array({path});
+    Json local = Json::array({{{"environmentId", "local"}, {"cwd", path}, {"runtimeWorkspaceRoots", roots}}});
+    check(params.at("cwd") == path && params.at("runtimeWorkspaceRoots") == roots &&
+          params.at("environments") == local && params.at("ephemeral") == true &&
+          params.at("sandbox") == "workspace-write" && params.at("approvalPolicy") == "on-request" &&
+          params.at("approvalsReviewer") == "user" && config.at("projects").at(path).at("trust_level") == "untrusted" &&
+          config.at("sandbox_workspace_write.network_access") == false &&
+          config.at("sandbox_workspace_write.exclude_tmpdir_env_var") == true &&
+          config.at("sandbox_workspace_write.exclude_slash_tmp") == true &&
+          start.dump().find("inspect changes") == std::string::npos, "restricted project before input");
+    Json result{
+        {"thread", {{"id", "alpha"}, {"ephemeral", true}, {"canAcceptDirectInput", true},
+                    {"cwd", path}, {"environments", local}}},
+        {"cwd", path}, {"runtimeWorkspaceRoots", roots}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"},
+        {"sandbox", {{"type", "workspaceWrite"}, {"networkAccess", false}, {"writableRoots", Json::array()},
+                     {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}
+    };
+    if (extra_root) result["sandbox"]["writableRoots"].push_back("/extra");
+    respond(desk, start, result);
+    if (extra_root) {
+        check(desk.auth() == "offline" && desk.take_output().empty(), "extra write root blocks input");
+        return desk;
+    }
+    auto turn = next(desk, "turn/start");
+    check(turn.at("params").at("threadId") == "alpha" &&
+          turn.at("params").at("input").at(0).at("text") == "inspect changes", "project input after read-back");
+    admit(desk, turn, "run");
+    return desk;
+}
+
+void steering() {
+    auto desk = project();
+    const auto& c = desk.threads()[1];
+    check(!desk.act("steer", 2, "same", c.running + 1).accepted && desk.take_output().empty(), "expired turn token");
+    auto steer = [&] {
+        check(desk.act("steer", 2, "same", c.running).accepted, "manual intervention");
+        auto rpc = next(desk, "turn/steer");
+        const auto& params = rpc.at("params");
+        check(params.at("threadId") == "alpha" && params.at("expectedTurnId") == "run" &&
+              params.at("input").at(0).at("text") == "same", "steer bound to the live turn");
+        return rpc;
+    };
+    auto first = steer();
+    auto second = steer();
+    Json a = {{"type", "userMessage"}, {"clientId", first.at("params").at("clientUserMessageId")}};
+    Json b = {{"type", "userMessage"}, {"clientId", second.at("params").at("clientUserMessageId")}};
+    check(a != b, "same text, different interventions");
+    respond(desk, first, {{"turnId", "run"}});
+    respond(desk, second, {{"turnId", "run"}});
+    item(desk, "old", a);
+    check(c.entries.at(1).status == "Enviada" && c.entries.at(2).status == "Enviada", "ACK is not recording");
+    item(desk, "run", b);
+    check(c.entries[1].status == "Enviada" && c.entries[2].status == "Registrada", "exact steer receipt");
+    reject(desk, steer(), -32602);
+    auto edits = desk.take_restored();
+    check(edits.size() == 1 && edits[0].slot == 2 && edits[0].text == "same" &&
+          desk.take_restored().empty() && desk.take_output().empty(), "refused steer returned once");
+    terminal(desk, "run", "completed");
+    check(desk.act("focus", 1).accepted && c.entries[1].status == "Sem confirmação", "park project");
+    item(desk, "run", a);
+    check(c.entries[1].status == "Registrada" && desk.current() == 1 && desk.take_output().empty(), "late steer receipt, no retry");
+}
+
+void tools_and_approvals() {
+    auto desk = project();
+    const auto& c = desk.threads()[1];
+    Json command = {{"type", "commandExecution"}, {"id", "cmd"}, {"command", "ls -a"}, {"cwd", c.project}, {"status", "inProgress"}};
+    item(desk, "run", command, "item/started");
+    desk.receive({{"method", "item/commandExecution/outputDelta"},
+                  {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "cmd"}, {"delta", "README"}}}});
+    check(desk.activity() == Activity::Tool && c.entries.at(1).text == c.project + "\n$ ls -a\nREADME", "live command output");
+    Json approval = {{"id", 51}, {"method", "item/commandExecution/requestApproval"},
+                     {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "cmd"}, {"command", "ls -a"},
+                                 {"cwd", c.project}, {"availableDecisions", {"accept", "acceptForSession", "decline"}}}}};
+    desk.receive(approval);
+    auto key = c.prompts.at(0).key;
+    check(desk.activity() == Activity::Decision && c.prompts[0].detail.find("ls -a") != std::string::npos &&
+          c.prompts[0].detail.find(c.project) != std::string::npos && !desk.act("respond", 2, "cancel", key).accepted &&
+          !desk.act("respond", 2, "acceptForSession", key).accepted && desk.take_output().empty(), "offered one-shot decisions only");
+    check(desk.act("respond", 2, "accept", key).accepted && !desk.act("respond", 2, "accept", key).accepted &&
+          desk.take_output() == std::vector<Json>{{{"id", 51}, {"result", {{"decision", "accept"}}}}}, "explicit approval once");
+    approval["id"] = 52;
+    desk.receive(approval);
+    key = c.prompts.at(0).key;
+    desk.receive({{"method", "serverRequest/resolved"}, {"params", {{"threadId", "alpha"}, {"requestId", 52}}}});
+    check(c.prompts.empty() && !desk.act("respond", 2, "accept", key).accepted && desk.take_output().empty(), "resolved key retired");
+
+    Json file = {{"id", "edit"}, {"method", "item/fileChange/requestApproval"},
+                 {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "patch"}}}};
+    desk.receive(file);
+    check(desk.take_output() == std::vector<Json>{{{"id", "edit"}, {"result", {{"decision", "decline"}}}}}, "no unattributed patch");
+    Json patch = {{"type", "fileChange"}, {"id", "patch"}, {"status", "inProgress"},
+                  {"changes", Json::array({{{"path", "README"}, {"kind", {{"type", "add"}}}, {"diff", "+hello"}}})}};
+    item(desk, "run", patch, "item/started");
+    file["id"] = "visible";
+    desk.receive(file);
+    const auto& prompt = c.prompts.at(0);
+    check(prompt.detail.find("README") != std::string::npos && prompt.detail.find("+hello") != std::string::npos &&
+          desk.act("respond", 2, "decline", prompt.key).accepted &&
+          desk.take_output() == std::vector<Json>{{{"id", "visible"}, {"result", {{"decision", "decline"}}}}}, "review exact file change");
+    Json compact = {{"type", "contextCompaction"}, {"id", "shrink"}};
+    item(desk, "run", compact, "item/started");
+    item(desk, "old", compact);
+    check(desk.activity() == Activity::Compact, "stale completion cannot end compaction");
+    command.update({{"status", "completed"}, {"exitCode", 0}, {"aggregatedOutput", "README\n"}});
+    item(desk, "run", command);
+    check(desk.activity() == Activity::Compact && c.entries[1].status == "Concluído · saída 0" &&
+          c.entries[1].text == c.project + "\n$ ls -a\nREADME\n", "command snapshot during compaction");
+    item(desk, "run", compact);
+    check(desk.activity() == Activity::Tool, "patch still active");
+    patch["status"] = "declined";
+    item(desk, "run", patch);
+    check(c.entries.at(2).status == "Recusado" && desk.activity() == Activity::Waiting, "last tool completed");
+    item(desk, "run", {{"type", "commandExecution"}, {"id", "later"}, {"command", "sleep 1"},
+                       {"cwd", c.project}, {"status", "inProgress"}}, "item/started");
+    desk.disconnect("EOF");
+    check(c.entries.at(3).status == "Sem confirmação" && c.entries.at(2).status == "Recusado" &&
+          desk.activity() == Activity::Stopped, "loss only retires unfinished tools");
+}
+
+void questions() {
+    auto desk = project();
+    const auto& c = desk.threads()[1];
+    Json question = {{"id", "color"}, {"header", "Theme"}, {"question", "Which color?"}, {"options", nullptr}};
+    desk.receive({{"method", "item/tool/requestUserInput"}, {"id", "live"},
+                  {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"}, {"questions", Json::array({question})}}}});
+    check(desk.act("respond", 2, "green", c.prompts.at(0).key).accepted &&
+          desk.take_output() == std::vector<Json>{Json::parse(R"({"id":"live","result":{"answers":{"color":{"answers":["green"]}}}})")},
+          "synchronous answer uses the server RPC");
+    item(desk, "run", {{"type", "agentMessage"}, {"id", "msg-7"}, {"text", "Choose"},
+                       {"questions", Json::array({{{"title", "First?"}}, {{"title", "Next?"}, {"options", {"A", "B"}}}})}});
+    terminal(desk, "run", "completed");
+    auto key = c.prompts.at(1).key;
+    check(!c.running && desk.act("respond", 2, "B", key).accepted, "async question survives completion");
+    auto reply = next(desk, "turn/start");
+    const auto& params = reply.at("params");
+    const auto text = params.at("input").at(0).at("text").get<std::string>();
+    const std::string open = "<send_user_message_question_reply>\n", close = "\n</send_user_message_question_reply>";
+    check(params.at("threadId") == "alpha" && params.at("inputSource") == "asyncQuestionAnswer" &&
+          text.starts_with(open) && text.ends_with(close) &&
+          Json::parse(text.substr(open.size(), text.size() - open.size() - close.size())) ==
+              Json::array({{{"question", "Next?"}, {"answer", "B"}, {"questionItemId", R"(["request_user_input_async","msg-7",1])"}}}),
+          "async answer identifies original message and index");
+    reject(desk, reply, -32602);
+    check(c.prompts.size() == 2 && c.prompts[1].title == "Next?" && c.prompts[1].draft == "B" &&
+          c.prompts[1].key != key && desk.take_restored().empty() && desk.take_output().empty(), "refusal restores question draft only");
 }
 
 void streaming() {
@@ -289,8 +449,12 @@ int main() {
     login();
     cancel();
     isolation();
+    project(true);
+    steering();
+    tools_and_approvals();
+    questions();
     streaming();
     stream_fragments();
     recovery();
-    std::cout << "desk: login, cancel, isolation, streaming and recovery passed\n";
+    std::cout << "desk: login, cancel, isolation, project, steering, tools, approvals, questions, streaming and recovery passed\n";
 }

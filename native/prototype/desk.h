@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -17,14 +18,42 @@ struct Entry {
     Word occurrence = 0, attempt = 0;
 };
 
+enum class Activity { Idle, Waiting, Streaming, Tool, Decision, Compact, Complete, Stopped };
+enum class PromptKind { Approval, Question, Async };
+
+struct Choice {
+    std::string label, value;
+};
+
+struct Prompt {
+    Word key = 0;
+    PromptKind kind = PromptKind::Approval;
+    std::string title, detail;
+    std::vector<Choice> choices;
+    bool free_text = false;
+    std::string draft;
+    Json rpc_id;
+    std::string question_id;
+    Json answers = Json::object();
+    Json remaining = Json::array();
+};
+
+struct Delivery {
+    std::string turn;
+    size_t entry;
+};
+
 struct Conversation {
     std::string title = "Nova conversa";
-    std::string thread_id;
+    std::string thread_id, project;
     Word running = 0, starting = 0, stopping = 0, hold = 0;
     bool offline = false;
     std::vector<Entry> entries;
-    // A recording can arrive after a terminal, even after switching slots.
-    std::map<std::string, size_t> awaiting_receipt;
+    // More than one occurrence can target a turn. Late recording evidence
+    // is still meaningful after completion, including on a parked slot.
+    std::map<std::string, Delivery> awaiting_receipt;
+    std::vector<Prompt> prompts;
+    Activity terminal = Activity::Idle;
 };
 
 struct Restored {
@@ -37,6 +66,10 @@ struct Result {
     std::string notice;
 };
 
+// A completed snapshot can replace a prefix. Ordinary deltas only need to
+// tell the view which cached line to extend, not copy the transcript.
+using Changes = std::map<std::pair<Word, size_t>, bool>;
+
 class Desk {
 public:
     Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
@@ -45,19 +78,21 @@ public:
     Word current() const { return selected; }
     const std::string& auth() const { return account; }
     const std::string& message() const { return notice; }
+    Activity activity() const;
 
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
     std::vector<Restored> take_restored();
     std::vector<Json> take_output();
+    Changes take_changes();
     bool can_copy_login() const;
     std::string take_login_copy();
 
 private:
     struct Request {
         std::string method;
-        Word token;
+        Word token, slot;
     };
 
     std::string profile, work;
@@ -76,26 +111,38 @@ private:
     Word selected = 1, sequence = 0;
     std::vector<Conversation> conversations{1};
     std::vector<Restored> restored;
+    Changes changes;
 
-    // Only one foreground start or turn can be in flight. The app-server's
-    // turn/start would otherwise steer an already running turn.
+    // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
     std::string turn_id;
-    std::map<std::string, size_t> assistant_items;
+    std::map<std::string, size_t> assistant_items, tools;
+    std::set<std::string> active_tools, compacting, streaming;
+    std::map<Word, Prompt> pending_answers;
     std::vector<Json> early;
 
     Conversation& current_thread() { return conversations[selected - 1]; }
+    size_t add(Entry entry);
+    void touch(size_t index, bool replaced = false);
     void request(const std::string& method, Json params, Word token = 0);
     void read_account();
     void cancel_login(std::string reason);
     void reply(const Request& pending, const Json& frame);
     void notify(const Json& frame);
     Effect fact(Event event);
-    Result submit(const std::string& text);
+    Result submit(const std::string& text, bool intervene, const Prompt* answer = nullptr);
     void start_turn();
     void refuse_start();
+    void restore(Word slot, size_t index, Effect effect);
+    void steer_reply(const Request& pending, const Json& frame);
     void turn_reply(const Request& pending, const Json& frame);
     void turn_event(const Json& frame);
     void finish(const Json& turn);
+    void tool_event(const Json& frame);
+    void settle_unfinished_tools();
+    void server_request(const Json& frame);
+    void async_questions(const Json& item);
+    Result respond(Word key, const std::string& value, bool skip);
 };
+
 } // namespace cooldex

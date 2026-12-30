@@ -2,7 +2,7 @@
 
 This standalone Linux x86-64 module runs **without a Codex session**. It does not send messages to a model. The C++20 [trace program](../native/queue/scenarios.cpp) supplies events and prints actual effects. The [assembly reducer](../native/queue/queue.S) decides which occurrence, if any, to dispatch, retry or return to an editor.
 
-The [native chat window](../native/prototype/TRY.md) links this same reducer to the app-server. It uses one active text turn, explicit release after a refused start and no automatic follow-up. The standalone scenarios below also cover steering, queueing and reconnection policies that the window does not expose.
+The [Fósforo window](../native/prototype/TRY.md) links this reducer to the app-server. It starts one foreground turn at a time. In a project, **Ctrl+Enter** sends a one-shot intervention. Ordinary **Enter** during a turn keeps the draft. The window does not expose the reducer's retryable steering, queued backlog or reconnection policies.
 
 ## Build and run
 
@@ -21,6 +21,7 @@ Omit the name to run all scenarios. The program checks every effect field, inclu
 |---|---|
 | `dispatch`, `receipt`, `navigation`, `election`, `cohort` | Order, selection at Esc, late receipts and independent interrupted turns |
 | `uncertain`, `refusal` | A steer with unknown delivery versus one the recipient refused |
+| `intervention` | A one-shot steer survives interruption as evidence only. A definite refusal returns the original text to its editor. |
 | `refused-start`, `late-start`, `retry-start` | Explicit release, recording before or after turn binding, and a first retry that may fail |
 | `interrupt`, `disconnect` | Refused and repeated stop requests, read-only evidence and reconnection without replay |
 | `capacity`, `full-start` | Full queues, including a start in flight; reuse after recovery |
@@ -31,19 +32,20 @@ Zero-initialize a [Book](../native/queue/queue.h) and use a single ordered calle
 
 - `Focus` sets the visible conversation and its writable flag. Switching does not detach or rebuild a queue. A parked conversation still receives its own terminal events and receipts.
 - `Enter` requests a start when idle, steers a running turn or queues behind a pending or refused start. `Tab` only queues. Each live occurrence uses one of 64 rows, even during a start. A full slot rejects new input unchanged. The caller keeps that draft. Dispatch of an existing row needs no extra space.
+- `Intervene` targets a running, writable foreground turn that is not stopping. Bind the resulting `Steer` to that server turn with `expectedTurnId`. The attempt is never eligible for automatic retry. A matching `Reject` returns `Restore` immediately, including the occurrence, source and attempt, even if the slot is now parked. There is no release barrier for this refusal. A missing outcome is not a rejection.
 - Apply the complete evidence batch before `Poll`. A writable foreground poll returns at most one effect. Deliver it before polling again. After any refused start returns to its editor, restore other eligible edits first, then start surviving retries, definitively rejected steers and ordinary queued prompts, in that priority order and FIFO within each class. An answer stays separate and carries its source on both start and restoration.
 
 ### Start, record and release
 
 Supply `Started(attempt, turn)` only for a confirmed start with a unique nonzero turn. Supply `Receipt(attempt)` only for an exact recording. Either can arrive first. A receipt alone cannot identify the running turn. An admitted start can receive steers, but even after completion its missing receipt blocks automatic release. Supply turn events after the turn binding. Never infer a receipt from completion or identical text.
 
-`Uncertain(attempt)` marks a lost delivery outcome. An unresolved transmission blocks automatic release, even after interruption. It does not turn a new deliberate input into a retry. Use `Reject(attempt)` only for definite non-admission. A rejected steer follows the ordinary queue rules. A refused **start** instead returns once on the next eligible poll. The `Restore` effect identifies the original message, its editor and the refused attempt. Further input queues. Only an explicit `Release` for that returned attempt on the writable conversation lets queued work start. Release never resubmits the refused input.
+`Uncertain(attempt)` marks a lost delivery outcome. An unresolved transmission blocks automatic release, even after interruption. It does not turn a new deliberate input into a retry. Use `Reject(attempt)` only for definite non-admission. A rejected steer from `Enter` follows the ordinary queue rules. A refused **start** instead returns once on the next eligible poll. The `Restore` effect identifies the original message, its editor and the refused attempt. Further input queues. Only an explicit `Release` for that returned attempt on the writable conversation lets queued work start. Release never resubmits the refused input.
 
 For example, in `refused-start` the first answer returns intact, including its newline. A release before the handoff has no effect. Release 1 permits the next prompt, which is also refused. Repeating release 1 cannot release the third prompt. Only release 2 can do that.
 
 ### Stop and reconnect
 
-`Esc` selects pending steers whose delivery is not already uncertain. The resulting `Interrupt` identifies the turn and carries a request token in `attempt`. Repeated Esc does not send another request or add later steers. A matching `InterruptRefused(token)` withdraws the selection, not the running turn. A new Esc then gets a new token. If the response is missing, leave the request outstanding. Only the matching `Interrupted` terminal enables retry. A matching `Completed` cancels that authority.
+`Esc` selects pending retryable steers whose delivery is not already uncertain. The resulting `Interrupt` identifies the turn and carries a request token in `attempt`. Repeated Esc does not send another request or add later steers. A matching `InterruptRefused(token)` withdraws the selection, not the running turn. A new Esc then gets a new token. If the response is missing, leave the request outstanding. Only the matching `Interrupted` terminal enables retry. A matching `Completed` cancels that authority.
 
 Each interruption protects its own queued and rejected edits until its first retry is admitted, not merely requested. If receipts or refusals eliminate every selected retry before admission, those edits return to their editors instead. A later edit or a retry from another interruption does not change that decision.
 

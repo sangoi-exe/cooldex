@@ -473,6 +473,59 @@ void disconnect() {
     t.step({Q_POLL, 1});
 }
 
+void intervention() {
+    for (Word terminal : {Q_INTERRUPTED, Q_COMPLETED}) {
+        Trace t{{"open", "prompt", "answer", "ordinary steer", "during stop"}};
+        t.begin();
+        t.step({Q_INTERVENE, 1, 3, Q_ANSWER}, {Q_STEER, 10, 2, 3, Q_ANSWER});
+        t.step({Q_INTERVENE, 1, 2}, {Q_STEER, 10, 3, 2});
+        t.step({Q_UNCERTAIN, 1, 3});
+        t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 4, 4});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+        t.step({Q_INTERVENE, 1, 5}, {}, Q_NOT_WRITABLE);
+        t.step({terminal, 1, 10});
+        t.step({Q_POLL, 1});
+        t.step({Q_RECEIPT, 1, 3});
+        t.step({Q_REJECT, 1, 3});
+        t.step({Q_POLL, 1});
+        t.step({Q_FOCUS, 2, 1});
+        t.step({Q_REJECT, 2, 2});
+        t.step({Q_REJECT, 1, 2}, {Q_RESTORE, 0, 2, 3, Q_ANSWER});
+        t.step({Q_REJECT, 1, 2});
+        t.step({Q_FOCUS, 1, 1});
+        if (terminal == Q_INTERRUPTED) {
+            t.step({Q_POLL, 1}, {Q_START, 0, 5, 4});
+        } else {
+            t.step({Q_RECEIPT, 1, 4});
+            t.step({Q_POLL, 1});
+        }
+    }
+
+    Trace t{std::vector<std::string>(2 * QUEUE_ROWS + 3, "edit")};
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_INTERVENE, 1, 1}, {}, Q_NOT_WRITABLE);
+    t.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+    t.step({Q_INTERVENE, 1, 2}, {}, Q_NOT_WRITABLE);
+    t.recorded_start(1, 10);
+    t.step({Q_FOCUS, 2, 1});
+    t.step({Q_INTERVENE, 1, 2}, {}, Q_NOT_WRITABLE);
+    t.step({Q_FOCUS, 1, 0});
+    t.step({Q_INTERVENE, 1, 2}, {}, Q_NOT_WRITABLE);
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_INTERVENE, 1, 0}, {}, Q_INVALID);
+    t.step({Q_INTERVENE, 1, 2, 2}, {}, Q_INVALID);
+    for (Word id = 2; id <= QUEUE_ROWS + 2; ++id) {
+        t.step({Q_INTERVENE, 1, id}, {Q_STEER, 10, id, id});
+        t.step({Q_REJECT, 1, id}, {Q_RESTORE, 0, id, id});
+    }
+    for (Word id = QUEUE_ROWS + 3; id <= 2 * QUEUE_ROWS + 2; ++id) {
+        t.step({Q_INTERVENE, 1, id}, {Q_STEER, 10, id, id});
+    }
+    t.step({Q_INTERVENE, 1, 2 * QUEUE_ROWS + 3}, {}, Q_FULL);
+    t.step({Q_RECEIPT, 1, QUEUE_ROWS + 3});
+    t.step({Q_INTERVENE, 1, 2 * QUEUE_ROWS + 3}, {Q_STEER, 10, 2 * QUEUE_ROWS + 3, 2 * QUEUE_ROWS + 3});
+}
+
 void full_start() {
     Trace t{std::vector<std::string>(QUEUE_ROWS + 1, "same")};
     t.step({Q_FOCUS, 1, 1});
@@ -504,7 +557,8 @@ int main(int argc, char** argv) {
                      {"uncertain", uncertain}, {"refusal", refusal},
                      {"refused-start", refused_start}, {"late-start", late_start},
                      {"retry-start", retry_start}, {"interrupt", interrupt},
-                     {"disconnect", disconnect}, {"full-start", full_start}};
+                     {"disconnect", disconnect}, {"full-start", full_start},
+                     {"intervention", intervention}};
     for (const auto& scenario : scenarios) {
         if (argc == 1 || (argc == 2 && scenario.name == argv[1])) {
             std::cout << "== " << scenario.name << " ==\n";

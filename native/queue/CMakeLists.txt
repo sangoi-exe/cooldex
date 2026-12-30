@@ -16,6 +16,6 @@ target_compile_options(queue_scenarios PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 enable_testing()
 foreach(scenario IN ITEMS dispatch receipt navigation election capacity cohort uncertain refusal
-                          refused-start late-start retry-start interrupt disconnect full-start)
+                          refused-start late-start retry-start interrupt disconnect full-start intervention)
     add_test(NAME "${scenario}" COMMAND queue_scenarios "${scenario}")
 endforeach()

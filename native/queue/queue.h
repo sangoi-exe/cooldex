@@ -19,6 +19,7 @@
 #define Q_INTERRUPT_REFUSED 13
 #define Q_DISCONNECT 14
 #define Q_RECONNECT 15
+#define Q_INTERVENE 16
 
 #define Q_PROMPT 0
 #define Q_ANSWER 1
@@ -84,12 +85,13 @@ struct Book {
     Thread threads[QUEUE_THREADS];
 };
 
-// Thread slots are 1-based. Enter/Tab carry (occurrence, source), Started carries
+// Thread slots are 1-based. Enter/Tab/Intervene carry (occurrence, source), Started carries
 // (start attempt, turn), Focus carries writable (0/1), terminals carry turn.
 // Receipt/Reject/Uncertain carry the message attempt. Release takes the refused
 // start attempt returned by Restore. InterruptRefused takes the Interrupt token
 // in its own sequence. Reconnect carries the reconciled turn (0 = idle).
-// Unused fields are zero.
+// Intervene targets only the running turn. Its rejection returns Restore immediately
+// with the rejected attempt, without a Release barrier. Unused fields are zero.
 struct Event {
     Word kind, thread, value = 0, detail = 0;
 };
