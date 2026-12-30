@@ -32,7 +32,8 @@ Json environment(const std::string& path) {
     return Json::array({{{"environmentId", "local"}, {"cwd", path}, {"runtimeWorkspaceRoots", Json::array({path})}}});
 }
 
-Json thread_options(const std::string& project, const std::string& work) {
+Json thread_options(const Conversation& c, const std::string& work) {
+    const auto& project = c.project;
     if (project.empty()) {
         return {{"ephemeral", true}, {"cwd", work}, {"environments", Json::array()},
                 {"approvalPolicy", "never"}, {"sandbox", "read-only"}};
@@ -49,6 +50,14 @@ Json thread_options(const std::string& project, const std::string& work) {
         {"features.default_mode_request_user_input", true},
         {"features.send_message_to_user_async", true},
     };
+    // The hosted model reserves collaboration.spawn_agent for a different
+    // schema. Use the fork's native namespace for its extended V2 tools.
+    if (c.project_tools.subagents)
+        config["features.multi_agent_v2"] = {{"enabled", true}, {"tool_namespace", "agents"}};
+    if (c.project_tools.web) {
+        config["web_search"] = "live";
+        config["features.standalone_web_search"] = true;
+    }
     return {{"ephemeral", true}, {"cwd", project}, {"runtimeWorkspaceRoots", Json::array({project})},
             {"environments", environment(project)}, {"approvalPolicy", "on-request"},
             {"approvalsReviewer", "user"}, {"sandbox", "workspace-write"}, {"config", std::move(config)}};
@@ -118,7 +127,7 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
 
     auto& c = current_thread();
     notice.clear();
-    const auto index = add({"user", text, intervene ? "Intervenção" : "Iniciando", effect.id, effect.attempt});
+    const auto index = c.add({"user", text, intervene ? "Intervenção" : "Iniciando", effect.id, effect.attempt});
     if (answer) pending_answers.emplace(effect.attempt, *answer);
     if (intervene) {
         auto params = turn_input(c, c.entries[index], answer);
@@ -131,7 +140,7 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
     prompt = index;
     c.starting = effect.attempt;
     if (prompt == 0 && c.project.empty()) c.title = text.substr(first, text.find_first_of("\r\n", first) - first);
-    if (c.thread_id.empty()) request("thread/start", thread_options(c.project, work));
+    if (c.thread_id.empty()) request("thread/start", thread_options(c, work));
     else start_turn();
     return {};
 }
@@ -157,7 +166,7 @@ void Desk::restore(Word slot, size_t index, Effect effect) {
         restored.push_back({slot, effect.source, entry.text});
     }
     entry.status = "Devolvida";
-    changes[{slot, index}] = false;
+    c.touch(index);
 }
 
 void Desk::refuse_start() {
@@ -189,7 +198,7 @@ void Desk::steer_reply(const Request& pending, const Json& frame) {
     } else if (entry.status == "Intervenção") {
         entry.status = "Enviada";
     }
-    changes[{pending.slot, index}] = false;
+    c.touch(index);
 }
 
 void Desk::turn_reply(const Request& pending, const Json& frame) {
@@ -218,8 +227,9 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         if (definite_refusal(frame)) return refuse_start();
         fact({Q_DISCONNECT, selected});
         c.entries.at(prompt).status = "Sem confirmação";
-        touch(prompt);
-        add({"system", "Envio incerto. Copie o texto e inicie outra conversa.", ""});
+        c.touch(prompt);
+        c.add({"system", "Envio incerto. Copie o texto e inicie outra conversa.", ""});
+        stop_observing(c);
         c.offline = true;
         c.starting = 0;
         early.clear();
@@ -231,10 +241,11 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
     if (turn_id.empty() || turn.at("status") != "inProgress")
         return disconnect("O servidor não confirmou o início da resposta.");
     c.running = ++sequence;
+    if (c.project_tools.subagents) c.project_turns.insert(turn_id);
     fact({Q_STARTED, selected, c.starting, c.running});
     c.awaiting_receipt.emplace(client_id(c.starting), Delivery{turn_id, prompt});
     c.entries[prompt].status = "Enviada";
-    touch(prompt);
+    c.touch(prompt);
     c.starting = 0;
     for (const auto& event : std::exchange(early, {})) receive(event);
 }
@@ -245,13 +256,15 @@ void Desk::turn_event(const Json& frame) {
     auto thread_id = params.at("threadId").get<std::string>();
     auto it = std::find_if(conversations.begin(), conversations.end(),
                            [&](const auto& c) { return !c.thread_id.empty() && c.thread_id == thread_id; });
-    if (it == conversations.end()) return;
+    if (it == conversations.end()) return child_event(frame);
+    if (method == "turn/started") return;
     auto& c = *it;
     const auto& id = method == "turn/completed" ? params.at("turn").at("id") : params.at("turnId");
     auto external_turn = id.get<std::string>();
 
     if (method == "item/started" || method == "item/completed") {
         const auto& item = params.at("item");
+        if (item.at("type") == "subAgentActivity") return child_event(frame);
         if (item.at("type") == "userMessage" && item.contains("clientId") && item.at("clientId").is_string()) {
             auto waiting = c.awaiting_receipt.find(item.at("clientId").get_ref<const std::string&>());
             if (waiting != c.awaiting_receipt.end() && waiting->second.turn == external_turn) {
@@ -259,7 +272,7 @@ void Desk::turn_event(const Json& frame) {
                 auto& entry = c.entries[waiting->second.entry];
                 fact({Q_RECEIPT, slot, entry.attempt});
                 entry.status = "Registrada";
-                changes[{slot, waiting->second.entry}] = false;
+                c.touch(waiting->second.entry);
                 pending_answers.erase(entry.attempt);
                 c.awaiting_receipt.erase(waiting);
                 return;
@@ -292,13 +305,13 @@ void Desk::turn_event(const Json& frame) {
 
     const auto& item_id = item.at(delta ? "itemId" : "id").get_ref<const std::string&>();
     auto [pos, inserted] = assistant_items.emplace(item_id, c.entries.size());
-    if (inserted) add({"agent", "", "Parcial"});
+    if (inserted) c.add({"agent", "", "Parcial"});
     auto& entry = c.entries[pos->second];
     if (entry.status.empty()) return;
     if (method == "item/completed") {
         if (entry.text != text) {
             entry.text = text;
-            touch(pos->second, true);
+            c.touch(pos->second, true);
         }
         entry.status.clear();
         streaming.erase(item_id);
@@ -308,7 +321,7 @@ void Desk::turn_event(const Json& frame) {
         entry.text += text;
         streaming.insert(item_id);
     }
-    touch(pos->second);
+    c.touch(pos->second);
 }
 
 void Desk::finish(const Json& turn) {
@@ -322,18 +335,18 @@ void Desk::finish(const Json& turn) {
     for (const auto& [id, delivery] : c.awaiting_receipt) {
         if (delivery.turn != turn_id) continue;
         c.entries[delivery.entry].status = "Sem confirmação";
-        touch(delivery.entry);
+        c.touch(delivery.entry);
     }
     settle_unfinished_tools();
     if (status == "interrupted")
-        add({"system", "Resposta interrompida.", ""});
+        c.add({"system", "Resposta interrompida.", ""});
     else if (status == "failed")
-        add({"system", failure_reason(turn), ""});
+        c.add({"system", failure_reason(turn), ""});
     else if (std::none_of(assistant_items.begin(), assistant_items.end(), [&](const auto& item) {
         const auto& entry = c.entries[item.second];
         return entry.status.empty() && !entry.text.empty();
     }))
-        add({"system", "O servidor encerrou o turno sem concluir uma resposta de texto.", ""});
+        c.add({"system", "O servidor encerrou o turno sem concluir uma resposta de texto.", ""});
     abandon_requests();
     notice.clear();
     turn_id.clear();

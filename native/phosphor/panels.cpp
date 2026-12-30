@@ -76,7 +76,7 @@ void Studio::show(Pane pane, Word key) {
         panel.field = true;
         body = "Cole o caminho absoluto de uma pasta no Linux.\n\n"
                "O agente pode executar comandos e gravar no projeto. Pode ler arquivos fora da pasta. "
-               "A rede das ferramentas começa bloqueada. Cada exceção exige sua decisão.";
+               "Comandos começam sem rede. Cada exceção exige sua decisão.";
         choices.push_back({"Conferir pasta", ""});
         break;
     case Pane::ConfirmProject:
@@ -112,6 +112,8 @@ void Studio::show(Pane pane, Word key) {
         body = "As conversas temporárias e os rascunhos serão descartados. O login continuará salvo.";
         if (session().running || session().starting)
             body += "\n\nHá um turno ativo. Fechar a janela não garante que o processamento será interrompido.";
+        if (std::ranges::any_of(seen.agents, [](size_t count) { return count > 0; }))
+            body += "\n\nHá subagentes ativos. Fechar a janela não garante que eles parem.";
         if (!session().prompts.empty()) body += "\nHá decisões ou perguntas pendentes.";
         choices = {{"Ficar", ""}, {"Sair e descartar", ""}};
         panel.focus = 0;
@@ -185,6 +187,13 @@ void Studio::find() {
     flash("Nenhum resultado nesta conversa.");
 }
 
+bool* Panel::projectOption(int index) {
+    if (kind != Pane::ConfirmProject) return nullptr;
+    if (index == 1) return &tools.subagents;
+    if (index == 2) return &tools.web;
+    return nullptr;
+}
+
 void Studio::choose(int index) {
     if (index < 0 || index >= static_cast<int>(panel.actions.size())) return;
     const auto value = panel.actions[index].value;
@@ -203,16 +212,30 @@ void Studio::choose(int index) {
         auto canonical = fs::canonical(path, error);
         if (error) return flash("Não foi possível resolver a pasta.");
         show(Pane::ConfirmProject);
-        panel.info.bytes = canonical.string() + "\n\nComandos e edições liberados nesta pasta. Leitura também fora dela. "
-            "Rede bloqueada por padrão. Revise cada exceção em F8.";
-        panel.actions = {{"Voltar", ""}, {"Abrir como agente", canonical.string()}};
+        panel.info.bytes = canonical.string() + "\nO agente pode editar a pasta e ler fora dela.\n"
+            "O shell começa sem rede. Use F8 para exceções.\n"
+            "Subagentes não recebem exceções.\n"
+            "Parar o turno não interrompe os subagentes.";
+        panel.actions = {{"Trocar pasta", ""},
+                         {"Subagentes · usam cota e podem editar o projeto", ""},
+                         {"Busca web · pode enviar texto recente da conversa", ""},
+                         {"Abrir como agente", canonical.string()}};
+        panel.focus = 0;
         layoutPanel();
         return;
     }
-    case Pane::ConfirmProject:
+    case Pane::ConfirmProject: {
         if (!index) return show(Pane::Project);
-        if (act("project", value)) dismiss();
+        if (auto* allowed = panel.projectOption(index)) {
+            *allowed = !*allowed;
+            return reveal(index);
+        }
+        const auto result = desk.open_project(value, panel.tools);
+        if (!result.accepted) return flash(result.notice);
+        dismiss();
+        sync();
         return;
+    }
     case Pane::Find:
         findText = panel.draft.bytes;
         if (findText.empty()) return;

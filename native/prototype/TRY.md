@@ -11,9 +11,14 @@ The client connects to a private instance of the installed Codex app-server. The
 ## Choose what the agent can do
 
 - **Just Chatting** is the default. **Ctrl+N** opens another isolated conversation with no project. The thread uses a neutral directory, no execution environment, a read-only sandbox, no tool network and no approvals.
-- **Abrir projeto** (**Ctrl+O**) opens a separate agent conversation. Enter an absolute Linux directory, select **Conferir pasta**, check the resolved path and select **Abrir como agente**. A project cannot contain or sit inside the private Cooldex data directory. Opening the project does not submit a message or change the permissions of another conversation.
+- **Abrir projeto** (**Ctrl+O**) opens a separate agent conversation. Enter an absolute Linux directory, select **Conferir pasta** and check the resolved path. Choose the optional tools and select **Abrir como agente**. The project cannot contain or sit inside the private Cooldex data directory. Opening a project does not submit a message or change another conversation.
 - **Project scope:** commands and file edits can run without a prompt in the selected workspace. The server uses `workspace-write`, one local execution environment, no extra writable roots and no general temporary-directory write grant. **Reads are not confined to the project.** Open only directories suitable for agent access. The client does not grant project configuration trust. The client checks the effective thread settings before sending the first prompt.
-- Tool network access starts off. This does not disable the server's connections for authentication and model responses. The client disables plugins and subagents. It does not offer persistent or session grants.
+- Shell commands start without network access. This does not disable the server's connections for authentication, model responses or separately permitted web search. Plugins stay off. No persistent or session grants.
+
+**Optional tools.** Both checkboxes start off each time, even for the same folder. Click a checkbox or select it with **↑/↓** and press **Space** or **Enter**. The choices apply only to the new conversation. To change them, open another project conversation. The header shows permission to use each tool, not a guarantee that the model or provider will use it.
+
+- **Subagentes:** the agent can delegate work to subagents. They consume account quota and can act in the project, including editing files. This client monitors them. It does not provide child controls, relay their questions to the main turn or grant them exceptions.
+- **Busca web:** the agent can request live searches through the server. The search service can receive the query and recent conversation text. Do not enable it for a conversation that must not share this text. When both choices are on, subagents can also search.
 
 ## Sign in
 
@@ -30,7 +35,7 @@ The child uses a separate home, temporary directory, neutral working directory a
 | Send a message while idle or insert a newline | **Enter** or **Enviar**; **Shift+Enter** for a newline |
 | Intervene in a running project turn | **Ctrl+Enter** or **Intervir**. Ordinary Enter keeps the draft. There is no automatic follow-up. |
 | Review an approval or answer a question | **F8** or **Responder**. Use **↑/↓** to select, **PgUp/PgDn** to read, **Enter** to confirm and **Esc** to close without deciding. |
-| Request a stop | **Esc** outside a panel, or **Parar**. A turn can finish before the interruption takes effect. |
+| Request a stop | **Esc** outside a panel, or **Parar** (**Parar turno** when subagents are allowed). This targets the main turn, not the entire group. A turn can finish before interruption takes effect. |
 | Change conversations | **F2** filters by name or number. **Ctrl+1** through **Ctrl+8** select slots. Finish or stop the active turn first. |
 | Edit and copy | **Ctrl+Z** undoes, **Ctrl+Shift+Z** redoes. Select text and use **Ctrl+C** or use a message's copy icon. **Ctrl+V** pastes. |
 | Find text or return to live output | **Ctrl+F**, then **F3** for the next match; **Ctrl+End** or **Ir ao fim** returns to the latest output. |
@@ -45,7 +50,11 @@ The child uses a separate home, temporary directory, neutral working directory a
 
 When one server request presents questions in sequence, the client sends the answers together after the final question. If that request ends before submission, use **F7** to recover the earlier answers. You can answer asynchronous questions independently, even when they arrive in a single message. A pending question need not stop the cart when the server reports concurrent work. The client never answers on a timer.
 
-The activity view follows the foreground turn. If a command outlives that turn, its row stays **Sem confirmação**. The window does not monitor background commands after the turn ends.
+**Subagents.** A **SUBAGENTE** card shows the reported task path or thread ID and the state of that run. A completed main turn can still have active children. Check the count in the project header. The conversation list shows **+N** for active children, or a dot in a narrow window. Their updates still belong to the original conversation when you switch away. **Sem confirmação** means the client lost the outcome, not that the work stopped.
+
+**Web activity.** A **BUSCA WEB** card shows the reported query, page or text search, with the originating child when applicable. Source titles and URLs are plain, searchable, copyable text. The client does not open them. **Busca encerrada** means the server closed the item. **Sem fontes informadas** does not mean the search found nothing or succeeded.
+
+The cart follows the foreground turn. If a shell command outlives that turn, its row stays **Sem confirmação**. The window does not monitor background commands after the turn ends.
 
 If the connection drops, copy useful text before closing. The window discards unsent traffic and closes its child without reconnecting or replaying work. Closing does not undo accepted operations, guarantee interruption or control provider-side and diagnostic retention.
 

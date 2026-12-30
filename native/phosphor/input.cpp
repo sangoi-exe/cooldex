@@ -95,6 +95,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         return refresh();
     }
     if (modal) {
+        if (key == SDLK_SPACE && panel.projectOption(panel.focus)) return choose(panel.focus);
         if (enter) {
             if (panel.focus >= 0) choose(panel.focus);
             else if (panel.field) choose(0);

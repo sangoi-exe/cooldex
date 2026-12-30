@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <compare>
 #include <deque>
 #include <map>
@@ -74,6 +75,7 @@ enum class Pane { None, Help, Find, Picker, Drafts, Draft, Project, ConfirmProje
 
 struct Panel : Editor {
     Pane kind = Pane::None;
+    cooldex::ProjectTools tools;
     Word key = 0;
     std::string title;
     Flow info;
@@ -82,6 +84,8 @@ struct Panel : Editor {
     std::vector<cooldex::Choice> actions;
     Rect box{}, content{}, input{};
     int rows = 0;
+
+    bool* projectOption(int index);
 };
 
 class Studio {
@@ -120,6 +124,7 @@ private:
         cooldex::Activity activity;
         std::string auth, notice;
         std::vector<Word> requests;
+        std::array<size_t, QUEUE_THREADS> agents{};
         bool operator==(const State&) const = default;
     };
     State seen{};

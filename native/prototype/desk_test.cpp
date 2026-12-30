@@ -54,7 +54,8 @@ Json send_first(Desk& desk, const std::string& text, const std::string& id = "al
     check(desk.act("send", desk.current(), text).accepted, "first send");
     auto start = next(desk, "thread/start");
     check(start.at("params").at("environments") == Json::array() &&
-          start.at("params").at("ephemeral") == true, "no environment");
+          start.at("params").at("ephemeral") == true && !start.at("params").contains("config"),
+          "isolated chat has no project overrides");
     respond(desk, start, thread(id));
     auto turn = next(desk, "turn/start");
     check(turn.at("params").at("threadId") == id && turn.at("params").at("input").size() == 1 &&
@@ -163,15 +164,21 @@ void isolation() {
           desk.take_output().empty(), "manual steering requires a project");
 }
 
-Desk project(bool extra_root = false) {
+Desk project(bool extra_root = false, ProjectTools tools = {}) {
     auto desk = connect();
     const auto path = std::filesystem::canonical(std::filesystem::current_path()).string();
-    check(desk.act("project", 1, path).accepted && desk.current() == 2 &&
+    check(desk.open_project(path, tools).accepted && desk.current() == 2 &&
           desk.threads()[0].project.empty() && desk.threads()[1].project == path, "project is a new slot");
     check(desk.act("send", 2, "inspect changes").accepted, "project send");
     auto start = next(desk, "thread/start");
     const auto& params = start.at("params");
     const auto& config = params.at("config");
+    check(config.contains("features.multi_agent_v2") == tools.subagents &&
+          (!tools.subagents || config.at("features.multi_agent_v2") == Json{{"enabled", true}, {"tool_namespace", "agents"}}),
+          "project subagent permission and fork tool namespace");
+    check(config.contains("web_search") == tools.web && config.contains("features.standalone_web_search") == tools.web &&
+          (!tools.web || (config.at("web_search") == "live" && config.at("features.standalone_web_search") == true)),
+          "project search permission");
     Json roots = Json::array({path});
     Json local = Json::array({{{"environmentId", "local"}, {"cwd", path}, {"runtimeWorkspaceRoots", roots}}});
     check(params.at("cwd") == path && params.at("runtimeWorkspaceRoots") == roots &&
@@ -200,6 +207,105 @@ Desk project(bool extra_root = false) {
           turn.at("params").at("input").at(0).at("text") == "inspect changes", "project input after read-back");
     admit(desk, turn, "run");
     return desk;
+}
+
+void child_turn(Desk& desk, const char* id, const char* status, const char* root = "run") {
+    Json turn{{"id", id}, {"rootTurnId", root}, {"status", status}};
+    desk.receive({{"method", turn["status"] == "inProgress" ? "turn/started" : "turn/completed"},
+                  {"params", {{"threadId", "child"}, {"turn", turn}}}});
+}
+
+void project_activity() {
+    auto desk = project(false, {.subagents = true, .web = true});
+    const auto& c = desk.threads()[1];
+    Json spawn{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+               {"agentThreadId", "child"}, {"agentPath", "/root/leitor"}, {"model", "gpt-5.4"}};
+    item(desk, "run", spawn, "item/started");
+    item(desk, "run", spawn);
+    check(c.entries.size() == 2 && c.running_agents() == 1, "spawn completion is not child completion");
+    child_turn(desk, "one", "inProgress");
+    check(c.entries.size() == 2 && c.entries[1].text.find("/root/leitor") != std::string::npos &&
+          c.entries[1].status == "Em execução", "one named running child");
+
+    Json search{{"type", "webSearch"}, {"id", "job"}, {"query", ""}, {"action", nullptr}, {"results", nullptr}};
+    item(desk, "run", search, "item/started");
+    check(desk.activity() == Activity::Tool, "foreground search drives the cart");
+    auto child_item = [&](const char* phase, Json payload) {
+        desk.receive({{"method", phase}, {"params", {{"threadId", "child"}, {"turnId", "one"}, {"item", payload}}}});
+    };
+    child_item("item/started", search);
+    child_item("item/completed", {{"type", "agentMessage"}, {"id", "answer"}, {"text", "private child output"}});
+    check(c.entries.size() == 4, "separate searches and no child answer in parent");
+    search["query"] = "ponto ...";
+    search["action"] = {{"type", "search"}, {"queries", {"ponto de partida", "última parada"}}};
+    search["results"] = Json::array({nullptr, 7, {{"title", 4}}, {{"type", "text_result"}, {"title", "Guia"},
+                                       {"url", "https://example.org/rota"}, {"future", true}}});
+    item(desk, "run", search);
+    check(c.entries[2].text == "ponto de partida\núltima parada\n\nFontes:\nGuia\nhttps://example.org/rota" &&
+          desk.activity() == Activity::Waiting, "full multi-query and supplied source, not the abbreviated label");
+    desk.receive({{"id", 92}, {"method", "item/commandExecution/requestApproval"},
+                  {"params", {{"threadId", "child"}, {"turnId", "one"}, {"itemId", "cmd"},
+                              {"command", "ls"}, {"cwd", c.project}, {"availableDecisions", {"accept", "cancel"}}}}});
+    check(c.prompts.empty() && desk.take_output() == std::vector<Json>{{{"id", 92}, {"result", {{"decision", "cancel"}}}}},
+          "child authority is not a parent approval");
+
+    terminal(desk, "run", "interrupted");
+    check(c.running_agents() == 1 && desk.activity() == Activity::Stopped, "interrupt targets only the parent");
+    desk.take_changes();
+    check(desk.act("focus", 1).accepted, "park while child works");
+    search["action"] = {{"type", "openPage"}, {"url", "https://example.org/filho"}};
+    search["results"] = nullptr;
+    child_item("item/completed", search);
+    child_turn(desk, "one", "completed");
+    spawn.update({{"kind", "completed"}, {"id", "done"}});
+    item(desk, "run", spawn);
+    check(c.entries[3].text == "/root/leitor\nhttps://example.org/filho\n\nSem fontes informadas." &&
+          c.entries[1].status == "Concluído" && !c.running_agents(), "late attributed child result with no fabricated sources");
+    check(desk.threads()[0].entries.empty() && desk.take_changes().empty() && desk.take_output().empty(),
+          "parked changes stay out of the current chat");
+    check(desk.act("focus", 2).accepted && desk.take_changes().at(3), "pending replacement delivered upon return");
+}
+
+void child_identity() {
+    auto desk = project(false, {.subagents = true});
+    const auto& c = desk.threads()[1];
+    child_turn(desk, "foreign", "inProgress", "another-project");
+    check(c.entries.size() == 1 && c.running_agents() == 0, "ignore unrelated root");
+    child_turn(desk, "first", "inProgress");
+    Json activity{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                  {"agentThreadId", "child"}, {"agentPath", "/root/leitor"}};
+    item(desk, "run", activity);
+    child_turn(desk, "first", "failed");
+    check(c.entries.at(1).text == "/root/leitor" && c.entries[1].status == "Falhou" && !c.running_agents(),
+          "late path metadata and actual child failure");
+    activity.update({{"kind", "interacted"}, {"id", "note"}});
+    item(desk, "run", activity);
+    check(!c.running_agents(), "sending a message does not prove a follow-up started");
+    child_turn(desk, "second", "inProgress");
+    child_turn(desk, "first", "failed");
+    activity.update({{"kind", "interrupted"}, {"id", "stop"}});
+    item(desk, "run", activity);
+    check(c.running_agents() == 1 && c.entries.at(2).status == "Em execução", "each child run owns its terminal state");
+    desk.disconnect("EOF");
+    check(!c.running_agents() && c.entries[1].status == "Falhou" && c.entries[2].status == "Sem confirmação",
+          "only unresolved work loses confirmation");
+}
+
+void search_actions() {
+    auto desk = project(false, {.web = true});
+    const auto& c = desk.threads()[1];
+    Json search{{"type", "webSearch"}, {"id", "find"}, {"query", "short display"},
+                {"action", {{"type", "findInPage"}, {"pattern", "estação"}, {"url", "https://example.org/mapa"}}}};
+    item(desk, "run", search);
+    item(desk, "run", search);
+    check(c.entries.size() == 2 && c.entries[1].text == "estação\nhttps://example.org/mapa\n\nSem fontes informadas.",
+          "one result for a completed find, even without a start");
+    search.update({{"id", "next"}, {"action", nullptr}, {"query", ""}});
+    item(desk, "run", search, "item/started");
+    terminal(desk, "run", "failed");
+    check(c.entries.at(2).status == "Sem confirmação" && c.entries[2].text == "Consulta ainda não informada." &&
+          c.entries[1].status == "Busca encerrada",
+          "a failed turn does not invent a search outcome");
 }
 
 void steering() {
@@ -508,6 +614,9 @@ int main() {
     cancel();
     isolation();
     project(true);
+    project_activity();
+    child_identity();
+    search_actions();
     steering();
     tools_and_approvals();
     questions();

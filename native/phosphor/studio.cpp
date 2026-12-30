@@ -226,6 +226,13 @@ void Studio::sync() {
     State state{desk.current(), c.starting, c.running, c.stopping, c.hold,
                 c.offline, desk.activity(), desk.auth(), desk.message(), {}};
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
+    for (size_t i = 0; i < desk.threads().size(); ++i)
+        state.agents[i] = desk.threads()[i].running_agents();
+    if (state.agents != seen.agents) {
+        seen.agents = state.agents;
+        if (panel.kind == Pane::Exit) show(Pane::Exit);
+        refresh();
+    }
     if (state.slot != seen.slot) {
         cancelPointer();
         coaster = {};
@@ -270,9 +277,7 @@ void Studio::sync() {
     const int oldMax = maxScroll();
     size_t reposition = view.posts.size();
     bool geometry = false;
-    for (const auto& [location, replaced] : desk.take_changes()) {
-        const auto [slot, index] = location;
-        if (slot != desk.current()) continue; // Parked slots only receive status corrections.
+    for (const auto& [index, replaced] : desk.take_changes()) {
         const auto& entry = c.entries.at(index);
         const bool fresh = index == view.posts.size();
         if (fresh) view.posts.emplace_back();

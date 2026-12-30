@@ -62,8 +62,8 @@ struct Window {
         button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 615, clicks);
     }
 
-    void project_turn() {
-        expect(desk.act("project", 1, folder).accepted, "open project");
+    void project_turn(cooldex::ProjectTools tools = {}) {
+        expect(desk.open_project(folder, tools).accepted, "open project");
         studio.sync();
         type("inspect");
         key(SDLK_RETURN);
@@ -91,8 +91,41 @@ void project_clicks() {
     w.last_option(1);
     w.last_option(2);
     expect(w.desk.threads().size() == 1, "double-click admitted the project");
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 577, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 577, 1);
+    expect(w.desk.threads().size() == 1, "web toggle admitted the project");
     w.last_option(1);
     expect(w.desk.current() == 2 && w.desk.threads()[1].project == w.folder, "fresh project confirmation");
+    const auto tools = w.desk.threads()[1].project_tools;
+    expect(!tools.subagents && tools.web, "web alone by pointer");
+}
+
+void project_keys() {
+    Window w;
+    w.studio.resize(640, 480);
+    auto review = [&] {
+        w.key(SDLK_O, SDL_KMOD_CTRL);
+        w.type(w.folder.c_str());
+        w.key(SDLK_RETURN);
+    };
+    review();
+    w.key(SDLK_DOWN);
+    w.key(SDLK_SPACE);
+    w.key(SDLK_TAB);
+    w.key(SDLK_RETURN);
+    expect(w.desk.threads().size() == 1 && w.desk.take_output().empty(), "toggles must not open or send");
+    w.key(SDLK_DOWN);
+    w.key(SDLK_SPACE);
+    expect(w.desk.threads().size() == 1, "space must not open a project");
+    w.key(SDLK_RETURN);
+    const auto tools = w.desk.threads().at(1).project_tools;
+    expect(tools.subagents && tools.web, "enable both by keyboard");
+    review();
+    w.key(SDLK_UP);
+    w.key(SDLK_RETURN);
+    const auto& reopened = w.desk.threads().at(2);
+    expect(reopened.project == w.folder && !reopened.project_tools.subagents && !reopened.project_tools.web,
+           "reopening the same folder must start with both options off");
 }
 
 void approval_clicks() {
@@ -148,6 +181,43 @@ struct Image {
         return std::memcmp(surface->pixels, other.surface->pixels, surface->pitch * surface->h) == 0;
     }
 };
+
+void parked_search() {
+    Window w;
+    w.project_turn({.subagents = true, .web = true});
+    w.receive("item/completed", {{"item", {{"type", "subAgentActivity"}, {"id", "spawn"}, {"kind", "started"},
+                                           {"agentThreadId", "child"}, {"agentPath", "/root/leitor"}}}});
+    w.desk.receive({{"method", "turn/started"}, {"params", {{"threadId", "child"},
+                    {"turn", {{"id", "read"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}}}});
+    w.receive("item/completed", {{"item", {{"type", "agentMessage"}, {"id", "answer"}, {"text", "PRONTO"}}}});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.key(SDLK_1, SDL_KMOD_CTRL);
+    expect(w.desk.current() == 1 && w.desk.threads()[1].running_agents() == 1, "park project with a running child");
+    Json search{{"type", "webSearch"}, {"id", "run"}, {"query", "child test search"},
+                {"action", {{"type", "search"}, {"query", "child test search"}}},
+                {"results", Json::array({{{"type", "text_result"}, {"title", "Trilhos"}, {"url", "https://example.org/ride"}}})}};
+    w.desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "child"}, {"turnId", "read"}, {"item", search}}}});
+    w.studio.sync();
+    w.key(SDLK_2, SDL_KMOD_CTRL);
+    Image before, after;
+    before.full(w.studio);
+    w.key(SDLK_F, SDL_KMOD_CTRL);
+    w.type("example.org/ride");
+    w.key(SDLK_RETURN);
+    after.full(w.studio);
+    // Only the feed should count: a failed lookup also changes the footer.
+    auto feed = [](const Image& image) {
+        return static_cast<const char*>(image.surface->pixels) + 140 * image.surface->pitch;
+    };
+    expect(std::memcmp(feed(before), feed(after), 480 * before.surface->pitch) != 0, "parked source was not highlighted");
+    w.type("continue");
+    w.key(SDLK_RETURN);
+    const auto calls = w.desk.take_output();
+    expect(calls.size() == 1 && calls.front().at("method") == "turn/start" &&
+           calls.front().at("params").at("threadId") == "thread" &&
+           calls.front().at("params").at("input").at(0).at("text") == "continue", "next send must target the parent");
+}
 
 void concurrent_output() {
     Window w;
@@ -223,7 +293,7 @@ int main() {
         return 1;
     }
     int failures = 0;
-    for (auto test : {project_clicks, approval_clicks, held_send, concurrent_output, search_during_output, boundary_selection}) {
+    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -44,17 +45,53 @@ struct Delivery {
     size_t entry;
 };
 
+struct ProjectTools {
+    bool subagents = false;
+    bool web = false;
+};
+
+struct Search {
+    size_t entry;
+    bool finished = false;
+};
+using Searches = std::map<std::string, Search>;
+
+struct AgentTurn {
+    std::string root;
+    size_t entry;
+    bool finished = false;
+    Searches searches;
+};
+
+struct Subagent {
+    std::string path, model;
+    std::optional<AgentTurn> launch;
+    std::map<std::string, AgentTurn> turns;
+};
+
+// A completed snapshot can replace a prefix. Coalesce edits in their owning
+// conversation until its view is selected, including late child activity.
+using Changes = std::map<size_t, bool>;
+
 struct Conversation {
     std::string title = "Nova conversa";
     std::string thread_id, project;
+    ProjectTools project_tools;
     Word running = 0, starting = 0, stopping = 0, hold = 0;
     bool offline = false;
     std::vector<Entry> entries;
+    Changes changes;
     // More than one occurrence can target a turn. Late recording evidence
     // is still meaningful after completion, including on a parked slot.
     std::map<std::string, Delivery> awaiting_receipt;
     std::vector<Prompt> prompts;
     Activity terminal = Activity::Idle;
+    std::set<std::string> project_turns;
+    std::map<std::string, Subagent> agents;
+
+    size_t add(Entry entry);
+    void touch(size_t index, bool replaced = false);
+    size_t running_agents() const;
 };
 
 struct Restored {
@@ -67,10 +104,6 @@ struct Result {
     std::string notice;
 };
 
-// A completed snapshot can replace a prefix. Ordinary deltas only need to
-// tell the view which cached line to extend, not copy the transcript.
-using Changes = std::map<std::pair<Word, size_t>, bool>;
-
 class Desk {
 public:
     Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
@@ -81,6 +114,7 @@ public:
     const std::string& message() const { return notice; }
     Activity activity() const;
 
+    Result open_project(const std::string& path, ProjectTools tools);
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
@@ -112,19 +146,18 @@ private:
     Word selected = 1, sequence = 0;
     std::vector<Conversation> conversations{1};
     std::vector<Restored> restored;
-    Changes changes;
 
     // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
     std::string turn_id;
     std::map<std::string, size_t> assistant_items, tools;
     std::set<std::string> active_tools, compacting, streaming;
+    Searches searches;
     std::map<Word, Prompt> pending_answers;
     std::vector<Json> early;
 
     Conversation& current_thread() { return conversations[selected - 1]; }
-    size_t add(Entry entry);
-    void touch(size_t index, bool replaced = false);
+    Result open(Conversation next);
     void request(const std::string& method, Json params, Word token = 0);
     void read_account();
     void cancel_login(std::string reason);
@@ -139,6 +172,8 @@ private:
     void turn_reply(const Request& pending, const Json& frame);
     void turn_event(const Json& frame);
     void finish(const Json& turn);
+    void child_event(const Json& frame);
+    void stop_observing(Conversation& c);
     void tool_event(const Json& frame);
     void settle_unfinished_tools();
     void server_request(const Json& frame);

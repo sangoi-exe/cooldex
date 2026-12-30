@@ -33,7 +33,8 @@ std::vector<std::pair<Control, Rect>> Studio::windowControls() const {
         if (!c.hold) result.push_back({{Action::Submit}, {right - 124, area.y + area.h - 54, 108, 38}});
         else result.push_back({{Action::Release, 0, c.hold}, {right - 130, area.y + area.h - 54, 118, 38}});
     } else if (c.running && !c.stopping) {
-        result.push_back({{Action::Stop, 0, c.running}, {right - 124, area.y + area.h - 42, 108, 32}});
+        const int stopWidth = c.project_tools.subagents ? 118 : 108;
+        result.push_back({{Action::Stop, 0, c.running}, {right - 16 - stopWidth, area.y + area.h - 42, stopWidth, 32}});
         if (!c.project.empty())
             result.push_back({{Action::Intervene, 0, c.running}, {right - 124, area.y + 8, 108, 32}});
     }

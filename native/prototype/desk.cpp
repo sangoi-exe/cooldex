@@ -35,15 +35,14 @@ void Desk::request(const std::string& method, Json params, Word token) {
 
 std::vector<Json> Desk::take_output() { return std::exchange(output, {}); }
 std::vector<Restored> Desk::take_restored() { return std::exchange(restored, {}); }
-Changes Desk::take_changes() { return std::exchange(changes, {}); }
+Changes Desk::take_changes() { return std::exchange(current_thread().changes, {}); }
 
-void Desk::touch(size_t index, bool replaced) {
-    auto& dirty = changes[{selected, index}];
+void Conversation::touch(size_t index, bool replaced) {
+    auto& dirty = changes[index];
     dirty = dirty || replaced;
 }
 
-size_t Desk::add(Entry entry) {
-    auto& entries = current_thread().entries;
+size_t Conversation::add(Entry entry) {
     const size_t index = entries.size();
     entries.push_back(std::move(entry));
     touch(index);
@@ -61,7 +60,8 @@ Activity Desk::activity() const {
         if (request.kind == PromptKind::Question) awaiting_answer = true;
     }
     if (!compacting.empty()) return Activity::Compact;
-    if (!active_tools.empty()) return Activity::Tool;
+    if (!active_tools.empty() || std::ranges::any_of(searches, [](const auto& pair) { return !pair.second.finished; }))
+        return Activity::Tool;
     if (!streaming.empty()) return Activity::Streaming;
     return awaiting_answer ? Activity::Decision : Activity::Waiting;
 }
@@ -97,15 +97,16 @@ void Desk::disconnect(std::string reason) {
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
+        stop_observing(c);
         if (c.starting) {
             c.entries.at(prompt).status = "Sem confirmação";
-            changes[{slot, prompt}] = false;
+            c.touch(prompt);
         }
         for (const auto& [id, delivery] : c.awaiting_receipt) {
             c.entries[delivery.entry].status = "Sem confirmação";
-            changes[{slot, delivery.entry}] = false;
+            c.touch(delivery.entry);
         }
-        if (c.running) add({"system", "Conexão perdida antes do fim da resposta.", ""});
+        if (c.running) c.add({"system", "Conexão perdida antes do fim da resposta.", ""});
         c.prompts.clear();
         c.starting = c.running = c.stopping = 0;
         c.offline = true;
@@ -116,6 +117,34 @@ void Desk::disconnect(std::string reason) {
     output.clear();
     requests.clear();
     early.clear();
+}
+
+Result Desk::open(Conversation next) {
+    if (account != "ready") return denied("Entre com o ChatGPT para começar.");
+    if (current_thread().starting || current_thread().running) return denied("Aguarde a resposta ou interrompa o turno.");
+    if (conversations.size() == QUEUE_THREADS) return denied("Limite de oito conversas nesta janela.");
+    conversations.push_back(std::move(next));
+    return act("focus", conversations.size());
+}
+
+Result Desk::open_project(const std::string& path, ProjectTools tools) {
+    namespace fs = std::filesystem;
+    std::error_code error;
+    if (!fs::path(path).is_absolute()) return denied("Informe o caminho absoluto da pasta no Linux.");
+    const auto resolved = fs::canonical(path, error);
+    if (error || !fs::is_directory(resolved, error)) return denied("A pasta do projeto não está disponível.");
+    if (resolved != path) return denied("O destino da pasta mudou. Volte e confira o novo caminho.");
+    const auto base = fs::path(profile).parent_path();
+    auto contains = [](const fs::path& parent, const fs::path& child) {
+        return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
+    };
+    if (contains(base, resolved) || contains(resolved, base))
+        return denied("Escolha uma pasta separada dos dados privados do Cooldex.");
+    Conversation next;
+    next.project = path;
+    next.title = resolved.filename().string();
+    next.project_tools = tools;
+    return open(std::move(next));
 }
 
 Result Desk::act(const std::string& action, Word slot, const std::string& value, Word token) {
@@ -137,32 +166,10 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         return {};
     }
 
+    if (action == "new") return open({});
     auto& c = current_thread();
-    if (action == "focus" || action == "new" || action == "project") {
+    if (action == "focus") {
         if (c.starting || c.running) return denied("Aguarde a resposta ou interrompa o turno.");
-        if (action != "focus") {
-            if (account != "ready") return denied("Entre com o ChatGPT para começar.");
-            if (conversations.size() == QUEUE_THREADS) return denied("Limite de oito conversas nesta janela.");
-            Conversation next;
-            if (action == "project") {
-                namespace fs = std::filesystem;
-                std::error_code error;
-                if (!fs::path(value).is_absolute()) return denied("Informe o caminho absoluto da pasta no Linux.");
-                const auto path = fs::canonical(value, error);
-                if (error || !fs::is_directory(path, error)) return denied("A pasta do projeto não está disponível.");
-                if (path != value) return denied("O destino da pasta mudou. Volte e confira o novo caminho.");
-                const auto base = fs::path(profile).parent_path();
-                auto contains = [](const fs::path& parent, const fs::path& child) {
-                    return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
-                };
-                if (contains(base, path) || contains(path, base))
-                    return denied("Escolha uma pasta separada dos dados privados do Cooldex.");
-                next.project = path.string();
-                next.title = path.filename().string();
-            }
-            conversations.push_back(std::move(next));
-            slot = conversations.size();
-        }
         selected = slot;
         fact({Q_FOCUS, selected, account == "ready" && !current_thread().offline});
         if (account == "ready") notice.clear();
@@ -268,7 +275,7 @@ void Desk::notify(const Json& frame) {
         if (current_thread().thread_id != thread) return;
         if (current_thread().starting) early.push_back(frame);
         else abandon_requests(&params.at("requestId"));
-    } else if (method == "item/started" || method == "item/completed" ||
+    } else if (method == "turn/started" || method == "item/started" || method == "item/completed" ||
                method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated" ||
                method == "item/agentMessage/delta" || method == "turn/completed" || method == "error") {
         turn_event(frame);

@@ -111,6 +111,8 @@ const char* speaker(const std::string& role) {
     if (role == "agent") return "COOLDEX";
     if (role == "file") return "ARQUIVOS";
     if (role == "command") return "COMANDO";
+    if (role == "subagent") return "SUBAGENTE";
+    if (role == "web") return "BUSCA WEB";
     return "SISTEMA";
 }
 } // namespace
@@ -156,7 +158,9 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
         if (!pen.clip(rect)) continue;
         const bool back = control.action == Action::Back;
         bool active = control == hot || (!back && panel.focus == control.index);
-        const std::string name = back ? "Esc  Voltar" : panel.actions[control.index].label;
+        std::string name = back ? "Esc  Voltar" : panel.actions[control.index].label;
+        if (auto* allowed = panel.projectOption(control.index))
+            name = (*allowed ? "[x] " : "[ ] ") + name;
         pen.panel(rect, active ? raised : Bevel{black, edge, edge});
         pen.label(rect.x + (back ? 3 : 12), rect.y + rect.h / 2,
                   shortText(name, (rect.w - 6) / (back ? 8 : 9)), back ? small : label, active ? bright : body);
@@ -222,7 +226,14 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.fill({layout.rail, 64, width - layout.rail, 76}, black);
             int reserved = (thread.bookmark ? 138 : 0) + (c.prompts.empty() ? 60 : 164);
             pen.label(field.x, 92, shortText(c.title, (field.w - reserved) / 12), type.title.get(), white);
-            auto subtitle = c.project.empty() ? "Just Chatting  ·  sem acesso ao projeto" : "Agente  ·  " + c.project;
+            std::string subtitle = "Just Chatting  ·  sem acesso ao projeto";
+            if (!c.project.empty()) {
+                subtitle = "Agente  ·  Subagentes: ";
+                if (c.project_tools.subagents) subtitle += "sim (" + std::to_string(seen.agents[desk.current() - 1]) + " em curso)";
+                else subtitle += "não";
+                subtitle += c.project_tools.web ? "  ·  Web: sim" : "  ·  Web: não";
+                subtitle += "  ·  " + c.project;
+            }
             pen.label(field.x, 122, shortText(subtitle, field.w / 8), small, soft);
             pen.fill({field.x, 139, field.w, 1}, edge);
         }
@@ -236,7 +247,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
                 if (bottomOf(post) <= pen.canvas.top) continue;
                 int h = bottomOf(post) - y;
                 const bool user = entry.role == "user";
-                const bool tool = entry.role == "file" || entry.role == "command";
+                const bool tool = entry.role == "file" || entry.role == "command" || entry.role == "subagent" || entry.role == "web";
                 if (user || tool) {
                     pen.fill({field.x, y, field.w, h}, user ? 0xff0f221a : rail);
                     pen.fill({field.x, y, 3, h}, user ? 0xff448d61 : edge);
@@ -251,7 +262,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
                 int middle = layout.feed.y + layout.feed.h / 2;
                 pen.label(field.x, middle - 28, c.project.empty() ? "Just Chatting" : "Projeto aberto", type.title.get(), white);
                 pen.label(field.x, middle + 10, c.project.empty() ? "O que você quer perguntar ao ChatGPT?" :
-                          "Comandos e edições na pasta. Rede bloqueada por padrão.", small, soft);
+                          "Comandos e edições na pasta. Comandos sem rede por padrão.", small, soft);
                 pen.label(field.x, middle + 42, "F1  atalhos    F2  conversas    Ctrl+F  buscar", small, muted);
             }
             if (maxScroll()) pen.fill(thumb(), 0xff43785a);
@@ -265,6 +276,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             std::string hint = "Enter  enviar     Shift+Enter  nova linha";
             if (c.starting) hint = "Iniciando...  O rascunho fica com você.";
             if (c.running) hint = c.project.empty() ? "Esc  parar    Rascunho preservado" : "Ctrl+Enter  intervir     Esc  parar";
+            if (c.running && c.project_tools.subagents) hint += " turno";
             if (!desk.message().empty()) hint = desk.message();
             if (!toast.empty()) hint = toast;
             const int room = field.w - (thread.saved.empty() ? 0 : 160);
@@ -318,14 +330,20 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             if (selected || active) pen.fill(rect, selected ? 0xff193f2b : surface);
             if (selected) pen.fill({rect.x, rect.y, 3, rect.h}, bright);
             const auto& slot = desk.threads()[control.index];
+            const auto agents = seen.agents[control.index];
             if (wide) {
                 pen.icon(rect.x + 14, cy - 8, slot.project.empty() ? bubble : folder, selected ? bright : soft);
-                pen.label(rect.x + 42, cy, shortText(slot.title, 19), label, selected ? bright : body);
+                pen.label(rect.x + 42, cy, shortText(slot.title, agents ? 15 : 19), label, selected ? bright : body);
+                if (agents) pen.label(rect.x + rect.w - 24, cy, "+" + std::to_string(agents), small, amber, true);
             } else pen.label(rect.x + rect.w / 2, cy, std::to_string(control.index + 1), label, selected ? bright : body, true);
+            if (!wide && agents) pen.fill({rect.x + rect.w - 9, cy - 3, 6, 6}, amber);
             break;
         }
         case Action::Submit: button("Enviar", glow, black, &send); break;
-        case Action::Stop: button("Parar", {0xff2d2819, 0xff77653d, 0xff514127}, amber, &stop); break;
+        case Action::Stop:
+            button(c.project_tools.subagents ? "Parar turno" : "Parar", {0xff2d2819, 0xff77653d, 0xff514127}, amber,
+                   c.project_tools.subagents ? nullptr : &stop);
+            break;
         case Action::Intervene: button("Intervir", raised, bright); break;
         case Action::Latest: button("Ir ao fim", raised, bright, &down); break;
         case Action::Pending: button("F8  Responder", {0xff2d2819, 0xff77653d, 0xff514127}, amber); break;

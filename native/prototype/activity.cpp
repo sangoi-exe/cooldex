@@ -1,5 +1,8 @@
 #include "desk.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace cooldex {
 namespace {
 std::string describe_changes(const Json& changes) {
@@ -22,13 +25,204 @@ std::string outcome(const Json& item) {
     if (status != "completed") return "Sem confirmação";
     return "Concluído";
 }
+
+// Search results are opaque provider JSON. Show only fields actually
+// supplied as text, never a fabricated URL or an inferred success count.
+std::string text_field(const Json& object, const char* key) {
+    auto it = object.find(key);
+    if (it == object.end() || !it->is_string()) return {};
+    return it->get<std::string>();
+}
+
+std::string search_text(const Json& item, bool done) {
+    std::string text;
+    const auto& action = item.at("action");
+    auto kind = text_field(action, "type");
+    if (kind == "search") {
+        if (action.contains("queries") && action.at("queries").is_array()) {
+            for (const auto& query : action.at("queries")) {
+                if (!text.empty()) text += "\n";
+                text += query.get_ref<const std::string&>();
+            }
+        }
+        if (text.empty()) text = text_field(action, "query");
+    } else if (kind == "openPage") {
+        text = text_field(action, "url");
+    } else if (kind == "findInPage") {
+        text = text_field(action, "pattern");
+        auto url = text_field(action, "url");
+        if (!url.empty()) text += (text.empty() ? "" : "\n") + url;
+    }
+    if (text.empty()) text = item.at("query").get<std::string>();
+    if (!done) return text.empty() ? "Consulta ainda não informada." : text;
+
+    bool sources = false;
+    if (item.contains("results") && item.at("results").is_array()) {
+        for (const auto& result : item.at("results")) {
+            auto title = text_field(result, "title");
+            auto url = text_field(result, "url");
+            if (title.empty() && url.empty()) continue;
+            if (!sources) text += text.empty() ? "Fontes:" : "\n\nFontes:";
+            sources = true;
+            if (!title.empty()) text += "\n" + title;
+            if (!url.empty()) text += "\n" + url;
+        }
+    }
+    if (!sources) text += text.empty() ? "Sem fontes informadas." : "\n\nSem fontes informadas.";
+    return text;
+}
+
+void search_event(Conversation& c, Searches& calls, const Json& item, bool done, const std::string& origin) {
+    const auto& id = item.at("id").get_ref<const std::string&>();
+    auto [pos, inserted] = calls.try_emplace(id, c.entries.size());
+    auto& call = pos->second;
+    if (call.finished || (!inserted && !done)) return;
+    auto text = search_text(item, done);
+    if (!origin.empty()) text = origin + "\n" + text;
+    Entry entry{"web", std::move(text), done ? "Busca encerrada" : "Pesquisando"};
+    if (inserted) c.add(std::move(entry));
+    else {
+        c.entries[call.entry] = std::move(entry);
+        c.touch(call.entry, true);
+    }
+    call.finished = done;
+}
+
+void settle_searches(Conversation& c, Searches& calls) {
+    for (const auto& [id, call] : calls) {
+        if (call.finished) continue;
+        c.entries[call.entry].status = "Sem confirmação";
+        c.touch(call.entry);
+    }
+    calls.clear();
+}
+
+std::string agent_label(const Subagent& agent) {
+    return agent.model.empty() ? agent.path : agent.path + "  ·  " + agent.model;
+}
+
+void finish_child(Conversation& c, AgentTurn& run, const std::string& status) {
+    if (run.finished) return;
+    run.finished = true;
+    settle_searches(c, run.searches);
+    c.entries[run.entry].status = status;
+    c.touch(run.entry);
+}
+
+void agent_activity(Conversation& c, const Json& item, const std::string& root) {
+    const auto& kind = item.at("kind");
+    const auto& thread = item.at("agentThreadId").get_ref<const std::string&>();
+    // The two item envelopes describe the same activity. A message need
+    // not start a turn, and an interrupt request is not its outcome.
+    if (kind == "completed") {
+        auto it = c.agents.find(thread);
+        if (it != c.agents.end() && it->second.launch && it->second.launch->root == root)
+            finish_child(c, *it->second.launch, "Concluído");
+        return;
+    }
+    if (kind != "started") return;
+    auto& agent = c.agents[thread];
+    agent.path = item.at("agentPath").get<std::string>();
+    agent.model = text_field(item, "model");
+    if (agent.launch) return;
+    if (agent.turns.empty()) {
+        size_t row = c.add({"subagent", agent_label(agent), "Iniciando"});
+        agent.launch = AgentTurn{root, row, false, {}};
+    } else {
+        // The child's stream and the parent's spawn notice have different listeners.
+        for (const auto& [id, run] : agent.turns) {
+            c.entries[run.entry].text = agent_label(agent);
+            c.touch(run.entry, true);
+        }
+    }
+}
 } // namespace
 
+size_t Conversation::running_agents() const {
+    return std::ranges::count_if(agents, [](const auto& pair) {
+        const auto& agent = pair.second;
+        if (agent.launch) return !agent.launch->finished;
+        return std::ranges::any_of(agent.turns, [](const auto& turn) { return !turn.second.finished; });
+    });
+}
+
+void Desk::stop_observing(Conversation& c) {
+    for (auto& [thread, agent] : c.agents) {
+        if (agent.launch) finish_child(c, *agent.launch, "Sem confirmação");
+        for (auto& [id, run] : agent.turns) finish_child(c, run, "Sem confirmação");
+    }
+}
+
+void Desk::child_event(const Json& frame) {
+    const auto& method = frame.at("method");
+    const auto& params = frame.at("params");
+    const auto& thread = params.at("threadId").get_ref<const std::string&>();
+    if (method == "turn/started" || method == "turn/completed") {
+        const auto& turn = params.at("turn");
+        auto root = text_field(turn, "rootTurnId");
+        const auto& id = turn.at("id").get_ref<const std::string&>();
+        if (root.empty() || root == id) return;
+        for (auto& c : conversations) {
+            if (c.offline || !c.project_turns.contains(root)) continue;
+            auto& agent = c.agents[thread];
+            if (agent.path.empty()) agent.path = thread;
+            auto [it, inserted] = agent.turns.try_emplace(id);
+            auto& run = it->second;
+            if (inserted) {
+                if (agent.launch) {
+                    run = std::move(*agent.launch);
+                    agent.launch.reset();
+                } else {
+                    run.entry = c.add({"subagent", agent_label(agent), ""});
+                }
+                run.root = root;
+            }
+            if (run.root != root || run.finished) return;
+            if (method == "turn/started") {
+                c.entries[run.entry].status = "Em execução";
+                c.touch(run.entry);
+            } else {
+                const auto& status = turn.at("status");
+                if (status == "completed") finish_child(c, run, "Concluído");
+                else if (status == "interrupted") finish_child(c, run, "Interrompido");
+                else if (status == "failed") finish_child(c, run, "Falhou");
+                else finish_child(c, run, "Sem confirmação");
+            }
+            return;
+        }
+    } else if (method == "item/started" || method == "item/completed") {
+        const auto& item = params.at("item");
+        const auto& kind = item.at("type");
+        if (kind != "subAgentActivity" && kind != "webSearch") return;
+        const auto& id = params.at("turnId").get_ref<const std::string&>();
+        for (auto& c : conversations) {
+            if (c.offline) continue;
+            if (thread == c.thread_id && c.project_turns.contains(id))
+                return agent_activity(c, item, id);
+            auto agent = c.agents.find(thread);
+            if (agent == c.agents.end()) continue;
+            auto it = agent->second.turns.find(id);
+            if (it == agent->second.turns.end()) continue;
+            auto& run = it->second;
+            if (kind == "subAgentActivity") return agent_activity(c, item, run.root);
+            if (c.project_tools.web && !run.finished)
+                search_event(c, run.searches, item, method == "item/completed", agent->second.path);
+            return;
+        }
+    } else return;
+
+    // A new root is not ours until turn/start replies. Already admitted
+    // projects above keep receiving their own late events in the meantime.
+    if (current_thread().starting && current_thread().project_tools.subagents) early.push_back(frame);
+}
+
 void Desk::settle_unfinished_tools() {
+    auto& c = current_thread();
+    settle_searches(c, searches);
     for (const auto& id : active_tools) {
         auto index = tools.at(id);
-        current_thread().entries[index].status = "Sem confirmação";
-        touch(index);
+        c.entries[index].status = "Sem confirmação";
+        c.touch(index);
     }
     active_tools.clear();
 }
@@ -44,10 +238,10 @@ void Desk::tool_event(const Json& frame) {
         auto& entry = c.entries[index];
         if (method == "item/commandExecution/outputDelta" && entry.role == "command") {
             entry.text += params.at("delta").get_ref<const std::string&>();
-            touch(index);
+            c.touch(index);
         } else if (method == "item/fileChange/patchUpdated" && entry.role == "file") {
             entry.text = describe_changes(params.at("changes"));
-            touch(index, true);
+            c.touch(index, true);
         }
         return;
     }
@@ -55,6 +249,7 @@ void Desk::tool_event(const Json& frame) {
     const auto& item = params.at("item");
     const auto& kind = item.at("type");
     const bool done = method == "item/completed";
+    if (kind == "webSearch" && c.project_tools.web) return search_event(c, searches, item, done, {});
     if (kind == "contextCompaction") {
         const auto& id = item.at("id").get_ref<const std::string&>();
         if (done) compacting.erase(id);
@@ -65,7 +260,7 @@ void Desk::tool_event(const Json& frame) {
     const auto& id = item.at("id").get_ref<const std::string&>();
     auto [pos, inserted] = tools.emplace(id, c.entries.size());
     if (!inserted && (!done || !active_tools.contains(id))) return;
-    if (inserted) add({kind == "fileChange" ? "file" : "command", "", "Em aberto"});
+    if (inserted) c.add({kind == "fileChange" ? "file" : "command", "", "Em aberto"});
     auto& entry = c.entries[pos->second];
     if (kind == "fileChange") {
         entry.text = describe_changes(item.at("changes"));
@@ -82,6 +277,6 @@ void Desk::tool_event(const Json& frame) {
     } else {
         active_tools.insert(id);
     }
-    touch(pos->second, !inserted);
+    c.touch(pos->second, !inserted);
 }
 } // namespace cooldex
