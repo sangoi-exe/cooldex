@@ -152,7 +152,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
         if (!writing) {
             if (ctrl && key == SDLK_A) {
-                chat().reading = {0, chat().length()};
+                chat().reading = {{}, chat().end()};
                 return refresh();
             }
             if (ctrl && key == SDLK_C) {
@@ -204,22 +204,30 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
     editChanged();
 }
 
-int Studio::byteAt(int x, int y) const {
+int Studio::draftByteAt(int x, int y) const {
     const auto& thread = chat();
-    if (writing) {
-        int row = (y - layout.input.y) / type.step + thread.draftRow;
-        return thread.draft.rows[std::clamp(row, 0, thread.draft.count() - 1)].at(x - layout.input.x);
-    }
-    for (const auto& post : thread.posts) {
-        int top = topOf(post) + Post::textTop;
-        if (y < top) return post.base;
-        int row = (y - top) / type.step;
-        if (row < post.body.count()) return post.base + post.body.rows[row].at(x - layout.messageX());
-    }
-    return thread.length();
+    int row = (y - layout.input.y) / type.step + thread.draftRow;
+    return thread.draft.rows[std::clamp(row, 0, thread.draft.count() - 1)].at(x - layout.input.x);
 }
 
-void Studio::pointer(int x, int y, SDL_EventType event, bool extend) {
+HistoryPoint Studio::historyAt(int x, int y) const {
+    const auto& thread = chat();
+    for (size_t i = 0; i < thread.posts.size(); ++i) {
+        const auto& post = thread.posts[i];
+        int top = topOf(post) + Post::textTop;
+        if (y < top) return {i, 0};
+        int row = (y - top) / type.step;
+        if (row < post.body.count()) return {i, post.body.rows[row].at(x - layout.messageX())};
+    }
+    return thread.end();
+}
+
+void Studio::cancelPointer() {
+    hot = pressed = clickOrigin = {};
+    drag = Drag::None;
+}
+
+void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks) {
     const SDL_Point point{x, y};
     Control over;
     for (const auto& [control, box] : controls()) {
@@ -240,7 +248,10 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend) {
     const Rect bar = thumb();
     if (event == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         focus = {};
-        pressed = hot;
+        // A second click may land on a new panel's approval button before
+        // that panel has even been painted. Keep the whole gesture on its target.
+        if (clicks <= 1) clickOrigin = hot;
+        pressed = clickOrigin == hot ? hot : Control{};
         if (hot.action != Action::None) return refresh();
         if (panel.kind != Pane::None) {
             if (panel.field && SDL_PointInRect(&point, &panel.input)) {
@@ -257,13 +268,13 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend) {
         } else if (SDL_PointInRect(&point, &layout.composer)) {
             drag = Drag::Draft;
             writing = true;
-            thread.editing.move(byteAt(x, y), extend);
+            thread.editing.move(draftByteAt(x, y), extend);
             return editChanged();
         } else if (SDL_PointInRect(&point, &layout.feed)) {
             drag = Drag::History;
             writing = false;
             thread.editing.move(thread.editing.cursor);
-            thread.reading.move(byteAt(x, y), extend);
+            thread.reading.move(historyAt(x, y), extend);
             return refresh();
         }
     }
@@ -272,12 +283,12 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend) {
         if (travel > 0)
             scroll(static_cast<int>(std::clamp(y - thumbGrab - layout.feed.y, 0, travel) * static_cast<long long>(maxScroll()) / travel));
     } else if (drag == Drag::Draft) {
-        thread.editing.move(byteAt(x, y), true);
+        thread.editing.move(draftByteAt(x, y), true);
         editChanged();
     } else if (drag == Drag::History) {
         if (y < layout.feed.y) scroll(thread.scroll - type.step);
         if (y >= layout.feed.y + layout.feed.h) scroll(thread.scroll + type.step);
-        thread.reading.move(byteAt(x, y), true);
+        thread.reading.move(historyAt(x, y), true);
         invalidate(layout.feed);
     }
 }
@@ -313,14 +324,13 @@ void Studio::event(const SDL_Event& event) {
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP:
         if (event.button.button == SDL_BUTTON_LEFT)
-            pointer(event.button.x, event.button.y, event.button.type, SDL_GetModState() & SDL_KMOD_SHIFT);
+            pointer(event.button.x, event.button.y, event.button.type, SDL_GetModState() & SDL_KMOD_SHIFT, event.button.clicks);
         break;
     case SDL_EVENT_MOUSE_MOTION:
         pointer(event.motion.x, event.motion.y, event.motion.type, false);
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
-        pressed = hot = {};
-        drag = Drag::None;
+        cancelPointer();
         composition.clear();
         refresh();
         break;

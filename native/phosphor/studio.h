@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <compare>
 #include <deque>
 #include <map>
 #include <optional>
@@ -20,7 +21,22 @@ using cooldex::Word;
 struct Post {
     static constexpr int textTop = 44;
     Flow body;
-    int top = 0, base = 0;
+    int top = 0;
+};
+
+// A command can keep growing above an already selected intervention.
+struct HistoryPoint {
+    size_t post = 0;
+    int byte = 0;
+    auto operator<=>(const HistoryPoint&) const = default;
+};
+
+struct HistorySelection {
+    HistoryPoint anchor, cursor;
+    void move(HistoryPoint to, bool extend) {
+        cursor = to;
+        if (!extend) anchor = to;
+    }
 };
 
 // The view parks only presentation and unpublished drafts. Desk owns the
@@ -31,13 +47,14 @@ struct View : Editor {
         int byte, offset;
     };
     std::vector<Post> posts;
-    Selection reading;
+    HistorySelection reading;
     int scroll = 0, wrappedWidth = 0, wrappedZoom = 0;
     std::optional<Bookmark> bookmark;
     std::vector<std::string> saved;
     std::map<Word, std::string> replies;
 
-    int length() const;
+    HistoryPoint end() const;
+    Selection range(size_t index) const;
     std::string selected() const;
 };
 
@@ -102,7 +119,7 @@ private:
     bool workspaceOpen = false, writing = true, closing = false, loginError = false;
     enum class Drag { None, Draft, History, Scrollbar } drag = Drag::None;
     int thumbGrab = 0;
-    Control hot, pressed, focus;
+    Control hot, pressed, clickOrigin, focus;
     Word panelSerial = 0;
     struct State {
         Word slot, starting, running, stopping, hold;
@@ -133,8 +150,10 @@ private:
     void insert(std::string_view value);
     bool copy(std::string_view text);
     void key(SDL_Keycode key, SDL_Keymod mod);
-    int byteAt(int x, int y) const;
-    void pointer(int x, int y, SDL_EventType event, bool extend);
+    int draftByteAt(int x, int y) const;
+    HistoryPoint historyAt(int x, int y) const;
+    void cancelPointer();
+    void pointer(int x, int y, SDL_EventType event, bool extend, int clicks = 0);
     std::vector<std::pair<Control, Rect>> windowControls() const;
     std::vector<std::pair<Control, Rect>> controls() const;
     void activate(Control control);

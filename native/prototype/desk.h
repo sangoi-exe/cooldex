@@ -31,6 +31,7 @@ struct Prompt {
     std::string title, detail;
     std::vector<Choice> choices;
     bool free_text = false;
+    bool blocking = false;
     std::string draft;
     Json rpc_id;
     std::string question_id;
@@ -141,6 +142,7 @@ private:
     void tool_event(const Json& frame);
     void settle_unfinished_tools();
     void server_request(const Json& frame);
+    void abandon_requests(const Json* rpc_id = nullptr);
     void async_questions(const Json& item);
     Result respond(Word key, const std::string& value, bool skip);
 };

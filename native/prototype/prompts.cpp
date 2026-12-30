@@ -136,6 +136,7 @@ void Desk::server_request(const Json& frame) {
             return;
         }
         p.kind = PromptKind::Question;
+        p.blocking = params.at("isBlocking").get<bool>();
         p.remaining = questions;
         next_question(p, ++sequence);
         c.prompts.push_back(std::move(p));
@@ -181,6 +182,18 @@ void Desk::server_request(const Json& frame) {
         p.detail += "\nMotivo informado: " + reason.get<std::string>();
     p.key = ++sequence;
     c.prompts.push_back(std::move(p));
+}
+
+void Desk::abandon_requests(const Json* rpc_id) {
+    // Only the foreground turn owns server callbacks. A group is sent as one
+    // reply, so answers to earlier questions are still drafts until the last.
+    std::erase_if(current_thread().prompts, [&](const Prompt& pending) {
+        if (pending.kind == PromptKind::Async || (rpc_id && pending.rpc_id != *rpc_id)) return false;
+        for (const auto& response : pending.answers)
+            for (const auto& answer : response.at("answers"))
+                restored.push_back({selected, Q_ANSWER, answer.get<std::string>()});
+        return true;
+    });
 }
 
 void Desk::async_questions(const Json& item) {

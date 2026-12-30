@@ -477,7 +477,7 @@ Codex supports running connected app-server and exec-server on different operati
 
 ## Cooldex Root Atlas
 
-- [Fósforo](native/prototype/TRY.md) — `native/prototype/` builds the WSLg client. `main.cpp` drives SDL3 and the private stdio app-server in `transport.cpp`. `desk.cpp` owns account and conversation state. `turn.cpp` binds thread permissions and delivery to the assembly reducer. `activity.cpp` projects tool events and `prompts.cpp` handles decisions. `native/phosphor/` owns rendering, input, clipboard and the event-driven cart. CTest covers the protocol, queue, raster, text and cart without a real account.
+- [Fósforo](native/prototype/TRY.md) — `native/prototype/` builds the WSLg client. `main.cpp` drives SDL3 and the private stdio app-server in `transport.cpp`. `desk.cpp` owns account and conversation state. `turn.cpp` binds thread permissions and delivery to the assembly reducer. `activity.cpp` projects tool events and `prompts.cpp` handles decisions. `native/phosphor/` owns rendering, input, clipboard and the event-driven cart. CTest covers the protocol, queue, raster, text, cart and window interactions without a real account.
 
 - [Native input queue](docs/native-queue.md) — independent Linux x86-64 CMake target in `native/queue/`. `queue.S` owns delivery decisions; `queue.h` defines the shared layout and `scenarios.cpp` drives and checks the observable effects. This module is not linked to the Rust application.
 

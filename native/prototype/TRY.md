@@ -43,6 +43,10 @@ The child uses a separate home, temporary directory, neutral working directory a
 
 **Recovery.** Each slot has its own draft. **Parcial** marks unconfirmed output. **Registrada** means the server reported that exact message, not that it saved a history file. A refused start returns the input to the editor or **F7** if the editor already has a draft. **Liberar** clears the hold without resending. A refused intervention returns its text without starting another turn. An unaccepted asynchronous answer returns to its question. **Sem confirmação** means evidence is missing, not that the operation failed. Check before submitting again.
 
+For a group of questions, the client sends one response after the final question. If the request ends before submission, use **F7** to recover the earlier answers. A pending question need not stop the cart when the server reports concurrent work. The client never answers on a timer.
+
+The activity view follows the foreground turn. If a command outlives that turn, its row stays **Sem confirmação**. The window does not monitor background commands after the turn ends.
+
 If the connection drops, copy useful text before closing. The window discards unsent traffic and closes its child without reconnecting or replaying work. Closing does not undo accepted operations, guarantee interruption or control provider-side and diagnostic retention.
 
 ## Build and test
@@ -57,4 +61,4 @@ ctest --test-dir build/native-chat --output-on-failure --no-tests=error
 
 For libraries outside the default search path, add `-DCMAKE_PREFIX_PATH="$SDL_PREFIX"` to the first command. For headers outside the system path, add `-DNLOHMANN_JSON_INCLUDE_DIR="$JSON_INCLUDE"`, where `JSON_INCLUDE` contains `nlohmann/json.hpp`. No build step downloads packages.
 
-CTest exercises the [assembly queue](../../docs/native-queue.md), protocol examples, clipped raster operations, incremental text and cart transitions. It does not sign in or call a hosted model. The [text renderer](../phosphor/text.cpp) keeps one text object per nonempty visual line and reflows the open line on append. The [window](main.cpp) presents the changed regions, including the rail separately from text. The compositor can still copy a larger area. Editing targets left-to-right monospaced text and monochrome emoji. Zoom changes reading and editing text, not the controls.
+CTest exercises the [assembly queue](../../docs/native-queue.md), protocol examples, clipped raster operations, incremental text, cart transitions and [window interactions](../phosphor/studio_test.cpp). It does not sign in or call a hosted model. The [text renderer](../phosphor/text.cpp) keeps one text object per nonempty visual line and reflows the open line on append. The [window](main.cpp) presents the changed regions, including the rail separately from text. The compositor can still copy a larger area. Editing targets left-to-right monospaced text and monochrome emoji. Zoom changes reading and editing text, not the controls.

@@ -275,7 +275,10 @@ void Desk::turn_event(const Json& frame) {
     if (!c.running || turn_id != external_turn) return;
     if (method == "turn/completed") return finish(params.at("turn"));
     if (method == "error") {
-        if (params.at("willRetry").get<bool>()) notice = retry_notice;
+        if (params.at("willRetry").get<bool>()) {
+            streaming.clear();
+            notice = retry_notice;
+        }
         return;
     }
     if (method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated")
@@ -331,7 +334,7 @@ void Desk::finish(const Json& turn) {
         return entry.status.empty() && !entry.text.empty();
     }))
         add({"system", "O servidor encerrou o turno sem concluir uma resposta de texto.", ""});
-    std::erase_if(c.prompts, [](const Prompt& p) { return p.kind != PromptKind::Async; });
+    abandon_requests();
     notice.clear();
     turn_id.clear();
     assistant_items.clear();

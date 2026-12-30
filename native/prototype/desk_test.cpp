@@ -297,7 +297,8 @@ void questions() {
     const auto& c = desk.threads()[1];
     Json question = {{"id", "color"}, {"header", "Theme"}, {"question", "Which color?"}, {"options", nullptr}};
     desk.receive({{"method", "item/tool/requestUserInput"}, {"id", "live"},
-                  {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"}, {"questions", Json::array({question})}}}});
+                  {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"},
+                              {"isBlocking", true}, {"questions", Json::array({question})}}}});
     check(desk.act("respond", 2, "green", c.prompts.at(0).key).accepted &&
           desk.take_output() == std::vector<Json>{Json::parse(R"({"id":"live","result":{"answers":{"color":{"answers":["green"]}}}})")},
           "synchronous answer uses the server RPC");
@@ -318,6 +319,61 @@ void questions() {
     reject(desk, reply, -32602);
     check(c.prompts.size() == 2 && c.prompts[1].title == "Next?" && c.prompts[1].draft == "B" &&
           c.prompts[1].key != key && desk.take_restored().empty() && desk.take_output().empty(), "refusal restores question draft only");
+}
+
+void grouped_answers() {
+    enum class End { Disconnect, Resolution, Terminal, Submitted };
+    const std::string written = "  Rota cênica\nvia mirante";
+    const Json questions = Json::array({{{"id", "route"}, {"header", "Route"}, {"question", "Which route?"}, {"isOther", true},
+                                         {"options", Json::array({{{"label", "Tunnel"}, {"description", "Take the tunnel"}}})}},
+                                        {{"id", "stop"}, {"header", "Stop"}, {"question", "Where to stop?"}}});
+    for (auto end : {End::Disconnect, End::Resolution, End::Terminal, End::Submitted}) {
+        auto desk = project();
+        const auto& pending = desk.threads()[1].prompts;
+        desk.receive({{"method", "item/tool/requestUserInput"}, {"id", 72},
+                      {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"},
+                                  {"isBlocking", true}, {"questions", questions}}}});
+        check(desk.act("respond", 2, written, pending.at(0).key).accepted && desk.take_output().empty() &&
+              pending.at(0).question_id == "stop", "first answer stays local");
+        if (end == End::Submitted) {
+            check(desk.act("respond", 2, "Estação", pending[0].key).accepted, "submit both answers");
+            auto frames = desk.take_output();
+            check(frames.size() == 1 && frames[0]["id"] == 72 &&
+                  frames[0]["result"]["answers"] == Json{{"route", {{"answers", {written}}}}, {"stop", {{"answers", {"Estação"}}}}},
+                  "one complete grouped reply");
+        }
+        if (end == End::Resolution)
+            desk.receive({{"method", "serverRequest/resolved"}, {"params", {{"threadId", "alpha"}, {"requestId", 72}}}});
+        if (end == End::Terminal) terminal(desk, "run", "interrupted");
+        if (end == End::Disconnect) desk.disconnect("EOF");
+        auto drafts = desk.take_restored();
+        check(pending.empty() && desk.take_output().empty(), "group retired without replay");
+        if (end == End::Submitted) check(drafts.empty(), "submitted answer must not return");
+        else check(drafts.size() == 1 && drafts[0].slot == 2 && drafts[0].source == Q_ANSWER &&
+                   drafts[0].text == written, "lost a staged group answer");
+        desk.disconnect("EOF");
+        check(desk.take_restored().empty(), "staged answer recovered twice");
+    }
+}
+
+void question_activity() {
+    for (bool blocking : {false, true}) {
+        auto desk = project();
+        Json questions = Json::array({{{"id", "route"}, {"question", "Which route?"}}});
+        desk.receive({{"method", "item/tool/requestUserInput"}, {"id", 72},
+                      {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "ask"},
+                                  {"isBlocking", blocking}, {"questions", questions}}}});
+        check(desk.activity() == Activity::Decision && desk.take_output().empty(), "waiting for a question");
+        Json cmd{{"type", "commandExecution"}, {"id", "cmd"}, {"command", "ls"}, {"cwd", "/tmp"}, {"status", "inProgress"}};
+        item(desk, "run", cmd, "item/started");
+        desk.receive({{"method", "item/commandExecution/outputDelta"},
+                      {"params", {{"threadId", "alpha"}, {"turnId", "run"}, {"itemId", "cmd"}, {"delta", "README"}}}});
+        check(desk.activity() == (blocking ? Activity::Decision : Activity::Tool) && desk.threads()[1].prompts.size() == 1,
+              "nonblocking question hid active command output");
+        cmd["status"] = "completed";
+        item(desk, "run", cmd);
+        check(desk.activity() == Activity::Decision && desk.take_output().empty(), "question still needs a decision");
+    }
 }
 
 void streaming() {
@@ -394,15 +450,17 @@ void stream_fragments() {
         retry.receive(delta);
         if (warned) {
             retry.receive({{"method", "error"}, {"params", {{"threadId", "alpha"}, {"turnId", "one"}, {"willRetry", true}}}});
-            check(!retry.message().empty(), "retry notice");
+            check(!retry.message().empty() && retry.activity() == Activity::Waiting, "failed stream is not active during retry");
         }
         Json answer = {{"type", "agentMessage"}, {"id", "b"}, {"text", "Outra "}};
         item(retry, "one", answer, "item/started");
         item(retry, "one", answer, "item/started");
         const auto& messages = retry.threads()[0].entries;
         check(retry.message().empty() && messages.at(2).text == "Outra ", "resume with one seed and no retry notice");
+        check(retry.activity() == Activity::Streaming, "replacement is streaming");
         answer["text"] = "Outra resposta.";
         item(retry, "one", answer);
+        if (warned) check(retry.activity() == Activity::Waiting, "replacement completed without reviving old activity");
         terminal(retry, "one", "completed");
         check(messages.size() == 3 && messages[1].text == "continue" && messages[1].status == "Parcial" &&
               messages[2].text == "Outra resposta." && messages[2].status.empty(), "keep incomplete and completed items distinct");
@@ -453,6 +511,8 @@ int main() {
     steering();
     tools_and_approvals();
     questions();
+    grouped_answers();
+    question_activity();
     streaming();
     stream_fragments();
     recovery();

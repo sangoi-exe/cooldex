@@ -55,11 +55,15 @@ Activity Desk::activity() const {
     if (c.offline) return Activity::Stopped;
     if (c.starting) return Activity::Waiting;
     if (!c.running) return c.terminal;
-    if (std::any_of(c.prompts.begin(), c.prompts.end(), [](const Prompt& p) { return p.kind != PromptKind::Async; }))
-        return Activity::Decision;
+    bool awaiting_answer = false;
+    for (const auto& request : c.prompts) {
+        if (request.kind == PromptKind::Approval || request.blocking) return Activity::Decision;
+        if (request.kind == PromptKind::Question) awaiting_answer = true;
+    }
     if (!compacting.empty()) return Activity::Compact;
     if (!active_tools.empty()) return Activity::Tool;
-    return streaming.empty() ? Activity::Waiting : Activity::Streaming;
+    if (!streaming.empty()) return Activity::Streaming;
+    return awaiting_answer ? Activity::Decision : Activity::Waiting;
 }
 
 bool Desk::can_copy_login() const {
@@ -89,6 +93,7 @@ void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
     stop_transport();
     settle_unfinished_tools();
+    abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
@@ -145,6 +150,7 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
                 if (!fs::path(value).is_absolute()) return denied("Informe o caminho absoluto da pasta no Linux.");
                 const auto path = fs::canonical(value, error);
                 if (error || !fs::is_directory(path, error)) return denied("A pasta do projeto não está disponível.");
+                if (path != value) return denied("O destino da pasta mudou. Volte e confira o novo caminho.");
                 const auto base = fs::path(profile).parent_path();
                 auto contains = [](const fs::path& parent, const fs::path& child) {
                     return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
@@ -259,16 +265,9 @@ void Desk::notify(const Json& frame) {
     } else if (method == "serverRequest/resolved") {
         const auto& params = frame.at("params");
         const auto& thread = params.at("threadId").get_ref<const std::string&>();
-        if (current_thread().starting && current_thread().thread_id == thread) {
-            early.push_back(frame);
-            return;
-        }
-        for (auto& c : conversations) {
-            if (c.thread_id != thread) continue;
-            std::erase_if(c.prompts, [&](const Prompt& p) {
-                return p.kind != PromptKind::Async && p.rpc_id == params.at("requestId");
-            });
-        }
+        if (current_thread().thread_id != thread) return;
+        if (current_thread().starting) early.push_back(frame);
+        else abandon_requests(&params.at("requestId"));
     } else if (method == "item/started" || method == "item/completed" ||
                method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated" ||
                method == "item/agentMessage/delta" || method == "turn/completed" || method == "error") {

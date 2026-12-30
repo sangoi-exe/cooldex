@@ -21,19 +21,28 @@ Ride ride(cooldex::Activity state) {
 }
 } // namespace
 
-int View::length() const {
-    return posts.empty() ? 0 : posts.back().base + posts.back().body.size();
+HistoryPoint View::end() const {
+    if (posts.empty()) return {};
+    return {posts.size() - 1, posts.back().body.size()};
+}
+
+Selection View::range(size_t index) const {
+    const auto size = posts[index].body.size();
+    auto local = [&](HistoryPoint point) {
+        if (point.post < index) return 0;
+        if (point.post > index) return size;
+        return std::min(point.byte, size);
+    };
+    return {local(reading.anchor), local(reading.cursor)};
 }
 
 std::string View::selected() const {
     std::string result;
-    for (const auto& post : posts) {
-        if (post.base >= reading.end()) break;
-        int start = std::max(0, reading.start() - post.base);
-        int end = std::min(post.body.size(), reading.end() - post.base);
-        if (end <= start) continue;
+    for (size_t i = 0; i < posts.size(); ++i) {
+        auto selection = range(i);
+        if (selection.empty()) continue;
         if (!result.empty()) result += "\n\n";
-        result.append(post.body.bytes, start, end - start);
+        result.append(posts[i].body.bytes, selection.start(), selection.end() - selection.start());
     }
     return result;
 }
@@ -116,18 +125,15 @@ void Studio::scroll(int to) {
 
 void Studio::positionPosts(size_t first) {
     auto& posts = chat().posts;
-    int y = 14, base = 0;
+    int y = 14;
     if (first) {
         const auto& prev = posts[first - 1];
         y = prev.top + 72 + prev.body.count() * type.step;
-        base = prev.base + prev.body.size() + 2;
     }
     for (size_t i = first; i < posts.size(); ++i) {
         auto& post = posts[i];
         post.top = y;
-        post.base = base;
         y += 72 + post.body.count() * type.step;
-        base += post.body.size() + 2;
     }
 }
 
@@ -210,6 +216,7 @@ void Studio::sync() {
                 c.offline, desk.activity(), desk.auth(), desk.message(), {}};
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
     if (state.slot != seen.slot) {
+        cancelPointer();
         coaster = {};
         writing = true;
         composition.clear();
@@ -263,6 +270,11 @@ void Studio::sync() {
         const int previous = flow.count();
         int first = 0;
         const bool changed = fresh || replaced || entry.text.size() != flow.bytes.size();
+        if (replaced && !view.range(index).empty() && !entry.text.starts_with(flow.bytes)) {
+            view.reading = {};
+            drag = Drag::None;
+            invalidate(layout.feed);
+        }
         if (fresh || replaced) {
             flow.bytes = entry.text;
             flow.wrap(type, layout.textWidth());
@@ -272,15 +284,18 @@ void Studio::sync() {
         if (fresh || previous != flow.count() || replaced || (changed && index + 1 < view.posts.size())) {
             geometry = true;
             reposition = std::min(reposition, index);
-        } else if (changed) {
-            int y = topOf(post) + Post::textTop + first * type.step;
-            Rect strip{layout.messageX(), y, layout.textWidth(), (flow.count() - first) * type.step};
-            Rect visible;
-            if (SDL_GetRectIntersection(&strip, &layout.feed, &visible)) invalidate(visible);
         } else {
-            Rect header{layout.composer.x, topOf(post), layout.composer.w, Post::textTop};
             Rect visible;
-            if (SDL_GetRectIntersection(&header, &layout.feed, &visible)) invalidate(visible);
+            if (changed) {
+                int y = topOf(post) + Post::textTop + first * type.step;
+                Rect strip{layout.messageX(), y, layout.textWidth(), (flow.count() - first) * type.step};
+                if (SDL_GetRectIntersection(&strip, &layout.feed, &visible)) invalidate(visible);
+            }
+            // The last delta and completion can arrive in the same pump.
+            if (!changed || entry.status.empty()) {
+                Rect header{layout.composer.x, topOf(post), layout.composer.w, Post::textTop};
+                if (SDL_GetRectIntersection(&header, &layout.feed, &visible)) invalidate(visible);
+            }
         }
     }
     if (geometry) {
@@ -294,7 +309,7 @@ void Studio::sync() {
     }
     for (auto& restored : desk.take_restored()) {
         auto& target = chats.at(restored.slot - 1);
-        if (target.draft.bytes.empty() && restored.slot == desk.current())
+        if (restored.source == Q_PROMPT && target.draft.bytes.empty() && restored.slot == desk.current())
             target.reset(type, layout.input.w - type.cell, std::move(restored.text));
         else target.saved.push_back(std::move(restored.text));
         arrange();

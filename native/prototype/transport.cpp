@@ -214,23 +214,27 @@ bool Transport::pending_write() const { return !state->outgoing.empty(); }
 
 void Transport::pump() {
     auto& s = *state;
-    int frames = 128;
-    int reads = 8;
+    constexpr int frame_budget = 128, read_budget = 8;
+    int frames = frame_budget;
+    int reads = read_budget;
     while (s.reader >= 0) {
         s.dispatch(frames);
-        if (s.reader < 0 || !frames || !reads) return;
+        if (s.reader < 0) return;
+        if (!frames && s.incoming.find('\n') != std::string::npos) return;
 
-        // Never send past an unread fatal frame, even when both pipes are ready.
+        // Finish buffered frames before writing, but don't let fresh output starve an interrupt.
         pollfd pipes[] = {{s.reader, POLLIN, 0}, {pending_write() ? s.writer : -1, POLLOUT, 0}};
         if (poll(pipes, 2, 0) < 0) {
             if (errno != EINTR) s.lost();
             return;
         }
-        if (!pipes[0].revents) {
+        bool served_input = reads < read_budget || frames < frame_budget;
+        if (!pipes[0].revents || (served_input && pipes[0].revents == POLLIN && pipes[1].revents == POLLOUT)) {
             if (s.writer < 0) s.lost();
             else if (pipes[1].revents) s.flush();
             return;
         }
+        if (!frames || !reads) return;
 
         char bytes[16384];
         auto count = read(s.reader, bytes, sizeof bytes);
