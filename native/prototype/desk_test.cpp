@@ -25,8 +25,9 @@ Json next(Desk& desk, const char* method) {
     return std::move(frames[0]);
 }
 
-Desk connect(bool signed_in = true, bool (*available)() = [] { return true; }) {
-    Desk desk("/private", "/empty", available);
+Desk connect(bool signed_in = true, std::function<std::string()> blocker = [] { return ""; },
+             std::function<void()> stop = [] {}) {
+    Desk desk("/private", "/empty", std::move(blocker), std::move(stop));
     auto init = next(desk, "initialize");
     check(init.at("params").at("capabilities").at("experimentalApi") == true, "environment selection");
     check(!desk.act("send", 1, "early").accepted, "no unauthenticated send");
@@ -74,10 +75,11 @@ void terminal(Desk& desk, const char* id, const char* status) {
 }
 
 void login() {
-    Desk wrong("/mine", "/empty", [] { return true; });
+    bool stopped = false;
+    Desk wrong("/mine", "/empty", [] { return ""; }, [&] { stopped = true; });
     respond(wrong, next(wrong, "initialize"), {{"codexHome", "/another"}});
-    check(wrong.auth() == "offline" && wrong.take_output().empty(), "wrong profile");
-    auto occupied = connect(false, [] { return false; });
+    check(stopped && wrong.auth() == "offline" && wrong.take_output().empty(), "wrong profile retires transport");
+    auto occupied = connect(false, [] { return "port busy"; });
     check(!occupied.act("login", 1).accepted && occupied.take_output().empty(), "occupied callback port");
     auto desk = connect(false);
     check(desk.auth() == "signedOut" && desk.take_output().empty(), "no automatic login");
@@ -99,7 +101,8 @@ void login() {
 }
 
 void cancel() {
-    auto desk = connect(false);
+    bool launching = false;
+    auto desk = connect(false, [&] { return launching ? "launcher busy" : ""; });
     desk.act("login", 1);
     respond(desk, next(desk, "account/login/start"),
             {{"type", "chatgpt"}, {"loginId", "first"}, {"authUrl", "https://auth.openai.com.invalid/oauth/authorize?q"}});
@@ -112,6 +115,7 @@ void cancel() {
     respond(desk, next(desk, "account/login/start"),
             {{"type", "chatgpt"}, {"loginId", "second"}, {"authUrl", "https://auth.openai.com/oauth/authorize?q"}});
     desk.take_login();
+    launching = true;
     desk.browser_failed("first");
     check(desk.auth() == "waiting" && desk.act("cancel", 1).accepted, "cancel active login");
     cancel = next(desk, "account/login/cancel");
@@ -119,6 +123,12 @@ void cancel() {
     respond(desk, cancel, {{"status", "notFound"}});
     respond(desk, next(desk, "account/read"), {{"account", nullptr}});
     check(desk.auth() == "signedOut" && desk.take_output().empty(), "racing cancellation settles once");
+    auto retry = desk.act("login", 1);
+    check(!retry.accepted && retry.notice == "launcher busy" && desk.auth() == "signedOut" &&
+          desk.take_output().empty(), "wait for launcher before another login RPC");
+    launching = false;
+    check(desk.act("login", 1).accepted, "deliberate retry after launcher exit");
+    next(desk, "account/login/start");
 }
 
 void isolation() {
@@ -196,8 +206,52 @@ void streaming() {
     check(desk.threads()[0].entries[3].status == "Registrada" && desk.threads()[1].starting, "late parked receipt");
 }
 
-void recovery() {
+void stream_fragments() {
     auto desk = connect();
+    auto rpc = send_first(desk, "início");
+    const auto& entries = desk.threads()[0].entries;
+    Json first = {{"type", "agentMessage"}, {"id", "a"}, {"text", "Não "}};
+    Json delta = {{"method", "item/agentMessage/delta"},
+                  {"params", {{"threadId", "alpha"}, {"turnId", "one"}, {"itemId", "a"}, {"delta", "continue"}}}};
+    item(desk, "one", first, "item/started");
+    desk.receive(delta);
+    admit(desk, rpc, "one");
+    check(entries.at(1).text == "Não continue", "initial text plus early delta");
+    terminal(desk, "one", "interrupted");
+    check(entries[1].text == "Não continue" && entries[1].status == "Parcial", "interrupted prefix remains visible");
+
+    for (bool warned : {false, true}) {
+        auto retry = connect();
+        auto start = send_first(retry, "repetir");
+        admit(retry, start, "one");
+        retry.receive(delta);
+        if (warned) {
+            retry.receive({{"method", "error"}, {"params", {{"threadId", "alpha"}, {"turnId", "one"}, {"willRetry", true}}}});
+            check(!retry.message().empty(), "retry notice");
+        }
+        Json answer = {{"type", "agentMessage"}, {"id", "b"}, {"text", "Outra "}};
+        item(retry, "one", answer, "item/started");
+        item(retry, "one", answer, "item/started");
+        const auto& messages = retry.threads()[0].entries;
+        check(retry.message().empty() && messages.at(2).text == "Outra ", "resume with one seed and no retry notice");
+        answer["text"] = "Outra resposta.";
+        item(retry, "one", answer);
+        terminal(retry, "one", "completed");
+        check(messages.size() == 3 && messages[1].text == "continue" && messages[1].status == "Parcial" &&
+              messages[2].text == "Outra resposta." && messages[2].status.empty(), "keep incomplete and completed items distinct");
+    }
+
+    auto incomplete = connect();
+    auto start = send_first(incomplete, "fragmento");
+    admit(incomplete, start, "one");
+    incomplete.receive(delta);
+    terminal(incomplete, "one", "completed");
+    check(incomplete.threads()[0].entries.back().role == "system", "a fragment alone is not a completed answer");
+}
+
+void recovery() {
+    int stops = 0;
+    auto desk = connect(true, [] { return ""; }, [&] { ++stops; });
     const std::string text = "!literal\n  texto  ";
     reject(desk, send_first(desk, text), -32602);
     const auto& c = desk.threads()[0];
@@ -212,10 +266,11 @@ void recovery() {
     check(!c.running && c.entries.back().role == "system" && desk.take_output().empty(), "failure, no replay");
     desk.act("send", 1, text);
     reject(desk, next(desk, "turn/start"), -32603);
-    check(c.offline && desk.take_restored().empty() && !desk.act("send", 1, text).accepted, "ambiguous admission");
+    check(stops == 0 && c.offline && desk.take_restored().empty() && !desk.act("send", 1, text).accepted, "slot-only failure");
     desk.act("new", 1);
     auto rpc = send_first(desk, text, "beta");
     desk.disconnect("EOF");
+    check(stops == 1, "global disconnect retires the transport");
     admit(desk, rpc, "late");
     check(desk.auth() == "offline" && desk.threads()[1].entries[0].text == text &&
           desk.threads()[1].entries[0].status == "Sem confirmação" && desk.act("focus", 1).accepted &&
@@ -228,6 +283,7 @@ int main() {
     cancel();
     isolation();
     streaming();
+    stream_fragments();
     recovery();
     std::cout << "desk: login, cancel, isolation, streaming and recovery passed\n";
 }

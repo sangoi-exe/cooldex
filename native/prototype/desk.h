@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -42,7 +43,8 @@ struct Login {
 
 class Desk {
 public:
-    Desk(std::string profile, std::string work, bool (*port_available)());
+    Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
+         std::function<void()> stop_transport);
     const std::vector<Conversation>& threads() const { return conversations; }
     Word current() const { return selected; }
     const std::string& auth() const { return account; }
@@ -63,7 +65,8 @@ private:
     };
 
     std::string profile, work;
-    bool (*port_available)();
+    std::function<std::string()> login_blocker;
+    std::function<void()> stop_transport;
     std::string account = "connecting", notice, login_id;
     Login browser;
     Word request_id = 0;

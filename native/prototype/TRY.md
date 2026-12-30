@@ -10,13 +10,13 @@ The green window uses the installed Codex app-server. It is not a terminal emula
 
 ## First conversation
 
-1. Finish any other Codex login first. Select **Entrar com ChatGPT**. The window asks the server for a sign-in link and opens the Windows browser at `auth.openai.com`. Finish there, then return to the window. Use **Cancelar login** or **Esc** to cancel a pending login. Never paste a token into the composer.
-2. Type a message and press **Enter**. **Shift+Enter** adds a line. The response appears as text arrives. **Registrada** means the server reported that specific message in the conversation, not that it saved a history file.
+1. Finish any other Codex login first. Select **Entrar com ChatGPT**. The window asks the server for a sign-in link and opens the Windows browser at `auth.openai.com`. Finish there, then return to the window. Use **Cancelar login** or **Esc** to cancel a pending login. If the previous browser launcher is still busy, wait for it to finish and select **Entrar com ChatGPT** again. Never paste a token into the composer.
+2. Type a message and press **Enter**. **Shift+Enter** adds a line. The response appears as text arrives. **Parcial** marks a fragment until the server confirms that message. If the server starts a replacement or the turn stops early, the unconfirmed fragment keeps its label. **Registrada** means the server reported your specific message in the conversation, not that it saved a history file.
 3. Ask a follow-up in the same conversation. You can type the next draft during a response. The client does not send it until the response ends and you deliberately press **Enter** or **Enviar**. Use **Esc** or **Parar** to request a stop. A response can finish before the stop takes effect.
 4. Use **Ctrl+N** to start with no prior messages. **F2** switches between the eight available slots. Each conversation keeps its own draft. **Ctrl+F** searches the transcript. **Ctrl+End** returns to the latest text. **F1** lists the shortcuts.
 5. **Ctrl+Q** asks before closing. Closing discards this window's temporary conversations and drafts. It does not log you out. This is not a guarantee about service-side or diagnostic retention.
 
-If the server refuses a start, the text returns to the editor, or to **F7** if you already typed another draft. **Liberar envio** removes the hold. It does not resend anything. **Sem confirmação** means the client lacks recording evidence. Check the text before sending another message. After a connection loss, copy what you need before closing. The window never reconnects or replays the conversation automatically.
+If the server refuses a start, the text returns to the editor, or to **F7** if you already typed another draft. **Liberar envio** removes the hold. It does not resend anything. **Sem confirmação** means the client lacks recording evidence. Check the text before sending another message. If the whole session goes offline, the window discards pending writes and closes its private server. This does not undo messages that already reached the server. Copy what you need before closing. The window never reconnects or replays the conversation automatically.
 
 ## Account and process boundary
 

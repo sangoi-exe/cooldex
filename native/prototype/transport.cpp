@@ -107,6 +107,9 @@ struct Transport::State {
             close(fd);
         }
         reader = writer = -1;
+        incoming.clear();
+        outgoing.clear();
+        written = 0;
     }
 
     bool receive() {
@@ -128,6 +131,7 @@ struct Transport::State {
             auto end = incoming.find('\n', search);
             if (end == std::string::npos) break;
             on_line(incoming.substr(start, end - start));
+            if (reader < 0) return false; // A fatal frame retired the session during the callback.
             search = start = end + 1;
         }
         incoming.erase(0, start);
@@ -192,11 +196,15 @@ Transport::Transport() : state(std::make_unique<State>()) {
 }
 
 Transport::~Transport() {
-    state->disconnect();
-    if (state->timer) Tcl_DeleteTimerHandler(state->timer);
-    shutdown_child(state->server);
-    shutdown_child(state->browser);
+    stop();
     sigaction(SIGPIPE, &state->old_pipe, nullptr);
+}
+
+void Transport::stop() {
+    state->disconnect();
+    if (state->timer) Tcl_DeleteTimerHandler(std::exchange(state->timer, nullptr));
+    shutdown_child(std::exchange(state->server, -1));
+    shutdown_child(std::exchange(state->browser, -1));
 }
 
 const std::string& Transport::profile() const { return state->profile; }
@@ -248,7 +256,7 @@ void Transport::send(std::string line) {
 
 void Transport::open_browser(const std::string& url, std::function<void()> on_failure) try {
     auto& s = *state;
-    if (s.browser > 0 || url.size() >= PIPE_BUF || url.find_first_of("\r\n") != std::string::npos) {
+    if (url.size() >= PIPE_BUF || url.find_first_of("\r\n") != std::string::npos) {
         on_failure();
         return;
     }
@@ -276,16 +284,21 @@ void Transport::open_browser(const std::string& url, std::function<void()> on_fa
     on_failure();
 }
 
-bool login_port_available() {
+std::string Transport::login_blocker() const {
+    // Cancelling OAuth releases the callback independently of the PowerShell launcher.
+    if (state->browser > 0) return "Aguarde a abertura anterior do navegador terminar e tente novamente.";
+
+    // The installed server tries to cancel a login already listening on 1455.
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
+    if (fd < 0) return "Não foi possível verificar a porta de login.";
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(1455);
     bool available = bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0;
     close(fd);
-    return available;
+    if (!available) return "Porta 1455 indisponível. Termine o outro login antes de tentar novamente.";
+    return {};
 }
 
 } // namespace cooldex

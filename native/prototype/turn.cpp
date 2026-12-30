@@ -6,6 +6,8 @@
 
 namespace cooldex {
 namespace {
+constexpr auto retry_notice = "O servidor está tentando retomar a resposta.";
+
 std::string client_id(Word attempt) {
     return "cooldex-" + std::to_string(attempt);
 }
@@ -155,7 +157,7 @@ void Desk::turn_event(const Json& frame) {
                 }
                 return;
             }
-        } else if (method == "item/started" || item.at("type") != "agentMessage") {
+        } else if (item.at("type") != "agentMessage") {
             return;
         }
     }
@@ -168,19 +170,28 @@ void Desk::turn_event(const Json& frame) {
     if (!c.running || turn_id != external_turn) return;
     if (method == "turn/completed") return finish(params.at("turn"));
     if (method == "error") {
-        if (params.at("willRetry").get<bool>()) notice = "O servidor está tentando retomar a resposta.";
+        if (params.at("willRetry").get<bool>()) notice = retry_notice;
         return;
     }
     bool delta = method == "item/agentMessage/delta";
-    if (!delta && (method != "item/completed" || params.at("item").at("type") != "agentMessage")) return;
-    auto item_id = (delta ? params.at("itemId") : params.at("item").at("id")).get<std::string>();
+    const auto& item = delta ? params : params.at("item");
+    if (!delta && item.at("type") != "agentMessage") return;
+    const auto& text = item.at(delta ? "delta" : "text").get_ref<const std::string&>();
+    if (method == "item/started" && text.empty()) return;
+    if (!text.empty() && notice == retry_notice) notice.clear();
+
+    // A retry can start a different item without completing the first one.
+    // Only the completed snapshot makes that item's text authoritative.
+    const auto& item_id = item.at(delta ? "itemId" : "id").get_ref<const std::string&>();
     auto [pos, inserted] = assistant_items.emplace(item_id, c.entries.size());
-    if (inserted) c.entries.push_back({"agent", "", ""});
+    if (inserted) c.entries.push_back({"agent", "", "Parcial"});
     auto& entry = c.entries[pos->second];
-    if (delta)
-        entry.text += params.at("delta").get_ref<const std::string&>();
-    else
-        entry.text = params.at("item").at("text").get<std::string>();
+    if (method == "item/completed") {
+        entry.text = text;
+        entry.status.clear();
+    } else if (inserted || delta) {
+        entry.text += text;
+    }
 }
 
 void Desk::finish(const Json& turn) {
@@ -197,9 +208,11 @@ void Desk::finish(const Json& turn) {
         c.entries.push_back({"system", "Resposta interrompida.", ""});
     else if (status == "failed")
         c.entries.push_back({"system", failure_reason(turn), ""});
-    else if (std::none_of(assistant_items.begin(), assistant_items.end(),
-                          [&](const auto& item) { return !c.entries[item.second].text.empty(); }))
-        c.entries.push_back({"system", "O servidor encerrou o turno sem uma resposta de texto.", ""});
+    else if (std::none_of(assistant_items.begin(), assistant_items.end(), [&](const auto& item) {
+        const auto& entry = c.entries[item.second];
+        return entry.status.empty() && !entry.text.empty();
+    }))
+        c.entries.push_back({"system", "O servidor encerrou o turno sem concluir uma resposta de texto.", ""});
     notice.clear();
     turn_id.clear();
     assistant_items.clear();

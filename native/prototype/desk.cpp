@@ -17,8 +17,10 @@ bool authorization_url(std::string_view url) {
 }
 } // namespace
 
-Desk::Desk(std::string profile, std::string work, bool (*port_available)())
-    : profile(std::move(profile)), work(std::move(work)), port_available(port_available) {
+Desk::Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
+           std::function<void()> stop_transport)
+    : profile(std::move(profile)), work(std::move(work)),
+      login_blocker(std::move(login_blocker)), stop_transport(std::move(stop_transport)) {
     request("initialize", {
         {"clientInfo", {{"name", "cooldex"}, {"title", "Cooldex"}, {"version", "0.1.0"}}},
         {"capabilities", {{"experimentalApi", true}}}
@@ -53,6 +55,7 @@ void Desk::browser_failed(const std::string& id) {
 
 void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
+    stop_transport();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         fact({Q_DISCONNECT, slot});
@@ -74,12 +77,8 @@ void Desk::disconnect(std::string reason) {
 Result Desk::act(const std::string& action, Word slot, const std::string& value, Word token) {
     if (!slot || slot > conversations.size()) return denied("Conversa inexistente.");
     if (action == "login" && account == "signedOut") {
-        // The installed server tries to cancel a login already listening on 1455.
-        if (!port_available()) {
-            notice = "Porta 1455 indisponível. Termine o outro login antes de tentar novamente.";
-            return denied(notice);
-        }
-        notice.clear();
+        notice = login_blocker();
+        if (!notice.empty()) return denied(notice);
         account = "loginStarting";
         request("account/login/start", {{"type", "chatgpt"}});
         return {};

@@ -78,7 +78,9 @@ Tcl_Obj* state(Desk& desk) {
 
 class ChatWindow {
 public:
-    explicit ChatWindow(Tcl_Interp* interp) : interp(interp), desk(server.profile(), server.work(), login_port_available) {
+    explicit ChatWindow(Tcl_Interp* interp)
+        : interp(interp), desk(server.profile(), server.work(), [this] { return server.login_blocker(); },
+                              [this] { server.stop(); }) {
         Tcl_CreateObjCommand(interp, "desk", bridge, this, nullptr);
     }
 
