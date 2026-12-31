@@ -235,6 +235,9 @@ Result Desk::respond(Word key, const std::string& value, bool skip) {
         }
     } else if (!c.running || c.stopping || c.project.empty()) {
         return {false, "This request is no longer active."};
+    } else if (!ready_to_submit()) {
+        // The server does not acknowledge a reply to a retired request.
+        return {false, "Still receiving updates. Your answer is here."};
     } else if (it->kind == PromptKind::Approval) {
         // Refusal is always the first choice, even when only cancel is available.
         output.push_back(decision_reply(it->rpc_id, skip ? it->choices.front().value : value));

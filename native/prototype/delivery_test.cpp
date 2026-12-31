@@ -10,7 +10,7 @@ void check(bool condition, const char* reason) {
 }
 
 struct Chat {
-    Desk desk{"/profile", "/empty", [] { return ""; }, [] {}};
+    Desk desk{"/profile", "/empty", [] { return ""; }, [] {}, [] { return true; }};
     Json start;
 
     Json next(const char* method) {
@@ -48,7 +48,7 @@ struct Chat {
     }
 
     void quiet() {
-        desk.finish_batch(true, false);
+        desk.dispatch_queued();
         check(desk.take_output().empty(), "unexpected transmission");
     }
 };
@@ -79,7 +79,7 @@ void exact_delivery() {
     chat.receipt(steer);
     chat.quiet();
     check(desk.act("focus", 1).accepted && desk.take_output().empty(), "focus is not a poll");
-    desk.finish_batch(true, false);
+    desk.dispatch_queued();
     auto next = chat.next("turn/start").at("params");
     check(next.at("threadId") == "chat" && next.at("clientUserMessageId") == "cooldex-3" &&
           next.at("input").at(0).at("text") == "same" && desk.threads()[0].queued.empty() &&
@@ -122,7 +122,7 @@ void failed_start() {
         if (code == -32602) {
             check(edits.size() == 1 && edits.front().text == "same" && c.hold && c.queued.size() == 1, "return refused start");
             check(desk.act("release", 1, {}, c.hold).accepted, "release refused start");
-            desk.finish_batch(true, false);
+            desk.dispatch_queued();
             check(chat.next("turn/start").at("params").at("input").at(0).at("text") == "next", "release only unsent text");
         } else {
             check(c.offline && c.entries.front().status == "Unconfirmed" && edits.size() == 1 &&

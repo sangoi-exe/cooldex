@@ -186,12 +186,14 @@ size_t Conversation::running_agents() const {
 }
 
 void Desk::stop_observing(Conversation& c) {
-    c.lost_work = c.automatic || c.running_agents() != 0;
-    if (c.automatic) {
-        c.automatic->activity.settle_unfinished_tools(c);
-        c.entries[c.automatic->entry].status = "Unconfirmed";
-        c.touch(c.automatic->entry);
-        c.automatic.reset();
+    c.lost_work = c.automatic || c.draining || c.running_agents() != 0;
+    for (auto* stream : {&c.automatic, &c.draining}) {
+        if (!*stream) continue;
+        auto& wake = stream->value();
+        wake.activity.settle_unfinished_tools(c);
+        c.entries[wake.entry].status = "Unconfirmed";
+        c.touch(wake.entry);
+        stream->reset();
     }
     for (auto& [thread, agent] : c.agents) {
         if (agent.launch) finish_child(c, *agent.launch, std::nullopt);
@@ -214,8 +216,14 @@ void Desk::child_event(const Json& frame) {
             if (agent->second.launch) reject_launch(c, agent->second, id);
             return;
         }
-        if (current_thread().starting && current_thread().project_tools.subagents) early.push_back(frame);
-        else unlinked_rejections.try_emplace(thread, id);
+        // The name can arrive on a parked parent's listener before the
+        // selected slot's admission. Only this child's own start matters.
+        bool started = std::ranges::any_of(early, [&](const Json& event) {
+            if (event.at("method") != "turn/started") return false;
+            const auto& p = event.at("params");
+            return p.at("threadId") == thread && p.at("turn").at("id") == id;
+        });
+        if (!started) unlinked_rejections.try_emplace(thread, id);
         return;
     }
     if (method == "turn/started" || method == "turn/completed") {

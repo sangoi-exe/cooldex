@@ -64,7 +64,7 @@ Effect Desk::fact(Event event) {
 }
 
 Result Desk::submit(const std::string& text, bool intervene, const Prompt* answer) {
-    if (!intervene && !input_drained) return {false, "Still receiving updates. Your draft is here."};
+    if (!intervene && !ready_to_submit()) return {false, "Still receiving updates. Your draft is here."};
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) return {false, "Enter a message first."};
     Event input{Word(intervene ? Q_INTERVENE : Q_ENTER), selected, ++sequence, Word(answer ? Q_ANSWER : Q_PROMPT)};
     Effect effect{};
@@ -89,11 +89,10 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
     return {};
 }
 
-void Desk::finish_batch(bool drained, bool quitting) {
-    input_drained = drained;
-    if (!drained || quitting) return;
+void Desk::dispatch_queued() {
     auto& c = current_thread();
     if (account != "ready" || resuming() || c.offline || c.starting || c.main_turn()) return;
+    if (c.queued.empty() || !ready_to_submit()) return;
     while (!c.queued.empty()) {
         const auto effect = fact({Q_POLL, selected});
         if (effect.kind == Q_NONE) return;
@@ -253,8 +252,10 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
 }
 
 void Desk::observe_wake(Conversation& c, const std::string& id, Word token) {
-    auto row = c.add({"system", "The agent resumed this project automatically.", c.running ? "Awaiting result" : "Running"});
-    c.automatic = AutomaticTurn{id, token, row, {}};
+    const bool earlier = c.main_turn() != 0;
+    auto row = c.add({"system", "The agent resumed this project automatically.", earlier ? "Awaiting result" : "Running"});
+    auto& stream = earlier ? c.draining : c.automatic;
+    stream = AutomaticTurn{id, token, row, {}};
 }
 
 void Desk::turn_event(const Json& frame) {
@@ -276,9 +277,10 @@ void Desk::turn_event(const Json& frame) {
         const auto* root = turn.at("rootTurnId").get_ptr<const std::string*>();
         if (turn.at("status") != "inProgress" || id.empty() || !root || id == *root || !c.project_turns.contains(*root)) return;
         if (!c.project_turns.emplace(id, *root).second) return;
-        observe_wake(c, id, ++sequence);
-        if (!c.running && !c.offline)
-            fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, c.automatic->token});
+        const Word token = ++sequence;
+        observe_wake(c, id, token);
+        if (c.main_turn() == token && !c.offline)
+            fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, token});
         return;
     }
     const auto& id = method == "turn/completed" ? params.at("turn").at("id") : params.at("turnId");
@@ -307,14 +309,16 @@ void Desk::turn_event(const Json& frame) {
         early.push_back(frame);
         return;
     }
-    const bool automatic = c.automatic && c.automatic->id == external_turn;
-    if (!automatic && (!c.running || turn_id != external_turn)) return;
-    if (method == "turn/completed") return finish(c, params.at("turn"), automatic);
-    auto& activity = automatic ? c.automatic->activity : foreground;
+    AutomaticTurn* wake = nullptr;
+    if (c.automatic && c.automatic->id == external_turn) wake = &*c.automatic;
+    else if (c.draining && c.draining->id == external_turn) wake = &*c.draining;
+    else if (!c.running || turn_id != external_turn) return;
+    if (method == "turn/completed") return finish(c, params.at("turn"), wake);
+    auto& activity = wake ? wake->activity : foreground;
     if (method == "error") {
         if (params.at("willRetry").get<bool>()) {
             activity.streaming.clear();
-            if (!automatic) notice = retry_notice;
+            if (!wake) notice = retry_notice;
         }
         return;
     }
@@ -325,7 +329,7 @@ void Desk::turn_event(const Json& frame) {
     if (!delta && item.at("type") != "agentMessage") return activity.tool_event(c, frame);
     const auto& text = item.at(delta ? "delta" : "text").get_ref<const std::string&>();
     if (text.empty() && (method == "item/started" || delta)) return;
-    if (!automatic && !text.empty() && notice == retry_notice) notice.clear();
+    if (!wake && !text.empty() && notice == retry_notice) notice.clear();
 
     const auto& item_id = item.at(delta ? "itemId" : "id").get_ref<const std::string&>();
     auto [pos, inserted] = activity.assistant_items.emplace(item_id, c.entries.size());
@@ -339,7 +343,7 @@ void Desk::turn_event(const Json& frame) {
         }
         entry.status.clear();
         activity.streaming.erase(item_id);
-        if (!automatic && item.contains("questions") && item.at("questions").is_array() && !item.at("questions").empty())
+        if (!wake && item.contains("questions") && item.at("questions").is_array() && !item.at("questions").empty())
             async_questions(item);
     } else if (inserted || delta) {
         entry.text += text;
@@ -348,36 +352,36 @@ void Desk::turn_event(const Json& frame) {
     c.touch(pos->second);
 }
 
-void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
+void Desk::finish(Conversation& c, const Json& turn, AutomaticTurn* wake) {
     const auto& status = turn.at("status");
     if (status != "completed" && status != "interrupted" && status != "failed")
         return disconnect("The server didn’t confirm the end of the turn.");
     auto outcome = status == "completed" ? Activity::Complete : Activity::Stopped;
     Word terminal = status == "interrupted" ? Q_INTERRUPTED : Q_COMPLETED;
-    const auto& completed_id = automatic ? c.automatic->id : turn_id;
+    const auto& completed_id = wake ? wake->id : turn_id;
     for (const auto& [id, delivery] : c.awaiting_receipt) {
         if (delivery.turn != completed_id) continue;
         c.entries[delivery.entry].status = "Unconfirmed";
         c.touch(delivery.entry);
     }
-    if (automatic) {
-        if (!c.running && !c.offline)
-            fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, c.automatic->token});
-        c.automatic->activity.settle_unfinished_tools(c);
-        auto index = c.automatic->entry;
+    if (wake) {
+        wake->activity.settle_unfinished_tools(c);
+        auto index = wake->entry;
         if (status == "completed") c.entries[index].status = "Completed";
         else if (status == "interrupted") c.entries[index].status = "Interrupted";
         else c.entries[index].status = "Failed";
         c.touch(index);
-        c.automatic.reset();
-        if (!c.running) {
-            c.terminal = outcome;
-            c.stopping = 0;
+        if (wake->token != c.main_turn()) {
+            c.draining.reset();
+            return;
         }
+        if (!c.offline) fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, wake->token});
+        c.automatic.reset();
+        c.terminal = outcome;
+        c.stopping = 0;
         return;
     }
     fact({terminal, selected, c.running});
-    if (c.automatic) fact({Q_OBSERVED, selected, c.automatic->token});
     c.terminal = outcome;
     foreground.settle_unfinished_tools(c);
     if (status == "interrupted")

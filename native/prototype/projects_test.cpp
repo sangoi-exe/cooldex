@@ -23,7 +23,7 @@ void reply(Desk& desk, const Json& rpc, const Json& result) {
 }
 
 Desk connected() {
-    Desk desk("/private/profile", "/empty", [] { return ""; }, [] {});
+    Desk desk("/private/profile", "/empty", [] { return ""; }, [] {}, [] { return true; });
     reply(desk, next(desk, "initialize"), {{"codexHome", "/private/profile"}});
     reply(desk, desk.take_output().at(1), {{"account", {{"type", "chatgpt"}}}});
     return desk;

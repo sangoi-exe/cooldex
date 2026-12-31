@@ -138,12 +138,14 @@ struct Conversation {
     // Maps each admitted main turn (including a wake) to its original lineage.
     std::map<std::string, std::string> project_turns;
     std::optional<AutomaticTurn> automatic;
+    // A start reply can identify the live target before the ordered thread
+    // listener finishes reporting a previous wake. Only its results are late.
+    std::optional<AutomaticTurn> draining;
     bool lost_work = false;
     std::map<std::string, Subagent> agents;
 
-    // The listener can still be draining an older wake after a new turn was admitted.
-    bool automatic_target() const { return !running && automatic.has_value(); }
-    Word main_turn() const { return automatic_target() ? automatic->token : running; }
+    bool automatic_target() const { return automatic.has_value(); }
+    Word main_turn() const { return automatic ? automatic->token : running; }
     size_t add(Entry entry);
     void touch(size_t index, bool replaced = false);
     size_t running_agents() const;
@@ -162,7 +164,7 @@ struct Result {
 class Desk {
 public:
     Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
-         std::function<void()> stop_transport);
+         std::function<void()> stop_transport, std::function<bool()> transport_ready);
     const std::vector<Conversation>& threads() const { return conversations; }
     Word current() const { return selected; }
     const std::string& auth() const { return account; }
@@ -178,11 +180,12 @@ public:
     bool can_steer() const;
     bool can_queue() const;
     bool can_send() const;
-    void finish_batch(bool drained, bool quitting);
+    void dispatch_queued();
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
     std::vector<Restored> take_restored();
+    bool flush_output(const std::function<bool(const Json&)>& send);
     std::vector<Json> take_output();
     Changes take_changes();
     bool can_copy_login() const;
@@ -197,6 +200,7 @@ private:
     std::string profile, work;
     std::function<std::string()> login_blocker;
     std::function<void()> stop_transport;
+    std::function<bool()> transport_ready;
     std::string account = "connecting", notice;
     struct PendingLogin {
         std::string id, url;
@@ -215,7 +219,6 @@ private:
 
     // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
-    bool input_drained = true;
     std::string turn_id;
     TurnActivity foreground;
     std::map<Word, Prompt> pending_answers;
@@ -224,6 +227,7 @@ private:
     std::map<std::string, std::string> unlinked_rejections;
 
     Conversation& current_thread() { return conversations[selected - 1]; }
+    bool ready_to_submit() const { return output.empty() && transport_ready(); }
     Result open(Conversation next);
     void request(const std::string& method, Json params, Word token = 0);
     void read_account();
@@ -248,7 +252,7 @@ private:
     void steer_reply(const Request& pending, const Json& frame);
     void turn_reply(const Request& pending, const Json& frame);
     void turn_event(const Json& frame);
-    void finish(Conversation& c, const Json& turn, bool automatic);
+    void finish(Conversation& c, const Json& turn, AutomaticTurn* wake);
     void child_event(const Json& frame);
     void agent_activity(Conversation& c, const Json& item, const std::string& root);
     void stop_observing(Conversation& c);

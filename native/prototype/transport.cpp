@@ -122,20 +122,24 @@ struct Transport::State {
         searched -= start;
     }
 
-    void flush() {
-        auto count = write(writer, outgoing.data() + written, outgoing.size() - written);
-        if (count < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    bool flush() {
+        ssize_t count;
+        do {
+            count = write(writer, outgoing.data() + written, outgoing.size() - written);
+        } while (count < 0 && errno == EINTR);
+        if (count < 0 && errno == EAGAIN) return false;
         if (count <= 0) {
             // Drain any final stdout reply before reporting the broken pipe.
             close(writer);
             writer = -1;
-            return;
+            return false;
         }
         written += count;
         if (written == outgoing.size()) {
             outgoing.clear();
             written = 0;
         }
+        return true;
     }
 };
 
@@ -203,12 +207,23 @@ void Transport::start(std::function<void(std::string)> on_line, std::function<vo
     s.writer = std::exchange(input.ends[1], -1);
 }
 
-void Transport::send(std::string line) {
+bool Transport::try_send(std::string line) {
     auto& s = *state;
-    if (s.writer < 0) return;
-    s.outgoing += line;
-    s.outgoing += '\n';
-    s.flush();
+    if (s.writer < 0 || pending_write()) return false;
+    line += '\n';
+    s.outgoing = std::move(line);
+    if (s.flush()) return true;
+    s.outgoing.clear();
+    return false;
+}
+
+bool Transport::ready_to_submit() const {
+    const auto& s = *state;
+    if (s.reader < 0 || s.writer < 0 || !s.incoming.empty() || pending_write()) return false;
+    // Input can arrive during SDL's wait. Check without consuming it or
+    // changing the meaning of the gesture on the displayed surface.
+    pollfd pipes[] = {{s.reader, POLLIN, 0}, {s.writer, POLLOUT, 0}};
+    return poll(pipes, 2, 0) == 1 && pipes[1].revents == POLLOUT;
 }
 
 bool Transport::pending_write() const { return !state->outgoing.empty(); }

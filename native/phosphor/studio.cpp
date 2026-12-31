@@ -285,8 +285,10 @@ void Studio::sync() {
     }
     const bool workChanged = state.work != seen.work || state.running != seen.running ||
                              state.starting != seen.starting || state.requests != seen.requests;
+    const bool libraryChangedSinceSync = libraryRevision != desk.library().revision;
     const bool libraryUpdate = workChanged || state.hold != seen.hold || state.offline != seen.offline ||
-                               libraryRevision != desk.library().revision || attaching != desk.resuming();
+                               libraryChangedSinceSync || attaching != desk.resuming();
+    if (libraryChangedSinceSync && !panel.library()) invalidate({0, 0, layout.width, layout.feed.y});
     libraryRevision = desk.library().revision;
     attaching = desk.resuming();
     if (state.work != seen.work) {
@@ -328,7 +330,9 @@ void Studio::sync() {
             if (c.prompts.empty()) dismiss();
             else show(Pane::Inbox);
         }
-        if (seen.offline && panel.kind != Pane::Exit && panel.kind != Pane::None) dismiss();
+        // A retired slot can still receive activity while another project attaches.
+        if (seen.offline && panel.kind != Pane::Exit && panel.kind != Pane::None && !(panel.library() && desk.resuming()))
+            dismiss();
         auto& view = chat();
         for (auto it = view.replies.begin(); it != view.replies.end();) {
             if (prompt(it->first) && !seen.offline) {
@@ -355,6 +359,7 @@ void Studio::sync() {
         auto& flow = post.body;
         const int previous = flow.count();
         const int oldHeader = post.textTop;
+        const int oldFoldRows = post.foldRows;
         int first = 0;
         const bool changed = fresh || replaced || entry.text.size() != flow.bytes.size();
         if (replaced && !post.selection.empty() &&
@@ -370,7 +375,7 @@ void Studio::sync() {
             first = flow.append(type, layout.textWidth(), std::string_view(entry.text).substr(flow.bytes.size()));
         }
         post.measure(entry);
-        if (fresh || previous != flow.count() || oldHeader != post.textTop || replaced || post.hidden()) {
+        if (fresh || previous != flow.count() || oldHeader != post.textTop || replaced || oldFoldRows != post.foldRows || post.hidden()) {
             geometry = true;
             reposition = std::min(reposition, index);
         } else {

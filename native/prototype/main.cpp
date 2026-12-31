@@ -48,7 +48,8 @@ void run() {
     check(window != nullptr);
     check(SDL_SetWindowMinimumSize(window.get(), 640, 480));
     cooldex::Transport server;
-    cooldex::Desk desk(server.profile(), server.work(), cooldex::Transport::login_blocker, [&] { server.stop(); });
+    cooldex::Desk desk(server.profile(), server.work(), cooldex::Transport::login_blocker,
+                       [&] { server.stop(); }, [&] { return server.ready_to_submit(); });
     Studio studio(desk);
     Frame frame(window.get());
     frame.resize(studio);
@@ -61,27 +62,25 @@ void run() {
         }
     }, [&] { desk.disconnect("Connection lost. Check the installed codex and reopen Cooldex."); });
 
-    SDL_Event event{};
-    bool have_event = false;
+    const auto send = [&](const cooldex::Json& message) { return server.try_send(message.dump()); };
     while (!studio.done()) {
-        // Read the server again after waiting for input. An idle-looking
-        // composer must not start a turn across an undrained wake notification.
-        const bool drained = server.pump();
-        desk.finish_batch(drained, studio.quitting() || (have_event &&
-            (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)));
+        if (server.pump() && !studio.quitting()) desk.dispatch_queued();
         studio.sync();
-        if (have_event) {
-            int left = 64;
-            do {
-                if (event.type == SDL_EVENT_WINDOW_RESIZED) frame.resize(studio);
-                else studio.event(event);
-            } while (!studio.done() && --left && SDL_PollEvent(&event));
-        }
-        if (studio.done()) break;
-        for (const auto& msg : desk.take_output()) server.send(msg.dump());
+        const bool sent = desk.flush_output(send);
         studio.tick(SDL_GetTicks());
         frame.present(studio);
-        have_event = SDL_WaitEventTimeout(&event, server.pending_write() ? 1 : studio.wait(SDL_GetTicks()));
+
+        // A captured key belongs to this presentation, not the editor, turn
+        // or dialog that the next round of notifications might put in its place.
+        SDL_Event event;
+        if (!SDL_WaitEventTimeout(&event, !sent || server.pending_write() ? 1 : studio.wait(SDL_GetTicks()))) continue;
+        int left = 64;
+        do {
+            if (event.type == SDL_EVENT_WINDOW_RESIZED) frame.resize(studio);
+            else studio.event(event);
+            if (studio.done()) break;
+            desk.flush_output(send);
+        } while (--left && SDL_PollEvent(&event));
     }
     check(SDL_StopTextInput(window.get()));
 }

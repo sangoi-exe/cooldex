@@ -17,7 +17,8 @@ void expect(bool ok, const char* message) {
 struct Window {
     static constexpr int width = 1180, height = 788;
     const std::string folder = std::filesystem::canonical(std::filesystem::current_path()).string();
-    cooldex::Desk desk{"/private/profile", "/neutral", [] { return ""; }, [] {}};
+    bool ready = true;
+    cooldex::Desk desk{"/private/profile", "/neutral", [] { return ""; }, [] {}, [this] { return ready; }};
     Studio studio{desk};
 
     explicit Window(bool picker = false) {
@@ -163,6 +164,11 @@ void approval_clicks() {
     w.last_option(1);
     w.last_option(2);
     expect(w.desk.take_output().empty(), "opening the review granted an exception");
+    w.ready = false;
+    w.last_option(1);
+    expect(w.desk.take_output().empty() && w.desk.threads()[1].prompts.size() == 2,
+           "an unseen service update must not commit a decision or drop the question");
+    w.ready = true;
     w.last_option(1);
     expect(w.desk.take_output() == std::vector<Json>{{{"id", 32}, {"result", {{"decision", "accept"}}}}},
            "a fresh decision must approve exactly once");
@@ -244,6 +250,27 @@ struct Image {
     }
 };
 
+Json pending_history(Window& w) {
+    w.key(SDLK_F2);
+    w.reply({{"layers", Json::array()}});
+    Json saved{{"id", "saved"}, {"name", "Saved session"}, {"cwd", w.folder}, {"updatedAt", 123},
+               {"source", "vscode"}, {"originator", "cooldex"}, {"parentThreadId", nullptr},
+               {"status", {{"type", "notLoaded"}}}, {"canAcceptDirectInput", nullptr}, {"ephemeral", false}};
+    w.reply({{"data", Json::array({saved})}, {"nextCursor", nullptr}});
+    w.studio.sync();
+    w.type("Saved session");
+    w.key(SDLK_RETURN);
+    saved["status"]["type"] = "idle";
+    saved["canAcceptDirectInput"] = true;
+    auto result = w.project_result(saved);
+    result["initialTurnsPage"] = {{"data", Json::array()}, {"nextCursor", "more"}};
+    w.reply(result);
+    w.studio.sync();
+    auto pages = w.desk.take_output();
+    expect(w.desk.resuming() && pages.size() == 1 && pages.front().at("method") == "thread/turns/list", "pending history page");
+    return {{"id", pages.front().at("id")}, {"result", {{"data", Json::array()}, {"nextCursor", nullptr}}}};
+}
+
 void resume_exit() {
     for (bool settleInExit : {false, true}) {
         Window w;
@@ -253,23 +280,7 @@ void resume_exit() {
         w.key(SDLK_F8);
         w.type("old answer");
         w.key(SDLK_ESCAPE);
-        w.key(SDLK_F2);
-        w.reply({{"layers", Json::array()}});
-        Json saved{{"id", "saved"}, {"name", "Saved session"}, {"cwd", w.folder}, {"updatedAt", 123},
-                   {"source", "vscode"}, {"originator", "cooldex"}, {"parentThreadId", nullptr},
-                   {"status", {{"type", "notLoaded"}}}, {"canAcceptDirectInput", nullptr}, {"ephemeral", false}};
-        w.reply({{"data", Json::array({saved})}, {"nextCursor", nullptr}});
-        w.studio.sync();
-        w.type("Saved session");
-        w.key(SDLK_RETURN);
-        saved["status"]["type"] = "idle";
-        saved["canAcceptDirectInput"] = true;
-        auto result = w.project_result(saved);
-        result["initialTurnsPage"] = {{"data", Json::array()}, {"nextCursor", "more"}};
-        w.reply(result);
-        w.studio.sync();
-        auto pages = w.desk.take_output();
-        expect(w.desk.resuming() && pages.size() == 1 && pages.front().at("method") == "thread/turns/list", "pending history page");
+        const auto page = pending_history(w);
         const int pickerY = w.studio.caretArea().y;
         w.key(SDLK_Q, SDL_KMOD_CTRL);
         w.key(SDLK_RETURN); // Stay
@@ -287,7 +298,7 @@ void resume_exit() {
             w.key(SDLK_RETURN);
             expect(w.studio.caretArea().y == pickerY && w.desk.take_output().empty(), "Escape exposed old session actions");
         }
-        w.desk.receive({{"id", pages.front().at("id")}, {"result", {{"data", Json::array()}, {"nextCursor", nullptr}}}});
+        w.desk.receive(page);
         w.studio.sync();
         if (settleInExit) {
             expect(w.studio.quitting(), "attachment canceled exit");
@@ -299,6 +310,44 @@ void resume_exit() {
         w.key(SDLK_RETURN);
         expect(w.desk.current() == 2 && w.desk.threads()[1].entries.back().text == "old answer", "reply must remain with its original project");
     }
+}
+
+void resume_quarantined() {
+    Window w;
+    w.project_turn({.subagents = true});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.type("in transit");
+    w.key(SDLK_RETURN);
+    auto start = w.desk.take_output();
+    expect(start.size() == 1 && start.front().at("method") == "turn/start", "pending submission");
+    w.type("first");
+    w.key(SDLK_TAB);
+    w.type("saved for later");
+    const int savedCaret = w.studio.caretArea().x;
+    w.key(SDLK_TAB);
+    expect(w.desk.threads()[1].queued.size() == 2, "two unsent edits");
+    w.receive("turn/started", {{"turn", {{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
+    w.desk.receive({{"id", start.front().at("id")}, {"error", {{"code", -32603}}}});
+    w.studio.sync();
+    const auto& old = w.desk.threads()[1];
+    expect(old.offline && old.automatic && old.queued.empty() && w.desk.auth() == "ready", "slot-only quarantine");
+    const auto page = pending_history(w);
+    const int pickerY = w.studio.caretArea().y;
+    w.receive("turn/completed", {{"turn", {{"id", "wake"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.key(SDLK_F7);
+    expect(!old.automatic && w.desk.resuming() && w.studio.caretArea().y == pickerY, "old wake exposed drafts during attachment");
+    w.desk.receive(page);
+    w.studio.sync();
+    expect(w.desk.current() == 3 && !w.desk.resuming(), "new slot attached");
+    w.key(SDLK_2, SDL_KMOD_CTRL);
+    w.key(SDLK_F7);
+    w.last_option(1);
+    w.key(SDLK_DOWN);
+    w.key(SDLK_RETURN);
+    expect(w.desk.current() == 2 && w.studio.caretArea().x == savedCaret && w.desk.take_output().empty(),
+           "second edit must be recoverable in the retired slot");
 }
 
 void parked_refusal() {
@@ -345,6 +394,25 @@ void session_status() {
     w.studio.sync();
     ended.full(w.studio);
     expect(!(running == ended) && w.desk.take_output().empty(), "session status must update without another list request");
+}
+
+void late_session_title() {
+    Window w;
+    w.project_turn();
+    w.key(SDLK_F2);
+    w.key(SDLK_ESCAPE);
+    w.reply({{"layers", Json::array()}});
+    w.studio.sync();
+    Image partial, full;
+    partial.draw(w.studio);
+    Json warm{{"id", "thread"}, {"name", "Updated project title"}, {"cwd", w.folder}, {"updatedAt", 123},
+              {"source", "vscode"}, {"originator", "cooldex"}, {"parentThreadId", nullptr},
+              {"status", {{"type", "idle"}}}, {"canAcceptDirectInput", true}, {"ephemeral", false}};
+    w.reply({{"data", Json::array({warm})}, {"nextCursor", nullptr}});
+    w.studio.sync();
+    partial.draw(w.studio);
+    full.full(w.studio);
+    expect(w.desk.threads()[1].title == "Updated project title" && partial == full, "late list reply left a stale header");
 }
 
 void copy_hover() {
@@ -405,6 +473,41 @@ void folded_output() {
     expect(selected > 0 && !(result == expanded), "search must highlight a match in hidden output");
     const auto& entry = w.desk.threads()[1].entries.back();
     expect(entry.text.substr(entry.output_start) == output, "folding or searching modified source bytes");
+}
+
+void disappearing_fold() {
+    Layout layout{};
+    layout.width = Window::width;
+    layout.inset = 20;
+    const std::string output = "1\n2\n3\n4\n5\n" + std::string(layout.textWidth() / Typeset{}.cell, 'x') + "\r";
+    auto feed = [](Window& w, const std::string& bytes) {
+        w.project_turn();
+        Json command{{"type", "commandExecution"}, {"id", "cmd"}, {"cwd", w.folder}, {"command", "ls"}, {"status", "inProgress"}};
+        w.receive("item/started", {{"item", command}});
+        w.receive("item/commandExecution/outputDelta", {{"itemId", "cmd"}, {"delta", bytes}});
+        w.receive("item/agentMessage/delta", {{"itemId", "msg"}, {"delta", "Following post"}});
+        w.studio.sync();
+    };
+    Window whole;
+    feed(whole, output + "\n");
+    Image fresh;
+    fresh.full(whole.studio);
+    Image folded;
+    for (bool expanded : {false, true}) {
+        Window split;
+        feed(split, output);
+        if (expanded) {
+            split.click(32, 141);
+            split.click(1, 1);
+        } else folded.full(split.studio);
+        Image partial;
+        partial.draw(split.studio);
+        if (expanded) expect(!(partial == folded), "sixth row and lone CR must produce a disclosure");
+        split.receive("item/commandExecution/outputDelta", {{"itemId", "cmd"}, {"delta", "\n"}});
+        split.studio.sync();
+        partial.draw(split.studio);
+        expect(partial == fresh, expanded ? "stale expanded disclosure after LF" : "stale fold or following post after LF");
+    }
 }
 
 void parked_search() {
@@ -478,13 +581,13 @@ void joined_wake() {
     Window w;
     w.project_turn({.subagents = true});
     w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
-    w.desk.finish_batch(false, false);
+    w.ready = false;
     w.studio.sync();
     w.type("in transit");
     w.key(SDLK_RETURN);
     w.click(1110, 721);
     expect(w.desk.take_output().empty(), "neither Enter nor Send may bypass buffered server input");
-    w.desk.finish_batch(true, false);
+    w.ready = true;
     w.key(SDLK_RETURN);
     auto calls = w.desk.take_output();
     expect(calls.size() == 1 && calls[0].at("method") == "turn/start" &&
@@ -620,7 +723,8 @@ int main() {
     }
     int failures = 0;
     for (auto test : {project_clicks, project_keys, delayed_defaults, approval_clicks, held_send, steer_and_queue,
-                      resume_exit, parked_refusal, session_status, copy_hover, folded_output, parked_search,
+                      resume_exit, resume_quarantined, parked_refusal, session_status, late_session_title, copy_hover,
+                      folded_output, disappearing_fold, parked_search,
                       parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();

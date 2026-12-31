@@ -18,9 +18,10 @@ bool authorization_url(std::string_view url) {
 } // namespace
 
 Desk::Desk(std::string profile, std::string work, std::function<std::string()> login_blocker,
-           std::function<void()> stop_transport)
+           std::function<void()> stop_transport, std::function<bool()> transport_ready)
     : profile(std::move(profile)), work(std::move(work)),
-      login_blocker(std::move(login_blocker)), stop_transport(std::move(stop_transport)) {
+      login_blocker(std::move(login_blocker)), stop_transport(std::move(stop_transport)),
+      transport_ready(std::move(transport_ready)) {
     request("initialize", {
         {"clientInfo", {{"name", "cooldex"}, {"title", "Cooldex"}, {"version", "0.1.0"}}},
         {"capabilities", {{"experimentalApi", true}}}
@@ -30,6 +31,14 @@ Desk::Desk(std::string profile, std::string work, std::function<std::string()> l
 void Desk::request(const std::string& method, Json params, Word token) {
     requests.emplace(++request_id, Request{method, token, selected});
     output.push_back({{"id", request_id}, {"method", method}, {"params", std::move(params)}});
+}
+
+bool Desk::flush_output(const std::function<bool(const Json&)>& send) {
+    // An untouched request must still be here if the writer reports loss.
+    auto next = output.begin();
+    while (next != output.end() && send(*next)) ++next;
+    output.erase(output.begin(), next);
+    return output.empty();
 }
 
 std::vector<Json> Desk::take_output() { return std::exchange(output, {}); }
