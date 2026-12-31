@@ -56,7 +56,7 @@ std::vector<Button> Studio::windowControls() const {
 void Studio::activate(Control control) {
     auto& view = chat();
     const auto& c = session();
-    focus = {};
+    clearFocus();
     switch (control.action) {
     case Action::Minus: return changeZoom(zoom - 10);
     case Action::Plus: return changeZoom(zoom + 10);

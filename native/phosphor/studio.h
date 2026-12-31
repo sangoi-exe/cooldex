@@ -10,7 +10,6 @@
 #include <array>
 #include <compare>
 #include <deque>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,7 +53,6 @@ struct View : Editor {
     int scroll = 0, wrappedWidth = 0, wrappedZoom = 0;
     std::optional<Bookmark> bookmark;
     std::vector<std::string> saved;
-    std::map<Word, std::string> replies;
 
     HistoryPoint end() const;
     void select(HistoryPoint anchor, HistoryPoint cursor);
@@ -217,12 +215,15 @@ private:
     void flash(std::string message);
     void changeZoom(int percent);
     void scroll(int to);
-    void editChanged();
+    int inputContext() const;
+    void editChanged(bool textChanged = false);
     void insert(std::string_view value);
     bool copy(std::string_view text);
     void key(SDL_Keycode key, SDL_Keymod mod);
     int draftByteAt(int x, int y) const;
     HistoryPoint historyAt(int x, int y) const;
+    void clearFocus();
+    void checkFocus();
     void cancelPointer();
     void pointer(int x, int y, SDL_EventType event, bool extend, int clicks = 0);
     std::vector<Button> windowControls() const;
@@ -232,6 +233,7 @@ private:
     Editor& editor();
     int editWidth() const;
     void cycle(bool reverse);
+    void enterWorkspace();
     void show(Pane pane, Word key = 0);
     void back();
     void dismiss();

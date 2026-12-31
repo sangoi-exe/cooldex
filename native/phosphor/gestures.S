@@ -48,8 +48,10 @@ function ph_text_target
     mov edx, G_FIELD
     test edi, G_MODAL
     cmovnz ecx, edx
-    and edi, ecx
-    mov eax, edi
+    xor eax, eax
+    test edi, G_LOCKED_BROWSER
+    cmovz eax, ecx
+    and eax, edi
     ret
 finish ph_text_target
 
@@ -111,13 +113,8 @@ function ph_key
     jz .Lheld
     on 'q', KEY_QUIT
 .Lheld:
-    test esi, G_COMPOSING
+    test esi, G_COMPOSING | G_LOCKED_BROWSER
     jnz .Lignore
-    test esi, G_RESUMING
-    jz .Lglobal
-    test esi, G_LIBRARY
-    jnz .Lignore
-.Lglobal:
     cmp edi, KEY_TAB
     jne .Lescape
     when G_SHIFT, KEY_PREVIOUS

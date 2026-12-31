@@ -149,17 +149,19 @@ void Desk::restore(Word slot, size_t index, Effect effect) {
     auto& entry = c.entries.at(index);
     if (effect.kind != Q_RESTORE || effect.thread != slot || effect.attempt != entry.attempt || effect.id != entry.occurrence)
         throw std::logic_error("Refused input did not return to its source");
+    entry.status = "Returned";
+    c.touch(index);
     if (effect.source == Q_ANSWER) {
         auto answer = pending_answers.extract(entry.attempt);
         if (answer.empty()) throw std::logic_error("Missing rejected answer");
-        answer.mapped().draft = entry.text;
-        answer.mapped().key = ++sequence;
-        c.prompts.push_back(std::move(answer.mapped()));
-    } else {
-        restored.push_back({slot, effect.source, entry.text});
+        if (!c.offline) {
+            answer.mapped().draft = entry.text;
+            answer.mapped().key = ++sequence;
+            c.prompts.push_back(std::move(answer.mapped()));
+            return;
+        }
     }
-    entry.status = "Returned";
-    c.touch(index);
+    restored.push_back({slot, effect.source, entry.text});
 }
 
 void Desk::replay_early() {
@@ -354,8 +356,7 @@ void Desk::turn_event(const Json& frame) {
         }
         entry.status.clear();
         activity.streaming.erase(item_id);
-        if (!wake && item.contains("questions") && item.at("questions").is_array() && !item.at("questions").empty())
-            async_questions(item);
+        if (item.contains("questions")) async_questions(c, item);
     } else if (inserted || delta) {
         entry.text += text;
         activity.streaming.insert(item_id);
@@ -403,7 +404,7 @@ void Desk::finish(Conversation& c, const Json& turn, AutomaticTurn* wake) {
         return entry.status.empty() && !entry.text.empty();
     }))
         c.add({"system", "The server ended the turn without a complete text response.", ""});
-    abandon_requests();
+    abandon_requests(selected);
     notice.clear();
     turn_id.clear();
     foreground = {};

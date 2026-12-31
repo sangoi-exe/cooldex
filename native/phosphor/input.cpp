@@ -31,15 +31,16 @@ int logicalKey(SDL_Keycode code) {
 }
 
 int flag(bool present, int bit) { return present ? bit : 0; }
-
-int context(const Panel& panel, bool open) {
-    return flag(panel.kind != Pane::None, G_MODAL) | flag(panel.library(), G_LIBRARY) |
-        flag(panel.field, G_FIELD) | flag(panel.settings, G_SETTINGS) | flag(open, G_WORKSPACE);
-}
 } // namespace
 
+int Studio::inputContext() const {
+    return flag(panel.kind != Pane::None, G_MODAL) | flag(panel.library(), G_LIBRARY) |
+        flag(panel.field, G_FIELD) | flag(panel.settings, G_SETTINGS) | flag(workspaceOpen, G_WORKSPACE) |
+        flag(panel.library() && desk.resuming(), G_LOCKED_BROWSER);
+}
+
 Rect Studio::caretArea() const {
-    const bool inside = ph_panel_caret(context(panel, workspaceOpen));
+    const bool inside = ph_panel_caret(inputContext());
     const auto& field = inside ? panel.input : layout.input;
     const Editor& editor = inside ? static_cast<const Editor&>(panel) : static_cast<const Editor&>(chat());
     const int cursor = editor.editing.cursor;
@@ -57,8 +58,12 @@ int Studio::editWidth() const {
     return (panel.kind != Pane::None ? panel.input.w : layout.input.w) - type.cell;
 }
 
-void Studio::editChanged() {
+void Studio::editChanged(bool textChanged) {
     focus = {};
+    if (textChanged) {
+        pressed = clickOrigin = {};
+        if (panel.kind == Pane::Reply) desk.edit_reply(panel.key, panel.draft.bytes);
+    }
     if (panel.kind == Pane::None) {
         chat().select({}, {});
         writing = true;
@@ -85,7 +90,7 @@ void Studio::insert(std::string_view value) {
     if (panel.library() && clean.find('\n') != clean.npos)
         return flash("Use one line to filter the list.");
     editor().replace(type, editWidth(), clean);
-    editChanged();
+    editChanged(true);
 }
 
 bool Studio::copy(std::string_view value) {
@@ -117,9 +122,9 @@ void Studio::key(SDL_Keycode code, SDL_Keymod mod) {
     auto& field = editor();
     auto& edit = field.editing;
     auto& draft = field.draft;
-    const int facts = context(panel, workspaceOpen) |
+    const int facts = inputContext() |
         flag(mod & SDL_KMOD_CTRL, G_CTRL) | flag(shift, G_SHIFT) |
-        flag(!composition.empty(), G_COMPOSING) | flag(desk.resuming(), G_RESUMING) |
+        flag(!composition.empty(), G_COMPOSING) |
         flag(panel.projectOption(panel.focus), G_OPTION) | flag(panel.focus >= 0, G_CHOSEN) |
         flag(!panel.actions.empty(), G_ACTIONS) | flag(focus.action != Action::None, G_FOCUS) |
         flag(writing, G_WRITING) | flag(!chat().draft.bytes.empty(), G_DRAFT) | flag(!edit.empty(), G_SELECTION) |
@@ -135,9 +140,7 @@ void Studio::key(SDL_Keycode code, SDL_Keymod mod) {
     case ACT_BACK: return back();
     case ACT_CANCEL: return activate({Action::Cancel});
     case ACT_STOP: return activate({Action::Stop, 0, keys.stop});
-    case KEY_UNFOCUS:
-        focus = {};
-        return refresh();
+    case KEY_UNFOCUS: return clearFocus();
     case ACT_SETTINGS: return settings();
     case KEY_NEW_PROJECT: return newProject();
     case KEY_DISMISS_NEW:
@@ -200,7 +203,7 @@ void Studio::key(SDL_Keycode code, SDL_Keymod mod) {
         return;
     }
     case KEY_UNDO:
-        if (field.undo(type, editWidth(), shift)) editChanged();
+        if (field.undo(type, editWidth(), shift)) editChanged(true);
         return;
     case KEY_ERASE: return insert("");
     case KEY_BACK: case KEY_DELETE:
@@ -245,9 +248,20 @@ HistoryPoint Studio::historyAt(int x, int y) const {
     return thread.end();
 }
 
+void Studio::clearFocus() {
+    if (focus.action == Action::None) return;
+    focus = {};
+    refresh();
+}
+
+void Studio::checkFocus() {
+    if (focus.action == Action::None) return;
+    const auto buttons = windowControls();
+    if (std::ranges::find(buttons, focus, &Button::control) == buttons.end()) clearFocus();
+}
+
 void Studio::cancelPointer() {
     hot = pressed = clickOrigin = {};
-    pointerY = -1;
     drag = Drag::None;
 }
 
@@ -274,8 +288,8 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks)
     PointerGesture gesture{hot, pressed, clickOrigin, static_cast<int>(drag), thumbGrab,
         layout.feed.y, layout.feed.h, bar.x, bar.y, bar.h, maxScroll(),
         hit(layout.feed), hit(layout.composer), hit(panel.input), extend, 0};
-    const int effect = ph_pointer(&gesture, kind, clicks, x, y, context(panel, workspaceOpen));
-    if (kind == POINT_PRESS) focus = {};
+    const int effect = ph_pointer(&gesture, kind, clicks, x, y, inputContext());
+    if (kind == POINT_PRESS) clearFocus();
     pressed = gesture.pressed;
     clickOrigin = gesture.origin;
     drag = static_cast<Drag>(gesture.drag);
@@ -314,7 +328,7 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks)
 }
 
 void Studio::event(const SDL_Event& event) {
-    const bool editing = ph_text_target(context(panel, workspaceOpen));
+    const bool editing = ph_text_target(inputContext());
     switch (event.type) {
     case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
         if (panel.kind != Pane::Exit) show(Pane::Exit);
@@ -332,7 +346,7 @@ void Studio::event(const SDL_Event& event) {
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
         float amount = event.wheel.y * (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f);
-        const int facts = context(panel, workspaceOpen) | flag(SDL_GetModState() & SDL_KMOD_CTRL, G_CTRL);
+        const int facts = inputContext() | flag(SDL_GetModState() & SDL_KMOD_CTRL, G_CTRL);
         switch (ph_wheel(facts, panel.rows, event.wheel.mouse_y, panel.input.y + panel.input.h, amount)) {
         case WHEEL_LIST: {
             int step = static_cast<int>(std::round(amount * 3));
@@ -369,6 +383,7 @@ void Studio::event(const SDL_Event& event) {
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         cancelPointer();
+        pointerY = -1;
         composition.clear();
         refresh();
         break;

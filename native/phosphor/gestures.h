@@ -26,7 +26,7 @@
 #define G_CTRL          (1 << 0)
 #define G_SHIFT         (1 << 1)
 #define G_COMPOSING     (1 << 2)
-#define G_RESUMING      (1 << 3)
+#define G_LOCKED_BROWSER (1 << 3)
 #define G_MODAL         (1 << 4)
 #define G_LIBRARY       (1 << 5)
 #define G_FIELD         (1 << 6)

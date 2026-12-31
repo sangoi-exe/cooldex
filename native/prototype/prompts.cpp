@@ -1,6 +1,7 @@
 #include "desk.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace cooldex {
 namespace {
@@ -191,19 +192,29 @@ void Desk::recover_answers(Word slot, const Json& answers) {
             restored.push_back({slot, Q_ANSWER, answer.get<std::string>()});
 }
 
-void Desk::abandon_requests(const Json* rpc_id) {
-    // Only the foreground turn owns server callbacks. A group is sent as one
-    // reply, so answers to earlier questions are still drafts until the last.
-    std::erase_if(current_thread().prompts, [&](const Prompt& pending) {
-        if (pending.kind == PromptKind::Async || (rpc_id && pending.rpc_id != *rpc_id)) return false;
-        recover_answers(selected, pending.answers);
+void Desk::edit_reply(Word key, const std::string& draft) {
+    auto& prompts = current_thread().prompts;
+    auto it = std::ranges::find(prompts, key, &Prompt::key);
+    if (it == prompts.end() || !it->free_text) throw std::logic_error("Missing question editor");
+    it->draft = draft;
+}
+
+void Desk::abandon_requests(Word slot, const Json* rpc_id) {
+    // Async questions outlive a turn, but not a retired sender. A group
+    // keeps the answers to its earlier questions until the final submission.
+    auto& c = conversations.at(slot - 1);
+    std::erase_if(c.prompts, [&](const Prompt& pending) {
+        if (pending.kind == PromptKind::Async && !c.offline) return false;
+        if (rpc_id && pending.rpc_id != *rpc_id) return false;
+        recover_answers(slot, pending.answers);
+        if (!pending.draft.empty()) restored.push_back({slot, Q_ANSWER, pending.draft});
         return true;
     });
 }
 
-void Desk::async_questions(const Json& item) {
+void Desk::async_questions(Conversation& owner, const Json& item) {
     const auto& questions = field(item, "questions");
-    if (current_thread().project.empty() || !concrete(field(item, "id")) || !questions.is_array())
+    if (owner.offline || owner.project.empty() || !concrete(field(item, "id")) || !questions.is_array())
         return;
     for (size_t i = 0; i < questions.size(); ++i) {
         const auto& question = questions[i];
@@ -219,7 +230,7 @@ void Desk::async_questions(const Json& item) {
         p.free_text = true;
         for (const auto& option : options)
             p.choices.push_back({option, option});
-        current_thread().prompts.push_back(std::move(p));
+        owner.prompts.push_back(std::move(p));
     }
 }
 

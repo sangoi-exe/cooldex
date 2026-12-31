@@ -251,6 +251,13 @@ start phosphor_panel_change
     mov eax, CHOICE_DISMISS
     ret
 .Lsync_inbox:
+    cmp edi, PANE_DRAFTS
+    jne .Lsync_requests
+    test r9d, r9d
+    js .Lsync_done
+    mov eax, CHOICE_DRAFTS
+    ret
+.Lsync_requests:
     cmp edi, PANE_INBOX
     jne .Lsync_done
     test r9d, r9d

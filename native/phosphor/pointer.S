@@ -65,6 +65,12 @@ function ph_history_row
 finish ph_history_row
 
 function ph_wheel
+    xor eax, eax
+    test edi, G_LOCKED_BROWSER
+    jnz .LwheelDone
+    xorps xmm2, xmm2
+    ucomiss xmm1, xmm2
+    je .LwheelDone
     test edi, G_MODAL
     jz .Lwindow
     mov eax, WHEEL_PANEL
@@ -127,6 +133,8 @@ finish ph_first_row
     ret
 .endm
 function ph_pointer
+    test r9d, G_LOCKED_BROWSER
+    jnz .Lidle
     cmp esi, POINT_RELEASE
     je .Lrelease
     cmp esi, POINT_PRESS

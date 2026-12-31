@@ -1,118 +1,11 @@
-#include "studio.h"
-
-#include <cstdio>
-#include <cstring>
-#include <filesystem>
-#include <stdexcept>
+#include "studio_fixture.h"
 
 namespace {
 using namespace phosphor;
-using cooldex::Json;
-
-void expect(bool ok, const char* message) {
-    if (!ok) throw std::runtime_error(message);
-}
-
-// Feed the real window controller without a display, clipboard or server process.
-struct Window {
-    static constexpr int width = 1180, height = 788;
-    const std::string folder = std::filesystem::canonical(std::filesystem::current_path()).string();
-    bool ready = true;
-    cooldex::Desk desk{"/private/profile", "/neutral", [] { return ""; }, [] {}, [this] { return ready; }};
-    Studio studio{desk};
-
-    explicit Window(bool picker = false) {
-        studio.resize(width, height);
-        reply({{"codexHome", "/private/profile"}});
-        reply({{"account", {{"type", "chatgpt"}}}});
-        studio.sync();
-        reply({{"layers", Json::array()}});
-        reply({{"data", Json::array()}, {"nextCursor", nullptr}});
-        studio.sync();
-        if (!picker) key(SDLK_ESCAPE);
-    }
-
-    void reply(Json result) {
-        auto calls = desk.take_output();
-        desk.receive({{"id", calls.at(calls.size() - 1).at("id")}, {"result", std::move(result)}});
-    }
-
-    void key(SDL_Keycode code, SDL_Keymod mod = SDL_KMOD_NONE) {
-        SDL_Event event{};
-        event.key.type = SDL_EVENT_KEY_DOWN;
-        event.key.key = code;
-        event.key.mod = mod;
-        studio.event(event);
-    }
-
-    void type(const char* value) {
-        SDL_Event event{};
-        event.text.type = SDL_EVENT_TEXT_INPUT;
-        event.text.text = value;
-        studio.event(event);
-    }
-
-    void button(SDL_EventType action, int x, int y, int clicks) {
-        SDL_Event event{};
-        event.button.type = action;
-        event.button.button = SDL_BUTTON_LEFT;
-        event.button.clicks = clicks;
-        event.button.x = x;
-        event.button.y = y;
-        studio.event(event);
-    }
-
-    void last_option(int clicks) {
-        button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 615, clicks);
-        button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 615, clicks);
-    }
-
-    void library_row(int row, int clicks = 1) {
-        auto field = studio.caretArea();
-        int y = field.y + field.h + 27 + row * 32;
-        button(SDL_EVENT_MOUSE_BUTTON_DOWN, 200, y, clicks);
-        button(SDL_EVENT_MOUSE_BUTTON_UP, 200, y, clicks);
-    }
-
-    void click(int x, int y) {
-        button(SDL_EVENT_MOUSE_BUTTON_DOWN, x, y, 1);
-        button(SDL_EVENT_MOUSE_BUTTON_UP, x, y, 1);
-    }
-
-    Json project_result(Json thread) const {
-        Json roots = Json::array({folder});
-        thread["environments"] = Json::array({{{"environmentId", "local"}, {"cwd", folder}, {"runtimeWorkspaceRoots", roots}}});
-        return {{"cwd", folder}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"}, {"runtimeWorkspaceRoots", roots},
-                {"thread", std::move(thread)},
-                {"sandbox", {{"type", "workspaceWrite"}, {"writableRoots", Json::array()}, {"networkAccess", false},
-                             {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}};
-    }
-
-    void project_turn(cooldex::ProjectTools tools = {}) {
-        expect(desk.open_project(folder, tools).accepted, "open project");
-        studio.sync();
-        type("inspect");
-        key(SDLK_RETURN);
-        reply(project_result({{"id", "thread"}, {"ephemeral", false}, {"canAcceptDirectInput", true}, {"cwd", folder}}));
-        reply({{"turn", {{"id", "turn"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
-        studio.sync();
-    }
-
-    void receive(const char* method, Json params) {
-        params["threadId"] = "thread";
-        params["turnId"] = "turn";
-        desk.receive({{"method", method}, {"params", std::move(params)}});
-    }
-
-    void project_question() {
-        project_turn();
-        receive("item/completed", {{"item", {{"type", "agentMessage"}, {"id", "ask"}, {"text", "Choose"},
-                                            {"questions", Json::array({{{"title", "Where?"}}})}}}});
-    }
-};
+using namespace phosphor::test;
 
 void project_clicks() {
-    Window w(true);
+    Window w(Launch::Sessions);
     w.library_row(1);
     w.library_row(0, 2);
     expect(w.desk.threads().size() == 1, "double-click admitted the project");
@@ -190,6 +83,40 @@ void delayed_defaults() {
     expect(w.desk.current() == 2 && w.desk.threads()[1].project_tools.web, "private default not applied after loading");
 }
 
+void exit_during_account_check() {
+    Window w(Launch::Checking);
+    w.key(SDLK_Q, SDL_KMOD_CTRL);
+    w.reply({{"account", {{"type", "chatgpt"}}}});
+    w.studio.sync();
+    expect(w.studio.quitting() && w.desk.take_output().empty(), "account verification replaced Exit");
+    w.key(SDLK_RETURN);
+    w.studio.sync();
+    auto config = w.desk.take_output();
+    expect(!w.studio.quitting() && config.size() == 1 && config[0].at("method") == "config/read", "Stay skipped private settings");
+    Json layer{{"name", {{"type", "user"}, {"file", "/private/profile/config.toml"}, {"profile", nullptr}}},
+               {"config", {{"web_search", "live"}}}};
+    w.desk.receive({{"id", config[0].at("id")}, {"result", {{"layers", Json::array({layer})}}}});
+    w.reply({{"data", Json::array()}, {"nextCursor", nullptr}});
+    w.studio.sync();
+    w.library_row(1);
+    w.library_row(0);
+    expect(w.desk.threads().at(1).project_tools.web && w.desk.take_output().empty(), "first project ignored the private default");
+}
+
+void unavailable_folder() {
+    const auto profile = (std::filesystem::current_path() / "profile").string();
+    Window w(Launch::Sessions, profile), blank(Launch::Sessions, profile);
+    w.type("other");
+    for (auto* window : {&w, &blank}) window->key(SDLK_O, SDL_KMOD_CTRL);
+    Image opened, control, browsed;
+    opened.full(w.studio);
+    control.full(blank.studio);
+    expect(opened == control, "the session filter hid the filesystem root after a failed browse");
+    w.library_row(0);
+    browsed.full(w.studio);
+    expect(!(opened == browsed) && w.desk.current() == 1 && w.desk.take_output().empty(), "filesystem root is not selectable");
+}
+
 void held_send() {
     Window w;
     w.type("first");
@@ -207,6 +134,56 @@ void held_send() {
     w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 1080, 734, 1);
     w.button(SDL_EVENT_MOUSE_BUTTON_UP, 1080, 734, 1);
     expect(w.desk.threads()[1].entries.at(0).text == "second", "fresh send must retain the second draft");
+}
+
+void returned_during_press() {
+    for (Action action : {Action::Submit, Action::Steer, Action::Queue}) {
+        Window w;
+        w.project_turn();
+        w.type("returned");
+        w.key(SDLK_RETURN);
+        auto sent = w.desk.take_output().at(0);
+        if (action == Action::Submit) {
+            w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+            w.studio.sync();
+        }
+        const auto& queue = w.desk.threads()[1].queued;
+        int x = action == Action::Steer ? 1024 : 1110;
+        w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, x, 721, 1);
+        w.refuse(sent);
+        w.studio.sync();
+        w.button(SDL_EVENT_MOUSE_BUTTON_UP, x, 721, 1);
+        w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, x, 721, 2);
+        w.button(SDL_EVENT_MOUSE_BUTTON_UP, x, 721, 2);
+        expect(w.desk.take_output().empty() && queue.empty(), "held activation took a returned draft");
+        w.click(x, 721);
+        auto calls = w.desk.take_output();
+        if (action == Action::Queue) {
+            expect(calls.empty() && queue.size() == 1 && queue.begin()->second == "returned", "fresh click must queue once");
+        } else {
+            expect(calls.size() == 1 && calls[0].at("method") == (action == Action::Steer ? "turn/steer" : "turn/start") &&
+                   calls[0].at("params").at("input").at(0).at("text") == "returned", "fresh click must submit once");
+        }
+    }
+}
+
+void answer_during_wake() {
+    Window w;
+    w.project_question({.subagents = true});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.receive("turn/started", {{"turn", {{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
+    w.studio.sync();
+    w.key(SDLK_F8);
+    w.type("north");
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 574, 1);
+    w.receive("turn/completed", {{"turn", {{"id", "wake"}, {"status", "completed"}}}});
+    w.studio.sync();
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 574, 1);
+    expect(w.desk.take_output().empty(), "held answer became a new submission after a wake");
+    w.click(540, 574);
+    auto calls = w.desk.take_output();
+    expect(calls.size() == 1 && calls.front().at("params").at("inputSource") == "asyncQuestionAnswer",
+           "fresh answer did not target the original question");
 }
 
 void steer_and_queue() {
@@ -232,23 +209,6 @@ void steer_and_queue() {
         expect(c.queued.size() == 1 && !w.studio.quitting(), "canceling exit must keep the edit");
     }
 }
-
-struct Image {
-    std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface{
-        SDL_CreateSurface(Window::width, Window::height, SDL_PIXELFORMAT_ARGB8888), SDL_DestroySurface};
-
-    void draw(Studio& studio) {
-        for (auto rect : studio.take_damage()) studio.paint(surface.get(), rect);
-    }
-
-    void full(Studio& studio) {
-        studio.paint(surface.get(), {0, 0, Window::width, Window::height});
-    }
-
-    bool operator==(const Image& other) const {
-        return std::memcmp(surface->pixels, other.surface->pixels, surface->pitch * surface->h) == 0;
-    }
-};
 
 void empty_review() {
     Window w;
@@ -374,6 +334,17 @@ void refused_history() {
         const auto editor = w.studio.caretArea();
         const auto page = pending_history(w);
         const int filterX = w.studio.caretArea().x;
+        Image locked, attempted;
+        locked.full(w.studio);
+        w.type("noise");
+        w.key(SDLK_BACKSPACE);
+        w.click(72, w.studio.caretArea().y + 5);
+        SDL_Event ime{};
+        ime.edit.type = SDL_EVENT_TEXT_EDITING;
+        ime.edit.text = "more";
+        w.studio.event(ime);
+        attempted.full(w.studio);
+        expect(locked == attempted, "text, composition or a field click changed the locked browser");
         if (covered) w.key(SDLK_Q, SDL_KMOD_CTRL);
         w.desk.receive({{"id", page.at("id")}, {"error", {{"code", -32603}}}});
         w.studio.sync();
@@ -451,6 +422,58 @@ void parked_refusal() {
     }
 }
 
+void refused_answer_loss() {
+    enum class State { Selected, Parked, Editing };
+    for (auto state : {State::Selected, State::Parked, State::Editing}) {
+        Window w;
+        w.project_question();
+        w.studio.sync();
+        const auto empty = w.studio.caretArea();
+        w.key(SDLK_F8);
+        w.type("north");
+        w.key(SDLK_RETURN);
+        auto sent = w.desk.take_output().at(0);
+        w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+        w.studio.sync();
+        if (state == State::Parked) w.key(SDLK_1, SDL_KMOD_CTRL);
+        w.refuse(sent);
+        if (state == State::Editing) {
+            w.studio.sync();
+            w.key(SDLK_F8);
+            w.type(" west");
+            expect(w.desk.threads()[1].prompts.at(0).draft == "north west", "the question lost its latest edit");
+        }
+        w.desk.disconnect("EOF");
+        w.studio.sync();
+        if (state == State::Parked) w.key(SDLK_2, SDL_KMOD_CTRL);
+        expect(w.studio.caretArea().x == empty.x, "answer entered the prompt on loss");
+        w.key(SDLK_F7);
+        w.last_option(1);
+        w.key(SDLK_DOWN);
+        w.key(SDLK_RETURN);
+        int cells = state == State::Editing ? 10 : 5;
+        expect(w.studio.caretArea().x == empty.x + cells * empty.w && w.desk.take_output().empty(),
+               "lost the effective answer on connection loss");
+    }
+}
+
+void open_draft_list() {
+    Window w;
+    w.project_turn();
+    w.type("returned");
+    const int end = w.studio.caretArea().x;
+    w.key(SDLK_RETURN);
+    auto sent = w.desk.take_output().at(0);
+    w.type("other");
+    w.key(SDLK_F7);
+    w.refuse(sent);
+    w.studio.sync();
+    w.last_option(1);
+    w.key(SDLK_DOWN);
+    w.key(SDLK_RETURN);
+    expect(w.studio.caretArea().x == end && w.desk.take_output().empty(), "F7 missed a new draft until reopening");
+}
+
 void session_status() {
     Window w;
     w.project_turn();
@@ -511,6 +534,10 @@ void copy_hover() {
     w.studio.event(event);
     partial.draw(w.studio);
     expect(copyArea(partial) == latest, "hover over the text should reveal its copy icon");
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    partial.draw(w.studio);
+    expect(copyArea(partial) == latest, "turn completion lost a stationary hover");
     event.motion.y = 200;
     w.studio.event(event);
     partial.draw(w.studio);
@@ -787,23 +814,11 @@ void boundary_selection() {
 } // namespace
 
 int main() {
-    if (!TTF_Init()) {
-        std::fprintf(stderr, "%s\n", SDL_GetError());
-        return 1;
-    }
-    int failures = 0;
-    for (auto test : {project_clicks, project_keys, delayed_defaults, approval_clicks, held_send, steer_and_queue,
-                      empty_review, resume_exit, resume_quarantined, refused_history, unwritten_answer, parked_refusal,
-                      session_status, late_session_title, copy_hover,
-                      folded_output, disappearing_fold, parked_search,
-                      parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
-        try {
-            test();
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "%s\n", error.what());
-            ++failures;
-        }
-    }
-    TTF_Quit();
-    return failures != 0;
+    return phosphor::test::runWindowTests({
+        project_clicks, project_keys, delayed_defaults, exit_during_account_check, unavailable_folder, approval_clicks,
+        held_send, returned_during_press, answer_during_wake, steer_and_queue, empty_review, resume_exit,
+        resume_quarantined, refused_history, unwritten_answer, parked_refusal, refused_answer_loss, open_draft_list,
+        session_status, late_session_title, copy_hover, folded_output, disappearing_fold, parked_search,
+        parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection
+    });
 }

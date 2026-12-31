@@ -18,18 +18,25 @@ void Studio::back() {
         panel = std::move(*suspendedPicker);
         suspendedPicker.reset();
         return libraryChanged();
-    default: return dismiss();
+    default:
+        dismiss();
+        return enterWorkspace();
     }
 }
 
 void Studio::dismiss() {
-    if (panel.kind == Pane::Reply && panel.field)
-        chats.at(seen.slot - 1).replies[panel.key] = panel.draft.bytes;
     panel = {};
     composition.clear();
     focus = {};
     cancelPointer();
     refresh();
+}
+
+void Studio::enterWorkspace() {
+    // Stay must finish the initial handoff if account/read completed under Exit.
+    if (workspaceOpen || desk.auth() != cooldex::Auth::Ready || panel.kind == Pane::Exit) return;
+    workspaceOpen = true;
+    show(Pane::Picker);
 }
 
 void Studio::show(Pane pane, Word key) {
@@ -100,8 +107,7 @@ void Studio::show(Pane pane, Word key) {
         }
         if (p.free_text) {
             panel.field = true;
-            auto it = chat().replies.find(key);
-            panel.draft.bytes = it == chat().replies.end() ? p.draft : it->second;
+            panel.draft.bytes = p.draft;
             panel.editing.move(panel.draft.size());
             choices.push_back({"Send written answer", ""});
         }

@@ -533,7 +533,13 @@ cooldex_queue_step:
     jmp .Lshift
 .Lremoved:
     cmp qword ptr [rsi + EVENT_KIND], Q_UNWRITTEN
-    je .Lrestore
+    jne .Lremoved_other
+    // Return the lost edit now; its cohort may need restoration on later polls.
+    mov qword ptr [rdx + EFFECT_KIND], Q_RESTORE
+    mov rax, [rsi + EVENT_THREAD]
+    mov [rdx + EFFECT_THREAD], rax
+    jmp .Lcheck_retries
+.Lremoved_other:
     cmp qword ptr [rsi + EVENT_KIND], Q_RETIRE
     je .Lrestore
     cmp qword ptr [rsi + EVENT_KIND], Q_REJECT

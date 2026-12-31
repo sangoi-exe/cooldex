@@ -397,6 +397,32 @@ void late_start() {
 }
 
 void retry_start() {
+    // Losing A before the first byte leaves Q protected only if B can still retry.
+    for (bool sibling : {false, true}) {
+        Trace t{{"open", "Q", "A", "B", "later"}};
+        t.begin();
+        t.step({Q_TAB, 1, 2});
+        t.step({Q_ENTER, 1, 3, Q_ANSWER}, {Q_STEER, 10, 2, 3, Q_ANSWER});
+        t.step({Q_ENTER, 1, 4}, {Q_STEER, 10, 3, 4});
+        t.step({Q_ESC, 1}, {Q_INTERRUPT, 10, 1});
+        t.step({Q_INTERRUPTED, 1, 10});
+        t.step({Q_POLL, 1}, {Q_START, 0, 4, 3, Q_ANSWER});
+        if (!sibling) {
+            t.step({Q_RECEIPT, 1, 3});
+        }
+        t.step({Q_TAB, 1, 5});
+        t.step({Q_UNWRITTEN, 1, 4}, {Q_RESTORE, 0, 4, 3, Q_ANSWER});
+        if (sibling) {
+            t.step({Q_POLL, 1}, {Q_START, 0, 5, 4});
+            t.recorded_start(5, 11);
+            t.step({Q_COMPLETED, 1, 11});
+            t.step({Q_POLL, 1}, {Q_START, 0, 6, 2});
+        } else {
+            t.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+            t.step({Q_POLL, 1}, {Q_START, 0, 5, 5});
+        }
+    }
+
     // B's receipt must not decide whether A's pending retry released Q.
     for (bool admitted : {false, true}) {
         Trace t{{"open", "Q", "A", "B", "later"}};

@@ -131,6 +131,7 @@ void Studio::scroll(int to) {
     }
     if (move.dockChanged) invalidate(layout.dock);
     invalidate(layout.feed);
+    checkFocus();
 }
 
 void Studio::positionPosts(size_t first) {
@@ -155,14 +156,15 @@ void Studio::resize(int width, int height) {
     const int draftWidth = phosphor_resize(&layout, width, height, type.cell);
     auto& thread = chat();
     const int textWidth = layout.textWidth();
-    if (thread.wrappedWidth != textWidth || thread.wrappedZoom != zoom) {
+    // Equal transcript widths can straddle an inset change in the composer.
+    if (thread.wrappedWidth != width || thread.wrappedZoom != zoom) {
         for (size_t i = 0; i < thread.posts.size(); ++i) {
             auto& post = thread.posts[i];
             post.body.wrap(type, textWidth);
             post.measure(session().entries.at(i));
         }
         thread.draft.wrap(type, draftWidth);
-        thread.wrappedWidth = textWidth;
+        thread.wrappedWidth = width;
         thread.wrappedZoom = zoom;
         positionPosts();
     }
@@ -184,6 +186,7 @@ void Studio::arrange() {
         thread.scroll = phosphor_restore(post.top, post.textTop, row, type.step, mark.offset, maximum);
         if (thread.scroll == maximum) thread.bookmark.reset();
     }
+    checkFocus();
     refresh();
 }
 
@@ -204,10 +207,7 @@ void Studio::flash(std::string message) {
 bool Studio::act(const std::string& action, const std::string& value, Word token, Word slot) {
     auto result = desk.act(action, slot ? slot : desk.current(), value, token);
     if (!result.notice.empty()) flash(result.notice);
-    if (result.accepted && panel.kind == Pane::Reply) {
-        dismiss();
-        chat().replies.erase(token);
-    }
+    if (result.accepted && panel.kind == Pane::Reply) dismiss();
     sync();
     return result.accepted;
 }
@@ -215,6 +215,7 @@ bool Studio::act(const std::string& action, const std::string& value, Word token
 void Studio::sync() {
     while (chats.size() < desk.threads().size()) chats.emplace_back();
     const auto& c = session();
+    auto& view = chat();
     State state{desk.current(), c.starting, c.running, c.stopping, c.hold,
                 c.offline, desk.activity(), desk.auth(), desk.message(), {}};
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
@@ -233,18 +234,43 @@ void Studio::sync() {
     libraryRevision = desk.library().revision;
     attaching = desk.resuming();
     if (state.work != seen.work) {
-        if (state.work[state.slot - 1].automatic != seen.work[state.slot - 1].automatic) focus = {};
+        if (state.work[state.slot - 1].automatic != seen.work[state.slot - 1].automatic) {
+            cancelPointer();
+            focus = {};
+        }
         seen.work = state.work;
         refresh();
+    }
+    bool composerChanged = false;
+    for (auto& restored : desk.take_restored()) {
+        auto& target = chats.at(restored.slot - 1);
+        if (cooldex::cooldex_use_composer(restored.source, restored.slot, state.slot, target.draft.bytes.empty())) {
+            // A press on the empty editor cannot submit the returned text.
+            cancelPointer();
+            target.reset(type, layout.input.w - type.cell, std::move(restored.text));
+            composerChanged = true;
+        } else {
+            target.saved.push_back(std::move(restored.text));
+            if (restored.slot == state.slot) refresh();
+        }
     }
     const bool switched = state.slot != seen.slot;
     const bool lost = state.auth == cooldex::Auth::Offline && seen.auth != state.auth;
     if (switched || lost) suspendedPicker.reset();
-    const bool available = panel.kind == Pane::Reply && !state.offline && prompt(panel.key);
-    const int newCount = requestsChanged ? static_cast<int>(state.requests.size()) : -1;
+    const bool available = panel.kind == Pane::Reply && prompt(panel.key);
+    int newCount = requestsChanged ? static_cast<int>(state.requests.size()) : -1;
+    if (panel.kind == Pane::Drafts)
+        newCount = panel.actions.size() == view.saved.size() ? -1 : static_cast<int>(view.saved.size());
     switch (phosphor_panel_change(static_cast<int>(panel.kind), switched, lost, workChanged, available, newCount)) {
     case CHOICE_DISMISS: dismiss(); break;
     case CHOICE_INBOX: show(Pane::Inbox); break;
+    case CHOICE_DRAFTS: {
+        // Recovery only appends. Existing option indexes retain their identity.
+        const int selected = panel.focus;
+        show(Pane::Drafts);
+        if (selected >= 0) reveal(selected);
+        break;
+    }
     case CHOICE_EXIT: show(Pane::Exit); break;
     }
     if (switched) {
@@ -254,12 +280,11 @@ void Studio::sync() {
         composition.clear();
         findText.clear();
         resize(layout.width, layout.height);
+    } else if (composerChanged) {
+        arrange();
     }
     if (state.auth != seen.auth) {
-        if (state.auth == cooldex::Auth::Ready) {
-            workspaceOpen = true;
-            if (panel.kind != Pane::Exit) show(Pane::Picker);
-        }
+        enterWorkspace();
         loginNote.clear();
         loginError = false;
     }
@@ -274,20 +299,10 @@ void Studio::sync() {
             cancelPointer();
         seen = std::move(state);
         focus = {};
-        auto& view = chat();
-        for (auto it = view.replies.begin(); it != view.replies.end();) {
-            if (prompt(it->first) && !seen.offline) {
-                ++it;
-            } else {
-                if (!it->second.empty()) view.saved.push_back(std::move(it->second));
-                it = view.replies.erase(it);
-            }
-        }
         refresh();
     }
     if (libraryUpdate && panel.library()) libraryChanged();
 
-    auto& view = chat();
     const int oldMax = maxScroll();
     const size_t oldCount = view.posts.size();
     size_t reposition = view.posts.size();
@@ -326,29 +341,21 @@ void Studio::sync() {
                 Rect strip{layout.messageX(), y, layout.textWidth(), (flow.count() - first) * type.step};
                 if (SDL_GetRectIntersection(&strip, &layout.feed, &visible)) invalidate(visible);
             }
-            // The last delta and completion can arrive in the same pump.
-            if (!changed || entry.status.empty()) {
-                Rect header{layout.inset, topOf(post), layout.historyWidth(), post.textTop};
-                if (SDL_GetRectIntersection(&header, &layout.feed, &visible)) invalidate(visible);
-            }
+            // The same batch can append output and settle a still-visible status.
+            Rect header{layout.inset, topOf(post), layout.historyWidth(), post.textTop};
+            if (SDL_GetRectIntersection(&header, &layout.feed, &visible)) invalidate(visible);
         }
     }
     if (geometry) {
         if (oldCount && oldCount < view.posts.size()) invalidate(copyBox(view.posts[oldCount - 1]));
         positionPosts(reposition);
         if (!view.bookmark) view.scroll = maxScroll();
-        else if (view.bookmark->post >= reposition || view.scroll > maxScroll()) arrange();
+        else if (view.bookmark->post >= reposition || view.scroll >= maxScroll()) arrange();
         int top = std::max(layout.feed.y, topOf(view.posts[reposition]));
         if (oldMax != maxScroll() && !view.bookmark) top = layout.feed.y;
         invalidate({layout.feed.x, top, layout.feed.w, layout.feed.y + layout.feed.h - top});
         if (oldMax != maxScroll()) invalidate({layout.width - 13, layout.feed.y, 6, layout.feed.h});
-    }
-    for (auto& restored : desk.take_restored()) {
-        auto& target = chats.at(restored.slot - 1);
-        if (cooldex::cooldex_use_composer(restored.source, restored.slot, desk.current(), target.draft.bytes.empty()))
-            target.reset(type, layout.input.w - type.cell, std::move(restored.text));
-        else target.saved.push_back(std::move(restored.text));
-        arrange();
+        checkFocus();
     }
 }
 

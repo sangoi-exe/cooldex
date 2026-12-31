@@ -228,10 +228,7 @@ begin row
     jne .Link
     cmp r8w, 0x4040             // @@
     je .Lheading
-    cmp r8d, 0x202b2b2b         // +++ path
-    je .Lsoft
-    cmp r8d, 0x202d2d2d         // --- path
-    je .Lsoft
+    // The service sends headerless hunks. "--- note" removes "-- note".
     xor r9d, r9d               // Signed updates already contain their mark.
     cmp r8b, '+'
     je .Ladded

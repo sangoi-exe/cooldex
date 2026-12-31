@@ -140,11 +140,28 @@ void update_child(Conversation& c, AgentTurn& run, unsigned event) {
     c.touch(run.entry);
 }
 
-void reject_launch(Conversation& c, Subagent& agent, const std::string& id) {
-    auto& run = agent.turns[id];
-    run = std::move(*agent.launch);
-    agent.launch.reset();
-    update_child(c, run, CHILD_FAILURE);
+void claim_child_row(Conversation& c, Subagent& agent, AgentTurn& run) {
+    if (agent.launch) {
+        run = std::move(*agent.launch);
+        agent.launch.reset();
+    } else {
+        run.entry = c.add({"subagent", agent_label(agent), ""});
+    }
+}
+
+void reject_child(Conversation& c, Subagent& agent, const std::string& id) {
+    auto [it, inserted] = agent.turns.try_emplace(id);
+    if (!inserted) return;
+    // A rejected follow-up has no turn envelope from which to learn its root.
+    claim_child_row(c, agent, it->second);
+    update_child(c, it->second, CHILD_FAILURE);
+}
+
+void bind_rejections(Conversation& c, Subagent& agent, const std::string& thread,
+                     std::map<std::string, std::vector<std::string>>& unlinked) {
+    auto pending = unlinked.extract(thread);
+    if (pending.empty()) return;
+    for (const auto& id : pending.mapped()) reject_child(c, agent, id);
 }
 } // namespace
 
@@ -171,19 +188,11 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
     }
     agent.unnamed_searches.clear();
     if (agent.launch) return;
-    auto rejected = unlinked_rejections.extract(thread);
-    if (!rejected.empty() && !agent.turns.contains(rejected.mapped())) {
-        // A follow-up may already have its own row by the time the name arrives.
-        auto row = c.add({"subagent", agent_label(agent), ""});
-        auto& run = agent.turns[rejected.mapped()];
-        run.root = root;
-        run.entry = row;
-        update_child(c, run, CHILD_FAILURE);
-    }
     Phase phase = Phase::Running;
     if (cooldex_child_step(&phase, CHILD_LAUNCH, !agent.turns.empty()) == CHILD_STARTING) {
         size_t row = c.add({"subagent", agent_label(agent), "Starting"});
         agent.launch = AgentTurn{root, row, phase, {}};
+        bind_rejections(c, agent, thread, unlinked_rejections);
     } else {
         // The child's stream and the parent's spawn notice have different listeners.
         for (const auto& [id, run] : agent.turns) {
@@ -230,22 +239,19 @@ void Desk::child_event(const Json& frame) {
     if (method == "error") {
         const auto& id = params.at("turnId").get_ref<const std::string&>();
         if (thread.empty() || id.empty() || params.at("willRetry").get<bool>()) return;
-        for (auto& c : conversations) {
-            auto agent = c.agents.find(thread);
-            if (agent == c.agents.end()) continue;
-            // A run with a start owns its own terminal. A rejected launch
-            // emits only the non-retry error on this child's listener.
-            if (agent->second.launch) reject_launch(c, agent->second, id);
-            return;
-        }
-        // The name can arrive on a parked parent's listener before the
-        // selected slot's admission. Only this child's own start matters.
-        bool started = std::ranges::any_of(early, [&](const Json& event) {
-            if (event.at("method") != "turn/started") return false;
+        // Even a known child may have a new run awaiting the parent's admission.
+        if (std::ranges::any_of(early, [&](const Json& event) {
+            const auto& method = event.at("method");
+            if (method != "turn/started" && method != "turn/completed") return false;
             const auto& p = event.at("params");
             return p.at("threadId") == thread && p.at("turn").at("id") == id;
-        });
-        if (!started) unlinked_rejections.try_emplace(thread, id);
+        })) return;
+        for (auto& c : conversations) {
+            auto agent = c.agents.find(thread);
+            if (agent != c.agents.end()) return reject_child(c, agent->second, id);
+        }
+        auto& pending = unlinked_rejections[thread];
+        if (std::ranges::find(pending, id) == pending.end()) pending.push_back(id);
         return;
     }
     if (method == "turn/started" || method == "turn/completed") {
@@ -260,12 +266,9 @@ void Desk::child_event(const Json& frame) {
             auto [it, inserted] = agent.turns.try_emplace(id);
             auto& run = it->second;
             if (inserted) {
-                if (agent.launch) {
-                    run = std::move(*agent.launch);
-                    agent.launch.reset();
-                } else {
-                    run.entry = c.add({"subagent", agent_label(agent), ""});
-                }
+                // Reserve the linking run before settling earlier IDs in listener order.
+                bind_rejections(c, agent, thread, unlinked_rejections);
+                claim_child_row(c, agent, run);
                 run.root = root;
             }
             if (run.root != root) return;

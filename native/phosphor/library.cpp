@@ -65,6 +65,7 @@ void Studio::settings() {
 }
 
 void Studio::newProject() {
+    static_cast<Editor&>(panel) = {};
     panel.settings = false;
     panel.field = true;
     panel.kind = Pane::Project;

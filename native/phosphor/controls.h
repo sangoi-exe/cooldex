@@ -72,6 +72,7 @@
 #define CHOICE_LIBRARY 14
 #define CHOICE_INBOX 15
 #define CHOICE_EXIT 16
+#define CHOICE_DRAFTS 17
 #define MATCH_AMBIGUOUS -2
 
 #ifndef __ASSEMBLER__
@@ -166,7 +167,7 @@ Rect phosphor_panel_box(int width, int height, int library) noexcept;
 void phosphor_menu_layout(Menu*, int step, int field, int lines, int choices, int empty) noexcept;
 int phosphor_reveal(int first, int rows, int choices, int index) noexcept;
 int phosphor_panel_back(int pane, int settings, int suspended) noexcept;
-// A negative count means the list did not change, not that the last request retired.
+// A negative count means the displayed list did not change.
 int phosphor_panel_change(int pane, bool switched, bool lost, bool workChanged, bool available, int newCount) noexcept;
 int phosphor_panel_choice(int pane, int index, int count, int field, int empty, int pending) noexcept;
 int phosphor_settings(int loading, int settings) noexcept;

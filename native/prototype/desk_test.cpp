@@ -338,8 +338,55 @@ void rejected_child() {
     }
 }
 
-void buffered_child_start() {
+void child_link_before_name() {
     auto desk = project(false, {.subagents = true});
+    const auto& c = desk.threads()[1];
+    Json error{{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "first"}, {"willRetry", false}}}};
+    desk.receive(error);
+    child_turn(desk, "next", "inProgress");
+    check(c.entries.size() == 3 && c.entries[1].status == "Failed" && c.entries[2].status == "Running",
+          "a child start links earlier rejections before the name arrives");
+    child_turn(desk, "next", "completed");
+    error["params"]["turnId"] = "last";
+    desk.receive(error);
+    item(desk, "run", {{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                       {"agentThreadId", "child"}, {"agentPath", "/root/reader"}});
+    check(c.entries.size() == 4 && c.entries[1].text == "/root/reader" && c.entries[2].status == "Completed" &&
+          c.entries[3].status == "Failed", "a late name updates labels without merging or replaying child outcomes");
+}
+
+void rejected_followups() {
+    for (bool named : {false, true}) {
+        auto desk = project(false, {.subagents = true});
+        const auto& c = desk.threads()[1];
+        Json spawn{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                   {"agentThreadId", "child"}, {"agentPath", "/root/reader"}};
+        Json error{{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "z"}, {"willRetry", false}}}};
+        if (named) {
+            item(desk, "run", spawn);
+            child_turn(desk, "first", "inProgress");
+            child_turn(desk, "first", "completed");
+            desk.receive({{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "first"}, {"willRetry", false}}}});
+        }
+        desk.receive(error);
+        desk.receive(error);
+        error["params"]["turnId"] = "a";
+        desk.receive(error);
+        if (!named) item(desk, "run", spawn);
+        const size_t first = named ? 2 : 1;
+        check(c.entries.size() == first + 2 && !c.running_agents() &&
+              c.entries[first].status == "Failed" && c.entries[first + 1].status == "Failed",
+              named ? "rejected follow-ups after success require distinct rows" : "retain every distinct rejection before the child name");
+        const auto& runs = c.agents.at("child").turns;
+        check(runs.at("z").entry == first && runs.at("a").entry == first + 1 && runs.at("a").root.empty(),
+              "rejections keep listener order without borrowing a root for a follow-up");
+        if (named) check(c.entries[1].status == "Completed", "a follow-up cannot replace an earlier success");
+    }
+}
+
+void buffered_child_start(bool known) {
+    auto desk = project(false, {.subagents = true});
+    if (known) child_turn(desk, "previous", "completed");
     terminal(desk, "run", "completed");
     check(desk.act("send", 2, "start").accepted, "new project turn");
     auto pending = next(desk, "turn/start");
@@ -497,6 +544,34 @@ void automatic_work() {
           "automatic result and stop refusal cannot affect another foreground turn");
 }
 
+Json answer_fragment(const Json& params) {
+    const auto& text = params.at("input").at(0).at("text").get_ref<const std::string&>();
+    const std::string open = "<send_user_message_question_reply>\n", close = "\n</send_user_message_question_reply>";
+    check(params.at("threadId") == "alpha" && params.at("inputSource") == "asyncQuestionAnswer" &&
+          text.starts_with(open) && text.ends_with(close), "async answer envelope");
+    return Json::parse(text.substr(open.size(), text.size() - open.size() - close.size()));
+}
+
+void automatic_question() {
+    auto desk = project(false, {.subagents = true});
+    terminal(desk, "run", "completed");
+    check(desk.act("focus", 1).accepted, "park the project");
+    wake(desk);
+    item(desk, "wake", {{"type", "agentMessage"}, {"id", "from-wake"}, {"text", "Which platform?"},
+                        {"questions", Json::array({{{"title", "Which platform?"}}})}});
+    const auto& project = desk.threads()[1];
+    check(desk.threads()[0].prompts.empty() && project.prompts.size() == 1, "the wake owns its question");
+    const auto key = project.prompts.front().key;
+    check(desk.act("focus", 2).accepted && !desk.act("respond", 2, "north", key).accepted &&
+          desk.take_output().empty(), "a live automatic turn cannot be steered by answering");
+    terminal(desk, "wake", "completed");
+    check(desk.act("respond", 2, "north", key).accepted, "answer after the wake ended");
+    const auto reply = answer_fragment(next(desk, "turn/start").at("params"));
+    check(reply == Json::array({{{"question", "Which platform?"}, {"answer", "north"},
+                                {"questionItemId", R"(["request_user_input_async","from-wake",0])"}}}),
+          "answer lost the automatic message or question index");
+}
+
 void wake_during_submission() {
     enum class Reply { Joined, Separate, Rejected, Unknown };
     for (auto reply : {Reply::Joined, Reply::Separate, Reply::Rejected, Reply::Unknown}) {
@@ -525,6 +600,7 @@ void wake_during_submission() {
             reject(desk, start, reply == Reply::Rejected ? -32602 : -32603);
             check(c.automatic && !c.running && c.offline == (reply == Reply::Unknown) &&
                   (c.hold != 0) == (reply == Reply::Rejected), "start failure must not discard observed work");
+            check(c.prompts.empty() == c.offline, "retire questions only on a permanent delivery block");
         }
         check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
         if (reply == Reply::Rejected) {
@@ -758,17 +834,34 @@ void questions() {
     auto key = c.prompts.at(1).key;
     check(!c.running && desk.act("respond", 2, "B", key).accepted, "async question survives completion");
     auto reply = next(desk, "turn/start");
-    const auto& params = reply.at("params");
-    const auto text = params.at("input").at(0).at("text").get<std::string>();
-    const std::string open = "<send_user_message_question_reply>\n", close = "\n</send_user_message_question_reply>";
-    check(params.at("threadId") == "alpha" && params.at("inputSource") == "asyncQuestionAnswer" &&
-          text.starts_with(open) && text.ends_with(close) &&
-          Json::parse(text.substr(open.size(), text.size() - open.size() - close.size())) ==
+    check(answer_fragment(reply.at("params")) ==
               Json::array({{{"question", "Next?"}, {"answer", "B"}, {"questionItemId", R"(["request_user_input_async","msg-7",1])"}}}),
           "async answer identifies original message and index");
     reject(desk, reply, -32602);
     check(c.prompts.size() == 2 && c.prompts[1].title == "Next?" && c.prompts[1].draft == "B" &&
           c.prompts[1].key != key && desk.take_restored().empty() && desk.take_output().empty(), "refusal restores question draft only");
+    desk.edit_reply(c.prompts[1].key, "new edit");
+    desk.disconnect("EOF");
+    auto returned = desk.take_restored();
+    check(c.prompts.empty() && returned.size() == 1 && returned[0].text == "new edit" && returned[0].source == Q_ANSWER &&
+          returned[0].slot == 2 && desk.take_output().empty(), "only the latest answer draft survives retirement");
+}
+
+void late_answer_refusal() {
+    auto desk = project();
+    const auto& c = desk.threads()[1];
+    item(desk, "run", {{"type", "agentMessage"}, {"id", "q"}, {"text", "Question"},
+                       {"questions", Json::array({{{"title", "Where?"}}})}});
+    check(desk.act("respond", 2, "north", c.prompts.at(0).key).accepted, "steer the answer");
+    auto answer = next(desk, "turn/steer");
+    terminal(desk, "run", "completed");
+    check(desk.act("send", 2, "next").accepted, "new submission");
+    reject(desk, next(desk, "turn/start"), -32603);
+    reject(desk, answer, -32602);
+    auto drafts = desk.take_restored();
+    check(c.offline && c.prompts.empty() && drafts.size() == 1 && drafts[0].slot == 2 &&
+          drafts[0].source == Q_ANSWER && drafts[0].text == "north" && desk.take_output().empty(),
+          "a late refusal must not revive a retired question");
 }
 
 void grouped_answers() {
@@ -973,13 +1066,17 @@ int main() {
     project_activity();
     child_identity();
     rejected_child();
-    buffered_child_start();
+    child_link_before_name();
+    rejected_followups();
+    buffered_child_start(false);
+    buffered_child_start(true);
     parked_child_rejection();
     unnamed_searches();
     delayed_child_search();
     delayed_child_outcomes();
     invalid_first_search();
     automatic_work();
+    automatic_question();
     wake_during_submission();
     joined_after_earlier_wake();
     queued_wake();
@@ -989,6 +1086,7 @@ int main() {
     steering();
     tools_and_approvals();
     questions();
+    late_answer_refusal();
     grouped_answers();
     question_activity();
     streaming();

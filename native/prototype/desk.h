@@ -174,6 +174,7 @@ public:
     Result open_project(const std::string& path, ProjectTools tools);
     Targets targets() const;
     void dispatch_queued();
+    void edit_reply(Word key, const std::string& draft);
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
@@ -224,8 +225,8 @@ private:
     TurnActivity foreground;
     std::map<Word, Prompt> pending_answers;
     std::vector<Json> early;
-    // A child can reject its first input before the parent names its thread.
-    std::map<std::string, std::string> unlinked_rejections;
+    // Preserve listener order until a child turn or the parent identifies the project.
+    std::map<std::string, std::vector<std::string>> unlinked_rejections;
 
     Conversation& current_thread() { return conversations[selected - 1]; }
     bool ready_to_submit() const { return output.empty() && transport_ready(); }
@@ -260,8 +261,8 @@ private:
     void agent_activity(Conversation& c, const Json& item, const std::string& root);
     void stop_observing(Conversation& c);
     void server_request(const Json& frame);
-    void abandon_requests(const Json* rpc_id = nullptr);
-    void async_questions(const Json& item);
+    void abandon_requests(Word slot, const Json* rpc_id = nullptr);
+    void async_questions(Conversation& owner, const Json& item);
     Result respond(Word key, const std::string& value, bool skip);
 };
 

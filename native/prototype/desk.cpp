@@ -124,6 +124,7 @@ void Desk::retire_delivery(Word slot, bool disconnected) {
         if (edit.empty()) throw std::logic_error("Missing retired edit");
         restored.push_back({slot, effect.source, std::move(edit.mapped())});
     }
+    abandon_requests(slot);
 }
 
 void Desk::disconnect(std::string reason) {
@@ -148,7 +149,6 @@ void Desk::disconnect(std::string reason) {
     }
     stop_transport();
     foreground.settle_unfinished_tools(current);
-    abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
         if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
@@ -158,7 +158,6 @@ void Desk::disconnect(std::string reason) {
             c.entries[delivery.entry].status = "Unconfirmed";
             c.touch(delivery.entry);
         }
-        c.prompts.clear();
     }
     loading_project.reset();
     projects.loading = false;
@@ -321,7 +320,7 @@ void Desk::notify(const Json& frame) {
         const auto& thread = params.at("threadId").get_ref<const std::string&>();
         if (current_thread().thread_id != thread) return;
         if (current_thread().starting) early.push_back(frame);
-        else abandon_requests(&params.at("requestId"));
+        else abandon_requests(selected, &params.at("requestId"));
     } else if (method == "turn/started" || method == "item/started" || method == "item/completed" ||
                method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated" ||
                method == "item/agentMessage/delta" || method == "turn/completed" || method == "error") {
