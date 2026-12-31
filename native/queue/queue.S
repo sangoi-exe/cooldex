@@ -3,6 +3,7 @@
 .intel_syntax noprefix
 
 // The first four phases are poll priorities. Equal phases keep insertion order.
+.equ UNSENT,   0 // Same priority as RESTORE, but no transmission ever occurred.
 .equ RESTORE,  1
 .equ RETRY,    2
 .equ REJECTED, 3
@@ -49,6 +50,8 @@ cooldex_queue_step:
     je .Lreconnect
     cmp rax, Q_INTERRUPT_REFUSED
     je .Linterrupt_refused
+    cmp rax, Q_OBSERVED
+    je .Lobserved
     cmp rax, Q_STARTED
     je .Lstarted
     cmp rax, Q_RECEIPT
@@ -189,6 +192,16 @@ cooldex_queue_step:
     cmp [r8 + THREAD_HOLD], rcx
     jne .Lok
     mov qword ptr [r8 + THREAD_HOLD], 0
+    jmp .Lok
+
+.Lobserved:
+    test rcx, rcx
+    jz .Linvalid
+    cmp qword ptr [r8 + THREAD_START], 0
+    jne .Lok
+    cmp qword ptr [r8 + THREAD_RUNNING], 0
+    jne .Lok
+    mov [r8 + THREAD_RUNNING], rcx
     jmp .Lok
 
 .Lstarted:
@@ -404,9 +417,11 @@ cooldex_queue_step:
     cmp r11, r10
     je .Lchosen
     cmp qword ptr [r11 + ROW_UNCERTAIN], 0
-    jne .Lok
+    jne .Lblocked
     cmp qword ptr [r11 + ROW_PHASE], ADMITTED
-    je .Lok
+    je .Lblocked
+    cmp rax, RESTORE
+    jbe .Lchoose_next
     cmp [r11 + ROW_PHASE], rax
     jae .Lchoose_next
     mov rcx, r11
@@ -419,10 +434,20 @@ cooldex_queue_step:
     jz .Lok
     mov r11, rcx
     cmp rax, RESTORE
-    je .Lreturn_edit
+    jbe .Lreturn_edit
     cmp qword ptr [r8 + THREAD_HOLD], 0
     jne .Lok
     jmp .Ldispatch
+// An outstanding receipt blocks dispatch, not recovery of never-sent edits.
+.Lblocked:
+    mov r11, r9
+.Lfind_unsent:
+    cmp r11, r10
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], UNSENT
+    je .Lreturn_edit
+    add r11, ROW_SIZE
+    jmp .Lfind_unsent
 .Lreturn_intervention:
     mov [rdx + EFFECT_ATTEMPT], rcx
 .Lreturn_edit:
@@ -482,7 +507,10 @@ cooldex_queue_step:
     je .Lok
     cmp [r11 + ROW_COHORT], rcx
     jne .Lskip_restore
-    mov qword ptr [r11 + ROW_PHASE], RESTORE
+    xor eax, eax
+    cmp qword ptr [r11 + ROW_PHASE], QUEUED
+    setne al // QUEUED becomes UNSENT; a rejected steer becomes RESTORE.
+    mov [r11 + ROW_PHASE], rax
     mov qword ptr [r11 + ROW_COHORT], 0
 .Lskip_restore:
     add r11, ROW_SIZE

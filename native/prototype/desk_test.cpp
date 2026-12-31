@@ -160,8 +160,8 @@ void isolation() {
           error[0].at("error").at("code") == -32601, "refuse unsupported callback");
     admit(desk, pending, "real");
     check(desk.threads()[0].running, "overlapping server IDs do not consume client requests");
-    check(!desk.act("steer", 1, "stay isolated", desk.threads()[0].running).accepted &&
-          desk.take_output().empty(), "manual steering requires a project");
+    check(desk.act("steer", 1, "stay isolated", desk.threads()[0].running).accepted &&
+          next(desk, "turn/steer").at("params").at("expectedTurnId") == "real", "isolated chat steers its own turn");
 }
 
 Desk project(bool extra_root = false, ProjectTools tools = {}) {
@@ -182,7 +182,7 @@ Desk project(bool extra_root = false, ProjectTools tools = {}) {
     Json roots = Json::array({path});
     Json local = Json::array({{{"environmentId", "local"}, {"cwd", path}, {"runtimeWorkspaceRoots", roots}}});
     check(params.at("cwd") == path && params.at("runtimeWorkspaceRoots") == roots &&
-          params.at("environments") == local && params.at("ephemeral") == true &&
+          params.at("environments") == local && params.at("ephemeral") == false &&
           params.at("sandbox") == "workspace-write" && params.at("approvalPolicy") == "on-request" &&
           params.at("approvalsReviewer") == "user" && config.at("projects").at(path).at("trust_level") == "untrusted" &&
           config.at("sandbox_workspace_write.network_access") == false &&
@@ -190,7 +190,7 @@ Desk project(bool extra_root = false, ProjectTools tools = {}) {
           config.at("sandbox_workspace_write.exclude_slash_tmp") == true &&
           start.dump().find("inspect changes") == std::string::npos, "restricted project before input");
     Json result{
-        {"thread", {{"id", "alpha"}, {"ephemeral", true}, {"canAcceptDirectInput", true},
+        {"thread", {{"id", "alpha"}, {"ephemeral", false}, {"canAcceptDirectInput", true},
                     {"cwd", path}, {"environments", local}}},
         {"cwd", path}, {"runtimeWorkspaceRoots", roots}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"},
         {"sandbox", {{"type", "workspaceWrite"}, {"networkAccess", false}, {"writableRoots", Json::array()},
@@ -422,6 +422,46 @@ void wake_during_submission() {
         }
         check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
     }
+}
+
+void queued_wake() {
+    auto desk = project(false, {.subagents = true});
+    const auto& c = desk.threads()[1];
+    item(desk, "run", {{"type", "userMessage"}, {"clientId", "cooldex-1"}});
+    terminal(desk, "run", "completed");
+    wake(desk);
+    check(desk.can_queue() && !desk.can_steer() && desk.act("queue", 2, "later", c.main_turn()).accepted,
+          "automatic turn queues only");
+    check(desk.act("stop", 2, {}, c.main_turn()).accepted, "stop automatic turn");
+    reject(desk, next(desk, "turn/interrupt"), -32600);
+    check(desk.act("stop", 2, {}, c.main_turn()).accepted, "stop again after refusal");
+    next(desk, "turn/interrupt");
+    terminal(desk, "wake", "interrupted");
+    desk.dispatch_queued();
+    auto edits = desk.take_restored();
+    check(edits.size() == 1 && edits.front().text == "later" && edits.front().slot == 2 &&
+          desk.take_output().empty() && c.queued.empty(), "interrupted wake returns the edit");
+}
+
+void draining_wake() {
+    auto desk = project(false, {.subagents = true});
+    const auto& c = desk.threads()[1];
+    item(desk, "run", {{"type", "userMessage"}, {"clientId", "cooldex-1"}});
+    terminal(desk, "run", "completed");
+    check(desk.act("send", 2, "foreground").accepted, "submit before wake evidence");
+    auto start = next(desk, "turn/start");
+    wake(desk);
+    admit(desk, start, "new");
+    item(desk, "new", {{"type", "userMessage"}, {"clientId", start.at("params").at("clientUserMessageId")}});
+    check(c.automatic && desk.can_steer() && desk.act("queue", 2, "after", c.running).accepted,
+          "earlier wake does not own current input");
+    terminal(desk, "wake", "interrupted");
+    desk.dispatch_queued();
+    check(c.running && desk.take_output().empty() && desk.take_restored().empty(), "wake cannot release foreground queue");
+    terminal(desk, "new", "completed");
+    check(desk.take_output().empty(), "terminal is not a dispatch boundary");
+    desk.dispatch_queued();
+    check(next(desk, "turn/start").at("params").at("input").at(0).at("text") == "after", "foreground completion releases queue");
 }
 
 void wake_before_disconnect() {
@@ -778,6 +818,8 @@ int main() {
     invalid_first_search();
     automatic_work();
     wake_during_submission();
+    queued_wake();
+    draining_wake();
     wake_before_disconnect();
     search_actions();
     steering();

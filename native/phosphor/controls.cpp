@@ -6,10 +6,12 @@ std::vector<std::pair<Control, Rect>> Studio::controls() const {
     if (panel.kind == Pane::None) return windowControls();
     std::vector<std::pair<Control, Rect>> result;
     const auto& box = panel.box;
+    if (panel.library() && desk.resuming()) return result;
     result.push_back({{Action::Back, 0, panelSerial}, {box.x + box.w - 114, box.y + 12, 94, 32}});
-    int top = box.y + box.h - 42 - 38 * panel.rows;
-    for (int i = 0; i < panel.rows; ++i)
-        result.push_back({{Action::Option, panel.first + i, panelSerial}, {box.x + 24, top + 38 * i, box.w - 48, 34}});
+    if (panel.library() && !panel.settings)
+        result.push_back({{Action::Settings, 0, panelSerial}, {box.x + box.w - 246, box.y + 12, 124, 32}});
+    for (int i = panel.first; i < panel.first + panel.rows; ++i)
+        result.push_back({{Action::Option, i, panelSerial}, panel.optionBox(i)});
     return result;
 }
 
@@ -28,42 +30,64 @@ std::vector<std::pair<Control, Rect>> Studio::windowControls() const {
         return result;
     }
     const auto& c = session();
-    const bool busy = c.starting || c.main_turn();
-    if (!busy && !c.offline && desk.auth() == "ready") {
-        if (!c.hold) result.push_back({{Action::Submit}, {right - 124, area.y + area.h - 54, 108, 38}});
-        else result.push_back({{Action::Release, 0, c.hold}, {right - 130, area.y + area.h - 54, 118, 38}});
-    } else if (c.main_turn() && !c.stopping) {
-        const int stopWidth = c.project_tools.subagents ? 118 : 108;
-        result.push_back({{Action::Stop, 0, c.main_turn()}, {right - 16 - stopWidth, area.y + area.h - 42, stopWidth, 32}});
-        if (c.running && !c.project.empty())
-            result.push_back({{Action::Intervene, 0, c.running}, {right - 124, area.y + 8, 108, 32}});
+    const int buttonY = area.y + (area.h - 32) / 2;
+    if (desk.can_send())
+        result.push_back({{Action::Submit, 0, desk.current()}, {right - 98, buttonY, 90, 32}});
+    else if (c.hold && !c.main_turn() && !c.offline)
+        result.push_back({{Action::Release, 0, c.hold}, {right - 108, buttonY, 100, 32}});
+    if (desk.can_steer())
+        result.push_back({{Action::Steer, 0, c.running}, {right - 176, buttonY, 80, 32}});
+    if (desk.can_queue())
+        result.push_back({{Action::Queue, 0, c.starting ? c.starting : c.main_turn()}, {right - 88, buttonY, 80, 32}});
+
+    int edge = right;
+    const int bar = area.y - 35;
+    if (c.main_turn() && !c.stopping) {
+        edge -= 94;
+        result.push_back({{Action::Stop, 0, c.main_turn()}, {edge, bar, 94, 30}});
     }
-    if (!c.prompts.empty())
-        result.push_back({{Action::Pending, 0, c.prompts.front().key}, {right - 154, 77, 154, 33}});
-    {
-        if (chats.size() < QUEUE_THREADS && desk.auth() == "ready") {
-            result.push_back({{Action::New}, {14, 78, layout.rail - 28, 38}});
-            result.push_back({{Action::Project}, {14, 124, layout.rail - 28, 38}});
-        }
-        int room = (rideBox().w ? rideBox().y : layout.height - 50) - 202;
-        const int spacing = std::min(43, room / static_cast<int>(chats.size()));
-        for (int i = 0; i < static_cast<int>(chats.size()); ++i)
-            result.push_back({{Action::Switch, i}, {12, 198 + spacing * i, layout.rail - 24, spacing - 4}});
+    if (!c.prompts.empty()) {
+        edge -= 120;
+        result.push_back({{Action::Pending, 0, c.prompts.front().key}, {edge, bar, 116, 30}});
     }
-    result.push_back({{Action::Minus}, {layout.width - 147, 16, 32, 32}});
-    result.push_back({{Action::Scale}, {layout.width - 114, 16, 61, 32}});
-    result.push_back({{Action::Plus}, {layout.width - 52, 16, 32, 32}});
-    result.push_back({{Action::Help}, {14, layout.height - 42, layout.rail - 28, 32}});
     if (chat().bookmark)
-        result.push_back({{Action::Latest}, {right - (c.prompts.empty() ? 182 : 296), 77, 124, 33}});
-    if (c.prompts.empty()) result.push_back({{Action::Find}, {right - 42, 77, 42, 33}});
-    if (!chat().saved.empty()) result.push_back({{Action::Saved}, {right - 150, layout.height - 38, 150, 30}});
+        result.push_back({{Action::Latest}, {edge - 100, bar, 96, 30}});
+    if (!chat().saved.empty())
+        result.push_back({{Action::Saved}, {right - 120, area.y + area.h + 2, 120, 26}});
+
+    int x = layout.toolEdge();
+    auto tool = [&](Action action, int width) {
+        x -= width;
+        result.push_back({{action}, {x, 7, width - 4, 30}});
+    };
+    tool(Action::Help, 44);
+    tool(Action::Project, 102);
+    tool(Action::Sessions, 116);
+    if (layout.width >= 860) {
+        tool(Action::Find, 36);
+        tool(Action::Plus, 32);
+        tool(Action::Scale, 60);
+        tool(Action::Minus, 32);
+    }
+    if (layout.width >= 1040) tool(Action::New, 90);
     const auto& posts = chat().posts;
     for (int i = 0; i < static_cast<int>(posts.size()); ++i) {
-        int y = topOf(posts[i]) + 8;
-        if (y > layout.feed.y + layout.feed.h) break;
-        if (y >= layout.feed.y && y + 30 <= layout.feed.y + layout.feed.h && posts[i].body.size())
-            result.push_back({{Action::Copy, i, desk.current()}, {right - 45, y, 30, 30}});
+        const auto& post = posts[i];
+        int y = topOf(post);
+        const int bottom = layout.feed.y + layout.feed.h;
+        if (y >= bottom) break;
+        if (auto box = copyBox(post); box.w)
+            result.push_back({{Action::Copy, i, desk.current()}, box});
+        if (!post.foldRows) continue;
+        const int top = std::max(y, layout.feed.y);
+        if (top + 20 <= std::min(bottomOf(post), bottom))
+            result.push_back({{Action::Fold, i, desk.current()}, {layout.inset, top, 24, 20}});
+        if (post.hidden()) {
+            const Rect more{layout.messageX(), y + post.textTop + post.foldAt * type.step, layout.textWidth(), type.step};
+            Rect clipped;
+            if (SDL_GetRectIntersection(&layout.feed, &more, &clipped))
+                result.push_back({{Action::More, i, desk.current()}, clipped});
+        }
     }
     return result;
 }
@@ -81,7 +105,10 @@ void Studio::activate(Control control) {
         if (control.key == desk.current()) copy(view.posts.at(control.index).body.bytes);
         return;
     case Action::New: act("new"); break;
-    case Action::Switch: act("focus", {}, 0, control.index + 1); break;
+    case Action::Sessions: return show(Pane::Picker);
+    case Action::Fold: case Action::More:
+        if (control.key == desk.current()) toggleOutput(control.index);
+        return;
     case Action::Help: return show(Pane::Help);
     case Action::Saved: return show(Pane::Drafts);
     case Action::Project:
@@ -94,20 +121,27 @@ void Studio::activate(Control control) {
     case Action::Login: act("login"); break;
     case Action::Link: act("copyLink"); break;
     case Action::Cancel: act("cancel"); break;
-    case Action::Submit: case Action::Intervene:
-        if (act(control.action == Action::Submit ? "send" : "steer", view.draft.bytes, control.key)) {
+    case Action::Submit: case Action::Steer: case Action::Queue: {
+        const char* action = "send";
+        if (control.action == Action::Steer) action = "steer";
+        if (control.action == Action::Queue) action = "queue";
+        if (act(action, view.draft.bytes, control.key)) {
             view.reset(type, layout.input.w - type.cell);
             writing = true;
             scroll(maxScroll());
             arrange();
         }
         break;
+    }
     case Action::Stop: act("stop", {}, control.key); break;
     case Action::Release: act("release", {}, control.key); break;
     case Action::Option:
         if (control.key == panelSerial) choose(control.index);
         return;
-    case Action::Back: return dismiss();
+    case Action::Settings: return settings();
+    case Action::Back:
+        if (panel.settings) return settings();
+        return dismiss();
     case Action::None: return;
     }
     hot = {};

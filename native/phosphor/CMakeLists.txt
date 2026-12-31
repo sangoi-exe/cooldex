@@ -13,7 +13,7 @@ foreach(font MONO BOLD SYMBOLS EMOJI)
     target_compile_definitions(typeset PRIVATE PHOSPHOR_${font}="${PHOSPHOR_${font}}")
 endforeach()
 
-add_library(phosphor STATIC studio.cpp input.cpp controls.cpp panels.cpp paint.cpp coaster.cpp)
+add_library(phosphor STATIC studio.cpp input.cpp controls.cpp panels.cpp library.cpp paint.cpp coaster.cpp)
 target_include_directories(phosphor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(phosphor PUBLIC typeset desk)
 

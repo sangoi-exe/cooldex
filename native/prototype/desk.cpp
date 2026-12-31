@@ -1,7 +1,6 @@
 #include "desk.h"
 
 #include <algorithm>
-#include <filesystem>
 #include <stdexcept>
 #include <utility>
 
@@ -89,6 +88,17 @@ void Desk::cancel_login(std::string reason) {
     request("account/login/cancel", {{"loginId", pending_login.id}});
 }
 
+void Desk::retire_delivery(Word slot) {
+    auto& c = conversations.at(slot - 1);
+    fact({Q_DISCONNECT, slot});
+    // This window never reconnects a retired slot. Recover only text that
+    // never left the local queue; attempted transmissions stay in history.
+    for (auto& [id, text] : c.queued)
+        restored.push_back({slot, Q_PROMPT, std::move(text)});
+    c.queued.clear();
+    c.offline = true;
+}
+
 void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
     auto& current = current_thread();
@@ -107,7 +117,7 @@ void Desk::disconnect(std::string reason) {
     abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
-        fact({Q_DISCONNECT, slot});
+        retire_delivery(slot);
         stop_observing(c);
         for (const auto& [id, delivery] : c.awaiting_receipt) {
             c.entries[delivery.entry].status = "Unconfirmed";
@@ -116,8 +126,9 @@ void Desk::disconnect(std::string reason) {
         if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
         c.prompts.clear();
         c.running = c.stopping = 0;
-        c.offline = true;
     }
+    loading_project.reset();
+    projects.loading = false;
     account = "offline";
     notice = std::move(reason);
     pending_login = {};
@@ -127,30 +138,25 @@ void Desk::disconnect(std::string reason) {
 
 Result Desk::open(Conversation next) {
     if (account != "ready") return denied("Sign in with ChatGPT to get started.");
+    if (resuming()) return denied("Wait for the saved project to open.");
     if (current_thread().starting || current_thread().running) return denied("Wait for the response or stop the turn.");
     if (conversations.size() == QUEUE_THREADS) return denied("This window can hold up to eight conversations.");
     conversations.push_back(std::move(next));
     return act("focus", conversations.size());
 }
 
-Result Desk::open_project(const std::string& path, ProjectTools tools) {
-    namespace fs = std::filesystem;
-    std::error_code error;
-    if (!fs::path(path).is_absolute()) return denied("Enter the folder’s absolute Linux path.");
-    const auto resolved = fs::canonical(path, error);
-    if (error || !fs::is_directory(resolved, error)) return denied("The project folder is unavailable.");
-    if (resolved != path) return denied("The folder now points elsewhere. Go back and check the new path.");
-    const auto base = fs::path(profile).parent_path();
-    auto contains = [](const fs::path& parent, const fs::path& child) {
-        return std::mismatch(parent.begin(), parent.end(), child.begin(), child.end()).first == parent.end();
-    };
-    if (contains(base, resolved) || contains(resolved, base))
-        return denied("Choose a folder separate from Cooldex’s private data.");
-    Conversation next;
-    next.project = path;
-    next.title = resolved.filename().string();
-    next.project_tools = tools;
-    return open(std::move(next));
+bool Desk::can_send() const {
+    const auto& c = conversations[selected - 1];
+    return account == "ready" && !resuming() && !c.offline && !c.hold && !c.starting && !c.main_turn() && c.queued.empty();
+}
+
+bool Desk::can_queue() const {
+    const auto& c = conversations[selected - 1];
+    return account == "ready" && !resuming() && !c.offline && !c.hold && !c.stopping && (c.starting || c.main_turn());
+}
+
+bool Desk::can_steer() const {
+    return can_queue() && conversations[selected - 1].running;
 }
 
 Result Desk::act(const std::string& action, Word slot, const std::string& value, Word token) {
@@ -175,6 +181,7 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     if (action == "new") return open({});
     auto& c = current_thread();
     if (action == "focus") {
+        if (resuming()) return denied("Wait for the saved project to open.");
         if (c.starting || c.running) return denied("Wait for the response or stop the turn.");
         selected = slot;
         fact({Q_FOCUS, selected, account == "ready" && !current_thread().offline});
@@ -183,11 +190,12 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     }
     if (slot != selected) return denied("Open the conversation first.");
     if (action == "stop" && c.main_turn() && (!token || token == c.main_turn()) && !c.stopping) {
-        if (c.running) {
+        if (!c.offline) {
             auto effect = fact({Q_ESC, slot});
             if (effect.kind != Q_INTERRUPT) return denied("There’s no active turn to stop.");
             c.stopping = effect.attempt;
         } else {
+            // A quarantined start has no reducer binding for its observed wake.
             c.stopping = c.automatic->token;
         }
         request("turn/interrupt", {{"threadId", c.thread_id}, {"turnId", c.running ? turn_id : c.automatic->id}}, c.main_turn());
@@ -196,13 +204,26 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     if (account != "ready" || c.offline) return denied("You can’t send messages in this conversation.");
     if (action == "respond" || action == "skip") return respond(token, value, action == "skip");
     if (action == "steer") {
-        if (c.project.empty() || !c.running || c.running != token || c.stopping)
+        if (!can_steer() || c.running != token)
             return denied("You can’t intervene in this turn. Your draft is still here.");
         return submit(value, true);
     }
+    if (action == "queue") {
+        if (!can_queue() || token != (c.starting ? c.starting : c.main_turn()))
+            return denied("You can’t queue for this turn. Your draft is still here.");
+        if (value.find_first_not_of(" \t\r\n") == std::string::npos) return denied("Enter a message first.");
+        Event input{Q_TAB, slot, ++sequence, Q_PROMPT};
+        Effect effect{};
+        auto result = cooldex_queue_step(&book, &input, &effect);
+        if (result == Q_FULL) return denied("The queue is full. Your draft is still here.");
+        if (result != Q_OK || effect.kind != Q_NONE) throw std::logic_error("Expected local queue admission");
+        c.queued.emplace(input.value, value);
+        notice.clear();
+        return {};
+    }
     if (action == "send") {
-        if (c.starting || c.running) return denied("Wait for the response. Your draft is still here.");
         if (c.hold) return denied("Select Release before sending.");
+        if (!can_send()) return denied("Wait for the response or queued messages. Your draft is still here.");
         return submit(value, false);
     }
     if (action == "release" && token && token == c.hold) {
@@ -262,6 +283,8 @@ void Desk::reply(const Request& pending, const Json& frame) {
         if (status != "canceled" && status != "notFound")
             return disconnect("Invalid cancellation response.");
         read_account();
+    } else if (method == "config/read" || method == "thread/list" || method == "thread/resume" || method == "thread/turns/list") {
+        project_reply(pending, frame);
     } else {
         turn_reply(pending, frame);
     }

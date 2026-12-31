@@ -29,59 +29,6 @@ bool definite_refusal(const Json& frame) {
     return code == -32600 || code == -32602 || code == -32001;
 }
 
-Json environment(const std::string& path) {
-    return Json::array({{{"environmentId", "local"}, {"cwd", path}, {"runtimeWorkspaceRoots", Json::array({path})}}});
-}
-
-Json thread_options(const Conversation& c, const std::string& work) {
-    const auto& project = c.project;
-    if (project.empty()) {
-        return {{"ephemeral", true}, {"cwd", work}, {"environments", Json::array()},
-                {"approvalPolicy", "never"}, {"sandbox", "read-only"}};
-    }
-    // An explicit trust level prevents a writable start from implicitly
-    // trusting the repository and loading its host-side project config.
-    Json config{
-        {"projects", {{project, {{"trust_level", "untrusted"}}}}},
-        {"sandbox_workspace_write.network_access", false},
-        {"sandbox_workspace_write.exclude_tmpdir_env_var", true},
-        {"sandbox_workspace_write.exclude_slash_tmp", true},
-        {"features.shell_tool", true},
-        {"tools.experimental_request_user_input.enabled", true},
-        {"features.default_mode_request_user_input", true},
-        {"features.send_message_to_user_async", true},
-    };
-    // The hosted model reserves collaboration.spawn_agent for a different
-    // schema. Use the fork's native namespace for its extended V2 tools.
-    if (c.project_tools.subagents)
-        config["features.multi_agent_v2"] = {{"enabled", true}, {"tool_namespace", "agents"}};
-    if (c.project_tools.web) {
-        config["web_search"] = "live";
-        config["features.standalone_web_search"] = true;
-    }
-    return {{"ephemeral", true}, {"cwd", project}, {"runtimeWorkspaceRoots", Json::array({project})},
-            {"environments", environment(project)}, {"approvalPolicy", "on-request"},
-            {"approvalsReviewer", "user"}, {"sandbox", "workspace-write"}, {"config", std::move(config)}};
-}
-
-bool matches_scope(const Json& result, const std::string& project, const std::string& work) {
-    const auto& thread = result.at("thread");
-    const auto& sandbox = result.at("sandbox");
-    const auto& cwd = project.empty() ? work : project;
-    if (thread.at("ephemeral") != true || thread.at("canAcceptDirectInput") != true ||
-        thread.at("cwd") != cwd || result.at("cwd") != cwd || sandbox.at("networkAccess") != false)
-        return false;
-    if (project.empty()) {
-        return thread.at("environments") == Json::array() && result.at("approvalPolicy") == "never" &&
-               sandbox.at("type") == "readOnly";
-    }
-    return result.at("runtimeWorkspaceRoots") == Json::array({project}) &&
-           thread.at("environments") == environment(project) &&
-           result.at("approvalPolicy") == "on-request" && result.at("approvalsReviewer") == "user" &&
-           sandbox.at("type") == "workspaceWrite" && sandbox.at("writableRoots") == Json::array() &&
-           sandbox.at("excludeTmpdirEnvVar") == true && sandbox.at("excludeSlashTmp") == true;
-}
-
 Json turn_input(const Conversation& thread, const Entry& entry, const Prompt* question) {
     Json params{{"threadId", thread.thread_id}, {"clientUserMessageId", client_id(entry.attempt)}};
     std::string text = entry.text;
@@ -117,10 +64,7 @@ Effect Desk::fact(Event event) {
 }
 
 Result Desk::submit(const std::string& text, bool intervene, const Prompt* answer) {
-    if (current_thread().automatic_target())
-        return {false, "The agent resumed work. Your draft is still here."};
-    auto first = text.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return {false, "Enter a message first."};
+    if (text.find_first_not_of(" \t\r\n") == std::string::npos) return {false, "Enter a message first."};
     Event input{Word(intervene ? Q_INTERVENE : Q_ENTER), selected, ++sequence, Word(answer ? Q_ANSWER : Q_PROMPT)};
     Effect effect{};
     auto result = cooldex_queue_step(&book, &input, &effect);
@@ -130,9 +74,9 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
 
     auto& c = current_thread();
     notice.clear();
-    const auto index = c.add({"user", text, intervene ? intervention_pending : "Starting", effect.id, effect.attempt});
-    if (answer) pending_answers.emplace(effect.attempt, *answer);
     if (intervene) {
+        const auto index = c.add({"user", text, intervention_pending, effect.id, effect.attempt});
+        if (answer) pending_answers.emplace(effect.attempt, *answer);
         auto params = turn_input(c, c.entries[index], answer);
         params["expectedTurnId"] = turn_id;
         c.awaiting_receipt.emplace(client_id(effect.attempt), Delivery{turn_id, index});
@@ -140,12 +84,35 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
         return {};
     }
 
-    prompt = index;
-    c.starting = effect.attempt;
-    if (prompt == 0 && c.project.empty()) c.title = text.substr(first, text.find_first_of("\r\n", first) - first);
-    if (c.thread_id.empty()) request("thread/start", thread_options(c, work));
-    else start_turn();
+    begin_start(effect, text, answer);
     return {};
+}
+
+void Desk::dispatch_queued() {
+    auto& c = current_thread();
+    if (account != "ready" || resuming() || c.offline || c.starting || c.main_turn()) return;
+    while (!c.queued.empty()) {
+        const auto effect = fact({Q_POLL, selected});
+        if (effect.kind == Q_NONE) return;
+        auto edit = c.queued.extract(effect.id);
+        if (edit.empty() || effect.source != Q_PROMPT) throw std::logic_error("Missing queued prompt");
+        if (effect.kind == Q_START) return begin_start(effect, std::move(edit.mapped()));
+        if (effect.kind != Q_RESTORE || effect.attempt) throw std::logic_error("Expected an unsent edit");
+        restored.push_back({selected, effect.source, std::move(edit.mapped())});
+    }
+}
+
+void Desk::begin_start(Effect effect, std::string text, const Prompt* answer) {
+    auto& c = current_thread();
+    if (c.entries.empty() && c.project.empty()) {
+        const auto first = text.find_first_not_of(" \t\r\n");
+        c.title = text.substr(first, text.find_first_of("\r\n", first) - first);
+    }
+    prompt = c.add({"user", std::move(text), "Starting", effect.id, effect.attempt});
+    if (answer) pending_answers.emplace(effect.attempt, *answer);
+    c.starting = effect.attempt;
+    if (c.thread_id.empty()) request("thread/start", thread_options(c));
+    else start_turn();
 }
 
 void Desk::start_turn() {
@@ -215,8 +182,8 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
     auto& c = conversations.at(pending.slot - 1);
     if (pending.method == "turn/interrupt") {
         if (pending.token == c.main_turn() && c.stopping && frame.contains("error")) {
+            if (!c.offline) fact({Q_INTERRUPT_REFUSED, pending.slot, c.stopping});
             if (c.running) {
-                fact({Q_INTERRUPT_REFUSED, pending.slot, c.stopping});
                 notice = "The server declined the stop request. The turn is still running.";
             } else {
                 c.add({"system", "The server declined the stop request.", ""});
@@ -231,18 +198,17 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         auto id = result.at("thread").at("id").get<std::string>();
         if (id.empty() || std::any_of(conversations.begin(), conversations.end(),
                                       [&](const auto& other) { return other.thread_id == id; }) ||
-            !matches_scope(result, c.project, work))
+            !matches_scope(result, c.project))
             return disconnect("The server didn’t confirm permissions. No text was sent.");
         c.thread_id = std::move(id);
         return start_turn();
     }
     if (frame.contains("error")) {
         if (definite_refusal(frame)) return refuse_start();
-        fact({Q_DISCONNECT, selected});
+        retire_delivery(selected);
         c.entries.at(prompt).status = "Unconfirmed";
         c.touch(prompt);
         c.add({"system", "Delivery is uncertain. Copy your text and start another conversation.", ""});
-        c.offline = true;
         c.starting = 0;
         replay_early();
         return;
@@ -284,6 +250,8 @@ void Desk::turn_event(const Json& frame) {
         if (!c.project_turns.emplace(id, *root).second) return;
         auto row = c.add({"system", "The agent resumed this project automatically.", c.running ? "Awaiting result" : "Running"});
         c.automatic = AutomaticTurn{id, ++sequence, row, {}};
+        if (!c.running && !c.offline)
+            fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, c.automatic->token});
         return;
     }
     const auto& id = method == "turn/completed" ? params.at("turn").at("id") : params.at("turnId");
@@ -357,7 +325,10 @@ void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
     if (status != "completed" && status != "interrupted" && status != "failed")
         return disconnect("The server didn’t confirm the end of the turn.");
     auto outcome = status == "completed" ? Activity::Complete : Activity::Stopped;
+    Word terminal = status == "interrupted" ? Q_INTERRUPTED : Q_COMPLETED;
     if (automatic) {
+        if (!c.running && !c.offline)
+            fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, c.automatic->token});
         c.automatic->activity.settle_unfinished_tools(c);
         auto index = c.automatic->entry;
         if (status == "completed") c.entries[index].status = "Completed";
@@ -371,8 +342,8 @@ void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
         }
         return;
     }
-    Word terminal = status == "interrupted" ? Q_INTERRUPTED : Q_COMPLETED;
     fact({terminal, selected, c.running});
+    if (c.automatic) fact({Q_OBSERVED, selected, c.automatic->token});
     c.terminal = outcome;
     for (const auto& [id, delivery] : c.awaiting_receipt) {
         if (delivery.turn != turn_id) continue;

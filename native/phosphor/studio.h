@@ -20,10 +20,18 @@ using Rect = SDL_Rect;
 using cooldex::Word;
 
 struct Post {
-    static constexpr int textTop = 44;
+    static constexpr int gap = 12;
     Flow body;
-    int top = 0;
+    int top = 0, textTop = 0;
+    int foldAt = 0, foldRows = 0;
+    bool expanded = false;
     Selection selection;
+
+    int hidden() const { return expanded ? 0 : foldRows; }
+    int visibleRows() const { return body.count() - hidden() + (hidden() ? 1 : 0); }
+    int displayRow(int row) const;
+    int sourceRow(int row) const;
+    void measure(const cooldex::Entry& entry);
 };
 
 // A command can keep growing above an already selected intervention.
@@ -53,8 +61,8 @@ struct View : Editor {
 };
 
 enum class Action {
-    None, New, Project, Switch, Submit, Intervene, Stop, Release, Minus, Plus, Scale, Copy,
-    Latest, Help, Find, Saved, Login, Link, Cancel, Pending, Option, Back
+    None, New, Project, Sessions, Submit, Steer, Queue, Stop, Release, Minus, Plus, Scale, Copy,
+    Latest, Help, Find, Saved, Login, Link, Cancel, Pending, Option, Back, Fold, More, Settings
 };
 
 struct Control {
@@ -65,13 +73,19 @@ struct Control {
 };
 
 struct Layout {
-    int width, height, rail, inset;
-    Rect feed, composer, input;
-    int textWidth() const { return composer.w - 40; }
-    int messageX() const { return composer.x + 20; }
+    int width, height, inset;
+    Rect feed, dock, composer, input;
+    int trackScale() const { return width >= 960 ? 2 : 1; }
+    int historyWidth() const { return width - 2 * inset; }
+    int textWidth() const { return historyWidth() - 64; }
+    int messageX() const { return inset + 28; }
+    int toolEdge() const { return width - inset; }
+    int activityEdge(bool stopping, bool review, bool latest) const {
+        return width - inset - (stopping ? 94 : 0) - (review ? 120 : 0) - (latest ? 100 : 0);
+    }
 };
 
-enum class Pane { None, Help, Find, Picker, Drafts, Draft, Project, ConfirmProject, Inbox, Reply, Exit };
+enum class Pane { None, Help, Find, Picker, Drafts, Draft, Project, Inbox, Reply, Exit };
 
 struct Panel : Editor {
     Pane kind = Pane::None;
@@ -85,6 +99,11 @@ struct Panel : Editor {
     Rect box{}, content{}, input{};
     int rows = 0;
 
+    std::string folder, problem;
+    bool toolsEdited = false, settings = false;
+    std::vector<cooldex::Choice> directories;
+    bool library() const { return kind == Pane::Picker || kind == Pane::Project; }
+    Rect optionBox(int index) const;
     bool* projectOption(int index);
 };
 
@@ -100,6 +119,7 @@ public:
     std::vector<Rect> take_damage();
     Rect caretArea() const;
     bool done() const { return closing; }
+    bool quitting() const { return closing || panel.kind == Pane::Exit; }
 
 private:
     cooldex::Desk& desk;
@@ -115,13 +135,14 @@ private:
     std::string toast, composition, loginNote, findText;
     bool workspaceOpen = false, writing = true, closing = false, loginError = false;
     enum class Drag { None, Draft, History, Scrollbar } drag = Drag::None;
-    int thumbGrab = 0;
+    int thumbGrab = 0, pointerY = -1;
     Control hot, pressed, clickOrigin, focus;
     Word panelSerial = 0;
     struct Observation {
         size_t agents;
         Word automatic;
         bool lost;
+        size_t queued;
         bool operator==(const Observation&) const = default;
     };
     struct State {
@@ -134,6 +155,8 @@ private:
         bool operator==(const State&) const = default;
     };
     State seen{};
+    Word libraryRevision = 0;
+    bool attaching = false;
 
     const cooldex::Conversation& session() const { return desk.threads()[desk.current() - 1]; }
     View& chat() { return chats[desk.current() - 1]; }
@@ -143,7 +166,10 @@ private:
     Rect thumb() const;
     int topOf(const Post& post) const;
     int bottomOf(const Post& post) const;
+    bool overMessage(int index, int y) const;
+    Rect copyBox(const Post& post) const;
     void positionPosts(size_t first = 0);
+    void toggleOutput(size_t index);
     void arrange();
     void invalidate(Rect rect);
     void refresh();
@@ -170,6 +196,11 @@ private:
     void layoutPanel();
     void choose(int index);
     void filter();
+    void browse(const std::string& path);
+    void newProject();
+    void settings();
+    void libraryChanged();
+    void libraryChoice(int index);
     void reveal(int index);
     void find();
     const cooldex::Prompt* prompt(Word key) const;

@@ -20,11 +20,15 @@ struct Window {
     cooldex::Desk desk{"/private/profile", "/neutral", [] { return ""; }, [] {}};
     Studio studio{desk};
 
-    Window() {
+    explicit Window(bool picker = false) {
         studio.resize(width, height);
         reply({{"codexHome", "/private/profile"}});
         reply({{"account", {{"type", "chatgpt"}}}});
         studio.sync();
+        reply({{"layers", Json::array()}});
+        reply({{"data", Json::array()}, {"nextCursor", nullptr}});
+        studio.sync();
+        if (!picker) key(SDLK_ESCAPE);
     }
 
     void reply(Json result) {
@@ -62,6 +66,18 @@ struct Window {
         button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 615, clicks);
     }
 
+    void library_row(int row, int clicks = 1) {
+        auto field = studio.caretArea();
+        int y = field.y + field.h + 27 + row * 32;
+        button(SDL_EVENT_MOUSE_BUTTON_DOWN, 200, y, clicks);
+        button(SDL_EVENT_MOUSE_BUTTON_UP, 200, y, clicks);
+    }
+
+    void click(int x, int y) {
+        button(SDL_EVENT_MOUSE_BUTTON_DOWN, x, y, 1);
+        button(SDL_EVENT_MOUSE_BUTTON_UP, x, y, 1);
+    }
+
     void project_turn(cooldex::ProjectTools tools = {}) {
         expect(desk.open_project(folder, tools).accepted, "open project");
         studio.sync();
@@ -70,7 +86,7 @@ struct Window {
         Json roots = Json::array({folder});
         Json local = Json::array({{{"environmentId", "local"}, {"cwd", folder}, {"runtimeWorkspaceRoots", roots}}});
         reply({{"cwd", folder}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"}, {"runtimeWorkspaceRoots", roots},
-               {"thread", {{"id", "thread"}, {"ephemeral", true}, {"canAcceptDirectInput", true}, {"cwd", folder}, {"environments", local}}},
+               {"thread", {{"id", "thread"}, {"ephemeral", false}, {"canAcceptDirectInput", true}, {"cwd", folder}, {"environments", local}}},
                {"sandbox", {{"type", "workspaceWrite"}, {"writableRoots", Json::array()}, {"networkAccess", false},
                             {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}});
         reply({{"turn", {{"id", "turn"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
@@ -85,16 +101,15 @@ struct Window {
 };
 
 void project_clicks() {
-    Window w;
-    w.key(SDLK_O, SDL_KMOD_CTRL);
-    w.type(w.folder.c_str());
-    w.last_option(1);
-    w.last_option(2);
+    Window w(true);
+    w.library_row(1);
+    w.library_row(0, 2);
     expect(w.desk.threads().size() == 1, "double-click admitted the project");
-    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 577, 1);
-    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 577, 1);
+    w.click(970, 47);
+    w.click(200, 152);
     expect(w.desk.threads().size() == 1, "web toggle admitted the project");
-    w.last_option(1);
+    w.click(1090, 47);
+    w.library_row(0);
     expect(w.desk.current() == 2 && w.desk.threads()[1].project == w.folder, "fresh project confirmation");
     const auto tools = w.desk.threads()[1].project_tools;
     expect(!tools.subagents && tools.web, "web alone by pointer");
@@ -103,25 +118,22 @@ void project_clicks() {
 void project_keys() {
     Window w;
     w.studio.resize(640, 480);
-    auto review = [&] {
-        w.key(SDLK_O, SDL_KMOD_CTRL);
-        w.type(w.folder.c_str());
-        w.key(SDLK_RETURN);
-    };
-    review();
-    w.key(SDLK_DOWN);
+    w.key(SDLK_O, SDL_KMOD_CTRL);
+    const auto empty = w.studio.caretArea().x;
+    w.key(SDLK_COMMA, SDL_KMOD_CTRL);
     w.key(SDLK_SPACE);
+    w.type(" ");
     w.key(SDLK_TAB);
     w.key(SDLK_RETURN);
     expect(w.desk.threads().size() == 1 && w.desk.take_output().empty(), "toggles must not open or send");
+    w.key(SDLK_ESCAPE);
+    expect(w.studio.caretArea().x == empty, "a Settings shortcut leaked into the folder filter");
     w.key(SDLK_DOWN);
-    w.key(SDLK_SPACE);
-    expect(w.desk.threads().size() == 1, "space must not open a project");
     w.key(SDLK_RETURN);
     const auto tools = w.desk.threads().at(1).project_tools;
     expect(tools.subagents && tools.web, "enable both by keyboard");
-    review();
-    w.key(SDLK_UP);
+    w.key(SDLK_O, SDL_KMOD_CTRL);
+    w.key(SDLK_DOWN);
     w.key(SDLK_RETURN);
     const auto& reopened = w.desk.threads().at(2);
     expect(reopened.project == w.folder && !reopened.project_tools.subagents && !reopened.project_tools.web,
@@ -146,6 +158,22 @@ void approval_clicks() {
            "a fresh decision must approve exactly once");
 }
 
+void delayed_defaults() {
+    Window w;
+    w.key(SDLK_F2);
+    w.key(SDLK_O, SDL_KMOD_CTRL);
+    w.key(SDLK_DOWN);
+    w.key(SDLK_RETURN);
+    expect(w.desk.current() == 1, "opened with provisional project defaults");
+    Json layer{{"name", {{"type", "user"}, {"file", "/private/profile/config.toml"}, {"profile", nullptr}}},
+               {"config", {{"web_search", "live"}}}};
+    w.reply({{"layers", Json::array({layer})}});
+    w.reply({{"data", Json::array()}, {"nextCursor", nullptr}});
+    w.studio.sync();
+    w.library_row(0);
+    expect(w.desk.current() == 2 && w.desk.threads()[1].project_tools.web, "private default not applied after loading");
+}
+
 void held_send() {
     Window w;
     w.type("first");
@@ -153,16 +181,40 @@ void held_send() {
     w.key(SDLK_N, SDL_KMOD_CTRL);
     w.type("second");
     w.key(SDLK_1, SDL_KMOD_CTRL);
-    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 1080, 710, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 1080, 734, 1);
     w.key(SDLK_2, SDL_KMOD_CTRL);
-    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 1080, 710, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 1080, 734, 1);
     expect(w.desk.current() == 2 && w.desk.take_output().empty(), "held send crossed slots");
     w.key(SDLK_1, SDL_KMOD_CTRL);
     expect(w.studio.caretArea().x == firstCaret, "first draft was lost");
     w.key(SDLK_2, SDL_KMOD_CTRL);
-    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 1080, 710, 1);
-    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 1080, 710, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 1080, 734, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 1080, 734, 1);
     expect(w.desk.threads()[1].entries.at(0).text == "second", "fresh send must retain the second draft");
+}
+
+void steer_and_queue() {
+    for (bool mouse : {false, true}) {
+        Window w;
+        w.project_turn();
+        w.type("later");
+        if (mouse) w.click(1110, 721);
+        else w.key(SDLK_TAB);
+        const auto& c = w.desk.threads()[1];
+        expect(w.desk.take_output().empty() && c.queued.size() == 1 && c.queued.begin()->second == "later",
+               "Queue must leave the edit local");
+        w.type("now");
+        if (mouse) w.click(1024, 721);
+        else w.key(SDLK_RETURN);
+        auto calls = w.desk.take_output();
+        expect(calls.size() == 1 && calls[0].at("method") == "turn/steer" &&
+               calls[0].at("params").at("expectedTurnId") == "turn" &&
+               calls[0].at("params").at("input").at(0).at("text") == "now", "Steer must target the active turn");
+        w.key(SDLK_Q, SDL_KMOD_CTRL);
+        expect(w.studio.quitting() && !w.studio.done(), "queued edit needs exit confirmation");
+        w.key(SDLK_ESCAPE);
+        expect(c.queued.size() == 1 && !w.studio.quitting(), "canceling exit must keep the edit");
+    }
 }
 
 struct Image {
@@ -181,6 +233,81 @@ struct Image {
         return std::memcmp(surface->pixels, other.surface->pixels, surface->pitch * surface->h) == 0;
     }
 };
+
+void session_status() {
+    Window w;
+    w.project_turn();
+    w.key(SDLK_F2);
+    w.reply({{"layers", Json::array()}});
+    w.reply({{"data", Json::array()}, {"nextCursor", nullptr}});
+    w.studio.sync();
+    Image running, ended;
+    running.full(w.studio);
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.studio.sync();
+    ended.full(w.studio);
+    expect(!(running == ended) && w.desk.take_output().empty(), "session status must update without another list request");
+}
+
+void copy_hover() {
+    Window w;
+    w.project_turn();
+    Image partial, full;
+    partial.draw(w.studio);
+    auto copyArea = [](const Image& image) {
+        std::vector<std::uint32_t> area;
+        for (int y = 74; y < 95; ++y) {
+            auto* row = static_cast<std::uint32_t*>(image.surface->pixels) + y * image.surface->pitch / 4;
+            area.insert(area.end(), row + 1130, row + 1160);
+        }
+        return area;
+    };
+    auto latest = copyArea(partial);
+    w.receive("item/completed", {{"item", {{"type", "agentMessage"}, {"id", "a"}, {"text", "Next"}}}});
+    w.studio.sync();
+    partial.draw(w.studio);
+    const auto quiet = copyArea(partial);
+    expect(quiet != latest, "older copy icon did not retire on append");
+    SDL_Event event{};
+    event.motion.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.x = 130;
+    event.motion.y = 100;
+    w.studio.event(event);
+    partial.draw(w.studio);
+    expect(copyArea(partial) == latest, "hover over the text should reveal its copy icon");
+    event.motion.y = 200;
+    w.studio.event(event);
+    partial.draw(w.studio);
+    full.full(w.studio);
+    expect(partial == full && copyArea(partial) == quiet, "copy icon survived pointer movement");
+}
+
+void folded_output() {
+    Window w;
+    w.project_turn();
+    const std::string output = "one\ntwo\nthree\nneedle\nfive\nsix\nseven\neight";
+    Json command{{"type", "commandExecution"}, {"id", "cmd"}, {"cwd", w.folder}, {"command", "inspect"},
+                 {"status", "completed"}, {"exitCode", 0}, {"aggregatedOutput", output}};
+    w.receive("item/completed", {{"item", command}});
+    w.studio.sync();
+    Image folded, expanded, result;
+    folded.draw(w.studio);
+    w.click(32, 141);
+    expanded.draw(w.studio);
+    expect(!(expanded == folded), "disclosure didn't reveal output");
+    w.click(32, 141);
+    result.full(w.studio);
+    expect(result == folded, "fold did not restore the original transcript");
+    w.key(SDLK_F, SDL_KMOD_CTRL);
+    w.type("needle");
+    w.key(SDLK_RETURN);
+    result.full(w.studio);
+    const auto* pixels = static_cast<const std::uint32_t*>(result.surface->pixels);
+    auto selected = std::count(pixels, pixels + Window::width * Window::height, 0xff226448);
+    expect(selected > 0 && !(result == expanded), "search must highlight a match in hidden output");
+    const auto& entry = w.desk.threads()[1].entries.back();
+    expect(entry.text.substr(entry.output_start) == output, "folding or searching modified source bytes");
+}
 
 void parked_search() {
     Window w;
@@ -208,7 +335,7 @@ void parked_search() {
     after.full(w.studio);
     // Only the feed should count: a failed lookup also changes the footer.
     auto feed = [](const Image& image) {
-        return static_cast<const char*>(image.surface->pixels) + 140 * image.surface->pitch;
+        return static_cast<const char*>(image.surface->pixels) + 62 * image.surface->pitch;
     };
     expect(std::memcmp(feed(before), feed(after), 480 * before.surface->pitch) != 0, "parked source was not highlighted");
     w.type("continue");
@@ -233,8 +360,7 @@ void parked_wake() {
     w.key(SDLK_2, SDL_KMOD_CTRL);
     expect(w.desk.current() == 2 && w.desk.threads()[1].automatic, "return to the resumed project");
     w.key(SDLK_RETURN);
-    w.key(SDLK_RETURN, SDL_KMOD_CTRL);
-    expect(w.desk.take_output().empty(), "Enter and Ctrl+Enter must not steer automatic work");
+    expect(w.desk.take_output().empty(), "Enter must not steer automatic work");
     w.key(SDLK_ESCAPE);
     const auto stop = w.desk.take_output();
     expect(stop.size() == 1 && stop.front().at("method") == "turn/interrupt" &&
@@ -262,8 +388,6 @@ void delayed_wake_terminal() {
     w.studio.sync();
     w.type("change direction");
     w.key(SDLK_RETURN);
-    expect(w.desk.take_output().empty(), "ordinary Enter must keep the draft");
-    w.key(SDLK_RETURN, SDL_KMOD_CTRL);
     auto steer = w.desk.take_output();
     expect(steer.size() == 1 && steer[0].at("method") == "turn/steer" &&
            steer[0].at("params").at("expectedTurnId") == "new" &&
@@ -302,7 +426,7 @@ void search_during_output() {
     w.receive("item/started", {{"item", command}});
     w.studio.sync();
     w.type("seguir até o fim");
-    w.key(SDLK_RETURN, SDL_KMOD_CTRL);
+    w.key(SDLK_RETURN);
     w.key(SDLK_F, SDL_KMOD_CTRL);
     w.type("até");
     w.key(SDLK_RETURN);
@@ -352,7 +476,9 @@ int main() {
         return 1;
     }
     int failures = 0;
-    for (auto test : {project_clicks, project_keys, approval_clicks, held_send, parked_search, parked_wake, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
+    for (auto test : {project_clicks, project_keys, delayed_defaults, approval_clicks, held_send, steer_and_queue,
+                      session_status, copy_hover, folded_output, parked_search,
+                      parked_wake, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

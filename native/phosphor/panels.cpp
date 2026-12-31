@@ -1,14 +1,8 @@
 #include "studio.h"
 
-#include <filesystem>
 #include <utility>
 
 namespace phosphor {
-namespace {
-bool includes(const std::string& text, const std::string& query) {
-    return SDL_strcasestr(text.c_str(), query.c_str()) != nullptr;
-}
-} // namespace
 
 const cooldex::Prompt* Studio::prompt(Word key) const {
     const auto& prompts = session().prompts;
@@ -38,14 +32,17 @@ void Studio::show(Pane pane, Word key) {
     case Pane::Help:
         panel.title = "Shortcuts";
         body = "Ctrl+N   Just Chatting (no project)\nCtrl+O   Open project in agent mode\n"
-               "F2       Choose a chat by name or number\nCtrl+1–8     Switch chats\n"
+               "F2       Find open and saved sessions\nCtrl+,   Project settings in the browser\nCtrl+1–8     Switch open sessions\n"
                "Ctrl+F   Find in chat    F3   Find next\nF7       Recovered drafts\n"
                "F8       Questions and approvals\n\n"
-               "Enter    Send       Shift+Enter   New line\nCtrl+Enter   Intervene in a project turn you started\n"
-               "Esc      Close panel or stop the main turn\nTab / Shift+Tab   Move focus\n"
+               "Enter    Send or steer a turn you started, even in Just Chatting\n"
+               "Tab      Queue during a turn    Shift+Enter   New line\n"
+               "Automatic turns: Queue or Stop only\n"
+               "Esc      Close panel or stop the main turn\nShift+Tab   Cycle focus    Tab   Next in panel\n"
                "Ctrl+Z / Ctrl+Shift+Z   Undo / redo\nCtrl+C / Ctrl+V   Copy / paste\n"
                "PgUp / PgDn   Scroll    Ctrl+End   Jump to end\nCtrl++ / Ctrl+- / Ctrl+0   Text zoom\n"
-               "Ctrl+Q   Quit\n\nChats are temporary. Release lets you send again. It does not resend your message.";
+               "Ctrl+Q   Quit\n\nProjects keep history. Just Chatting and queued messages stay in this window only. "
+               "Release lets you send again. It does not resend your message.";
         break;
     case Pane::Find:
         panel.title = "Find in chat";
@@ -56,11 +53,10 @@ void Studio::show(Pane pane, Word key) {
         choices.push_back({"Find", ""});
         break;
     case Pane::Picker:
-        panel.title = "Chats";
+        panel.title = "Sessions";
         panel.field = true;
-        body = "Filter by name or number. Use ↑ and ↓ to choose.";
-        filter();
-        break;
+        desk.refresh_projects();
+        return libraryChanged();
     case Pane::Drafts:
         panel.title = "Recovered drafts";
         body = chat().saved.empty() ? "No recovered drafts in this chat." : "Choose a draft to review.";
@@ -71,17 +67,7 @@ void Studio::show(Pane pane, Word key) {
         body = chat().saved.at(key);
         choices = {{"Edit this draft and save the current one", ""}, {"Copy", ""}};
         break;
-    case Pane::Project:
-        panel.title = "Open project";
-        panel.field = true;
-        body = "Paste the absolute path to a Linux folder.\n\n"
-               "The agent can run commands, edit the project and read files outside the folder. "
-               "Commands start without network access. You decide on each exception.";
-        choices.push_back({"Review folder", ""});
-        break;
-    case Pane::ConfirmProject:
-        panel.title = "Agent project";
-        break;
+    case Pane::Project: return newProject();
     case Pane::Inbox:
         panel.title = "Review";
         body = session().prompts.empty() ? "No pending requests." : "Choose a request to review.";
@@ -109,14 +95,17 @@ void Studio::show(Pane pane, Word key) {
     }
     case Pane::Exit: {
         panel.title = "Quit Cooldex?";
-        body = "You’ll lose temporary chats and drafts. Quitting won’t clear saved sign-in details.";
+        body = "Saved project history and sign-in details stay. You’ll lose temporary chats and unsaved drafts.";
+        if (std::ranges::any_of(seen.work, &Observation::queued))
+            body += "\nUnsent queued messages exist only in this window and will be discarded.";
         if (session().running || session().starting || std::ranges::any_of(seen.work, &Observation::automatic))
             body += "\n\nA main turn is active. Quitting may not stop it.";
         if (std::ranges::any_of(seen.work, &Observation::agents))
             body += "\n\nSubagents are running. Quitting may not stop them.";
         if (std::ranges::any_of(seen.work, &Observation::lost))
             body += "\n\nConnection lost. Some work may still be running.";
-        if (!session().prompts.empty()) body += "\nYou have pending questions or approvals.";
+        if (std::ranges::any_of(desk.threads(), [](const auto& c) { return !c.prompts.empty(); }))
+            body += "\nYou have pending questions or approvals.";
         choices = {{"Stay", ""}, {"Quit and discard", ""}};
         panel.focus = 0;
         break;
@@ -127,17 +116,25 @@ void Studio::show(Pane pane, Word key) {
 }
 
 void Studio::layoutPanel() {
-    const int width = std::min(760, layout.width - 48);
-    const int height = std::min(570, layout.height - 48);
+    const bool library = panel.library();
+    const int width = library ? layout.width - 40 : std::min(760, layout.width - 48);
+    const int height = library ? layout.height - 40 : std::min(570, layout.height - 48);
     panel.box = {(layout.width - width) / 2, (layout.height - height) / 2, width, height};
-    int x = panel.box.x + 24, y = panel.box.y + 62;
-    int rowLimit = (height - 136 - (panel.field ? type.step + 24 : 0)) / 64;
-    panel.rows = std::min(static_cast<int>(panel.actions.size()), std::max(1, rowLimit));
+    int x = panel.box.x + 24, y = panel.box.y + (library ? 52 : 62);
     int fieldHeight = panel.field ? type.step + 24 : 0;
-    int bodyHeight = height - 118 - 38 * panel.rows - fieldHeight;
+    panel.info.wrap(type, width - 48);
+    int rowLimit = (height - 136 - fieldHeight) / 64;
+    int bodyHeight;
+    if (library) {
+        int room = height - 92 - fieldHeight;
+        int info = panel.info.bytes.empty() ? 0 : panel.info.count() * type.step;
+        bodyHeight = std::min(info, std::max(type.step, room - 5 * 32)) + 8;
+        rowLimit = (room - bodyHeight) / 32;
+    }
+    panel.rows = std::min(static_cast<int>(panel.actions.size()), std::max(1, rowLimit));
+    if (!library) bodyHeight = height - fieldHeight - 118 - 38 * panel.rows;
     panel.content = {x, y, width - 48, bodyHeight};
     panel.input = {x + 10, y + bodyHeight + 12, width - 68, type.step};
-    panel.info.wrap(type, panel.content.w);
     panel.scroll = std::clamp(panel.scroll, 0, std::max(0, panel.info.count() * type.step - bodyHeight));
     if (panel.field) {
         panel.draft.wrap(type, editWidth());
@@ -146,23 +143,22 @@ void Studio::layoutPanel() {
     reveal(panel.focus);
 }
 
-void Studio::filter() {
-    panel.actions.clear();
-    int n = 0;
-    for (const auto& c : desk.threads()) {
-        std::string label = "T0" + std::to_string(++n) + "   " + c.title;
-        if (includes(label, panel.draft.bytes))
-            panel.actions.push_back({label, std::to_string(n)});
-    }
-    panel.first = 0;
-    panel.focus = -1;
+Rect Panel::optionBox(int index) const {
+    int top = library() ? input.y + input.h + 12 : box.y + box.h - 42 - 38 * rows;
+    if (settings) top = content.y + content.h;
+    return {box.x + 24, top + (library() ? 32 : 38) * (index - first), box.w - 48, library() ? 30 : 34};
 }
 
 void Studio::reveal(int index) {
     panel.focus = index;
+    const auto previous = panel.first;
     if (index >= 0 && panel.rows > 0)
         panel.first = std::clamp(panel.first, index - panel.rows + 1, index);
     panel.first = std::min(panel.first, std::max(0, static_cast<int>(panel.actions.size()) - panel.rows));
+    if (panel.library() && panel.first != previous) {
+        ++panelSerial;
+        cancelPointer();
+    }
     refresh();
 }
 
@@ -179,9 +175,13 @@ void Studio::find() {
             auto* result = SDL_strcasestr(start + offset, findText.c_str());
             if (!result) continue;
             int match = static_cast<int>(result - start);
-            view.select({i, match}, {i, match + static_cast<int>(findText.size())});
+            int end = match + static_cast<int>(findText.size());
+            int row = post.body.rowAt(match);
+            if (post.hidden() && row < post.foldAt + post.hidden() && post.body.rowAt(end - 1) >= post.foldAt)
+                toggleOutput(i);
+            view.select({i, match}, {i, end});
             writing = false;
-            scroll(post.top + Post::textTop + post.body.rowAt(match) * type.step - layout.feed.h / 3);
+            scroll(post.top + post.textTop + post.displayRow(row) * type.step - layout.feed.h / 3);
             refresh();
             return;
         }
@@ -189,14 +189,8 @@ void Studio::find() {
     flash("No matches in this chat.");
 }
 
-bool* Panel::projectOption(int index) {
-    if (kind != Pane::ConfirmProject) return nullptr;
-    if (index == 1) return &tools.subagents;
-    if (index == 2) return &tools.web;
-    return nullptr;
-}
-
 void Studio::choose(int index) {
+    if (panel.library()) return libraryChoice(index);
     if (index < 0 || index >= static_cast<int>(panel.actions.size())) return;
     const auto value = panel.actions[index].value;
     const Word key = panel.key;
@@ -205,47 +199,11 @@ void Studio::choose(int index) {
         if (index == 1) closing = true;
         dismiss();
         return;
-    case Pane::Project: {
-        namespace fs = std::filesystem;
-        std::error_code error;
-        const fs::path path(panel.draft.bytes);
-        if (!path.is_absolute() || !fs::is_directory(path, error))
-            return flash("Enter the absolute path to an existing folder.");
-        auto canonical = fs::canonical(path, error);
-        if (error) return flash("Couldn’t resolve the folder path.");
-        show(Pane::ConfirmProject);
-        panel.info.bytes = canonical.string() + "\nThe agent can edit here and read outside this folder.\n"
-            "Shell network off by default. F8 reviews exceptions.\n"
-            "No exceptions for subagents.\n"
-            "Stopping the turn may not stop subagents.";
-        panel.actions = {{"Change folder", ""},
-                         {"Subagents · Use quota and may edit project files", ""},
-                         {"Web search · May send recent chat text to the service", ""},
-                         {"Open as agent", canonical.string()}};
-        panel.focus = 0;
-        layoutPanel();
-        return;
-    }
-    case Pane::ConfirmProject: {
-        if (!index) return show(Pane::Project);
-        if (auto* allowed = panel.projectOption(index)) {
-            *allowed = !*allowed;
-            return reveal(index);
-        }
-        const auto result = desk.open_project(value, panel.tools);
-        if (!result.accepted) return flash(result.notice);
-        dismiss();
-        sync();
-        return;
-    }
     case Pane::Find:
         findText = panel.draft.bytes;
         if (findText.empty()) return;
         dismiss();
         return find();
-    case Pane::Picker:
-        if (act("focus", {}, 0, std::stoull(value))) dismiss();
-        return;
     case Pane::Inbox:
         return show(Pane::Reply, std::stoull(value));
     case Pane::Reply: {

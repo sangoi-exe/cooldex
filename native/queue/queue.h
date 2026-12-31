@@ -20,6 +20,7 @@
 #define Q_DISCONNECT 14
 #define Q_RECONNECT 15
 #define Q_INTERVENE 16
+#define Q_OBSERVED 17
 
 #define Q_PROMPT 0
 #define Q_ANSWER 1
@@ -87,6 +88,7 @@ struct Book {
 
 // Thread slots are 1-based. Enter/Tab/Intervene carry (occurrence, source), Started carries
 // (start attempt, turn), Focus carries writable (0/1), terminals carry turn.
+// Observed carries a standalone automatic turn without a local occurrence.
 // Receipt/Reject/Uncertain carry the message attempt. Release takes the refused
 // start attempt returned by Restore. InterruptRefused takes the Interrupt token
 // in its own sequence. Reconnect carries the reconciled turn (0 = idle).

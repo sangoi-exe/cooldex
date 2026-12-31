@@ -5,7 +5,7 @@
 
 namespace phosphor {
 namespace {
-constexpr int width = 126, summit = 36, tunnel = 70;
+constexpr int summit = 36, tunnel = 70;
 constexpr std::uint32_t bright = 0xff91ffb0, amber = 0xffffd386, red = 0xffff715f;
 
 int track(int x) {
@@ -68,9 +68,10 @@ bool Coaster::update(Ride state, std::uint64_t now_ms) {
     return visible(previous) != visible(nose) || lamp != signal(ride) || braking != (ride == Ride::Brake);
 }
 
-void Coaster::draw(const Canvas& canvas, int floor) const {
+void Coaster::draw(const Canvas& canvas, int left, int top, int scale) const {
+    const int floor = top + (height - 1) * scale;
     auto fill = [&](int x, int y, int w, int h, std::uint32_t color) {
-        phosphor_fill(&canvas, x * 2, floor - y * 2, w * 2, h * 2, color);
+        phosphor_fill(&canvas, left + x * scale, floor - y * scale, w * scale, h * scale, color);
     };
     auto dot = [&](int x, int y, std::uint32_t color) { fill(x, y, 1, 1, color); };
     for (int y = -12; y <= 12; ++y) {
@@ -116,7 +117,7 @@ void Coaster::draw(const Canvas& canvas, int floor) const {
     fill(39, 55, 3, 3, signal(ride));
     if (ride == Ride::Decision || ride == Ride::Brake) {
         constexpr std::uint8_t attention[] = {24, 24, 24, 24, 24, 0, 24, 0};
-        phosphor_glyph(&canvas, 77, floor - 130, 2, attention, ride == Ride::Decision ? amber : red);
+        phosphor_glyph(&canvas, left + 38 * scale, floor - 65 * scale, scale, attention, ride == Ride::Decision ? amber : red);
     }
 
     for (int offset : {0, 5, 10}) {

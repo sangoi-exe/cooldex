@@ -21,6 +21,29 @@ Ride ride(cooldex::Activity state) {
 }
 } // namespace
 
+void Post::measure(const cooldex::Entry& entry) {
+    textTop = entry.role == "agent" && entry.status.empty() ? 0 : 20;
+    foldRows = 0;
+    if (!entry.output_start || entry.output_start >= entry.text.size()) return;
+    // Fold output, never the working directory or a wrapped command.
+    const int first = body.rowAt(static_cast<int>(entry.output_start));
+    const int past = body.count() - (entry.text.back() == '\n' ? 1 : 0);
+    if (past - first <= 6) return;
+    foldAt = first + 2;
+    foldRows = past - first - 4;
+}
+
+int Post::displayRow(int row) const {
+    if (!hidden() || row < foldAt) return row;
+    if (row < foldAt + foldRows) return foldAt;
+    return row - foldRows + 1;
+}
+
+int Post::sourceRow(int row) const {
+    if (!hidden() || row <= foldAt) return row;
+    return row + foldRows - 1;
+}
+
 HistoryPoint View::end() const {
     if (posts.empty()) return {};
     return {posts.size() - 1, posts.back().body.size()};
@@ -61,8 +84,9 @@ std::string View::selected() const {
 Studio::Studio(cooldex::Desk& desk) : desk(desk) {}
 
 Rect Studio::rideBox() const {
-    if (layout.rail < 252 || layout.height < 440 + 43 * static_cast<int>(chats.size())) return {};
-    return {0, layout.height - 187, 252, 137};
+    int scale = layout.trackScale();
+    int height = Coaster::height * scale;
+    return {layout.inset, layout.dock.y + (layout.dock.h - height) / 2, Coaster::width * scale, height};
 }
 
 std::vector<Rect> Studio::take_damage() {
@@ -94,14 +118,25 @@ int Studio::topOf(const Post& post) const {
 }
 
 int Studio::bottomOf(const Post& post) const {
-    return topOf(post) + 60 + post.body.count() * type.step;
+    return topOf(post) + post.textTop + post.visibleRows() * type.step;
+}
+
+bool Studio::overMessage(int index, int y) const {
+    const auto& post = chat().posts[index];
+    return y >= layout.feed.y && y < layout.dock.y && y >= topOf(post) && y < bottomOf(post);
+}
+
+Rect Studio::copyBox(const Post& post) const {
+    const int y = std::max(topOf(post), layout.feed.y);
+    if (!post.body.size() || y + 21 > std::min(bottomOf(post), layout.dock.y)) return {};
+    return {layout.toolEdge() - 29, y, 27, 21};
 }
 
 int Studio::maxScroll() const {
     const auto& posts = chat().posts;
     if (posts.empty()) return 0;
     const auto& last = posts.back();
-    return std::max(0, last.top + 72 + last.body.count() * type.step - layout.feed.h);
+    return std::max(0, last.top + last.textTop + last.visibleRows() * type.step + Post::gap - layout.feed.h);
 }
 
 Rect Studio::thumb() const {
@@ -126,70 +161,87 @@ void Studio::scroll(int to) {
         size_t i = 0;
         while (i + 1 < thread.posts.size() && thread.posts[i + 1].top <= thread.scroll) ++i;
         const auto& post = thread.posts[i];
-        const int offset = thread.scroll - post.top - Post::textTop;
-        int row = std::clamp(offset / type.step, 0, post.body.count() - 1);
-        thread.bookmark = View::Bookmark{i, post.body.rows[row].start(), offset - row * type.step};
+        const int offset = thread.scroll - post.top - post.textTop;
+        int row = std::clamp(offset / type.step, 0, post.visibleRows() - 1);
+        thread.bookmark = View::Bookmark{i, post.body.rows[post.sourceRow(row)].start(), offset - row * type.step};
     }
-    if (wasReading != thread.bookmark.has_value()) invalidate({layout.rail, 64, layout.feed.w, 76});
+    if (wasReading != thread.bookmark.has_value()) invalidate(layout.dock);
     invalidate(layout.feed);
 }
 
 void Studio::positionPosts(size_t first) {
     auto& posts = chat().posts;
-    int y = 14;
+    int y = Post::gap;
     if (first) {
         const auto& prev = posts[first - 1];
-        y = prev.top + 72 + prev.body.count() * type.step;
+        y = prev.top + prev.textTop + prev.visibleRows() * type.step + Post::gap;
     }
     for (size_t i = first; i < posts.size(); ++i) {
         auto& post = posts[i];
         post.top = y;
-        y += 72 + post.body.count() * type.step;
+        y += post.textTop + post.visibleRows() * type.step + Post::gap;
     }
+}
+
+void Studio::toggleOutput(size_t index) {
+    auto& post = chat().posts.at(index);
+    if (!post.foldRows) return;
+    const int anchor = post.top + post.textTop + post.foldAt * type.step;
+    post.expanded = !post.expanded;
+    positionPosts(index);
+    scroll(std::min(chat().scroll, anchor));
+    cancelPointer();
 }
 
 void Studio::resize(int width, int height) {
     layout.width = width;
     layout.height = height;
-    layout.rail = width >= 940 ? 252 : 64;
-    layout.inset = width >= 900 ? 32 : 18;
-    layout.composer.x = layout.rail + layout.inset;
-    layout.composer.w = width - layout.rail - 2 * layout.inset;
-    layout.input.x = layout.composer.x + 38;
-    layout.input.w = layout.composer.w - 178;
+    layout.inset = width >= 900 ? 20 : 12;
+    layout.composer.x = 2 * layout.inset + Coaster::width * layout.trackScale();
+    layout.composer.w = layout.toolEdge() - layout.composer.x;
+    layout.input.x = layout.composer.x + 30;
+    layout.input.w = layout.composer.w - 218;
     auto& thread = chat();
     if (thread.wrappedWidth != layout.textWidth() || thread.wrappedZoom != zoom) {
-        for (auto& post : thread.posts) post.body.wrap(type, layout.textWidth());
+        for (size_t i = 0; i < thread.posts.size(); ++i) {
+            auto& post = thread.posts[i];
+            post.body.wrap(type, layout.textWidth());
+            post.measure(session().entries.at(i));
+        }
         thread.draft.wrap(type, layout.input.w - type.cell);
         thread.wrappedWidth = layout.textWidth();
         thread.wrappedZoom = zoom;
         positionPosts();
     }
     arrange();
-    if (panel.kind != Pane::None) layoutPanel();
+    if (panel.library()) libraryChanged();
+    else if (panel.kind != Pane::None) layoutPanel();
 }
 
 // Draft height can move the viewport. It never changes transcript line breaks.
 void Studio::arrange() {
     auto& thread = chat();
-    const int limit = std::clamp((layout.height - 320) / type.step, 1, 5);
-    const int visible = std::clamp(thread.draft.count(), std::min(2, limit), limit);
+    const int limit = std::clamp((layout.height - 300) / type.step, 1, 6);
+    const int visible = std::clamp(thread.draft.count(), 1, limit);
     auto& field = layout.composer;
-    field.h = std::max(86, visible * type.step + 32);
-    field.y = layout.height - 44 - field.h;
+    field.h = std::max(46, visible * type.step + 18);
+    const int controls = 39 + field.h + 31;
+    const int dockHeight = std::max(controls, Coaster::height * layout.trackScale() + 4);
+    layout.dock = {0, layout.height - dockHeight, layout.width, dockHeight};
+    field.y = layout.dock.y + (dockHeight - controls) / 2 + 39;
     layout.input.h = visible * type.step;
     layout.input.y = field.y + (field.h - layout.input.h) / 2;
     int cursor = thread.draft.rowAt(thread.editing.cursor);
     thread.draftRow = std::clamp(thread.draftRow, cursor - visible + 1, cursor);
     thread.draftRow = std::min(thread.draftRow, std::max(0, thread.draft.count() - visible));
-    layout.feed = {layout.rail, 140, layout.width - layout.rail, field.y - 152};
+    layout.feed = {0, 62, layout.width, layout.dock.y - 62};
     const int maximum = maxScroll();
     thread.scroll = maximum;
     if (thread.bookmark) {
         const auto& mark = *thread.bookmark;
         const auto& post = thread.posts[mark.post];
         int row = post.body.rowAt(mark.byte);
-        thread.scroll = std::clamp(post.top + Post::textTop + row * type.step + mark.offset, 0, maximum);
+        thread.scroll = std::clamp(post.top + post.textTop + post.displayRow(row) * type.step + mark.offset, 0, maximum);
         if (thread.scroll == maximum) thread.bookmark.reset();
     }
     refresh();
@@ -228,17 +280,22 @@ void Studio::sync() {
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
     for (size_t i = 0; i < desk.threads().size(); ++i) {
         const auto& slot = desk.threads()[i];
-        state.work[i] = {slot.running_agents(), slot.automatic_target() ? slot.automatic->token : 0, slot.lost_work};
+        state.work[i] = {slot.running_agents(), slot.automatic_target() ? slot.automatic->token : 0, slot.lost_work, slot.queued.size()};
     }
-    const bool exitChanged = state.work != seen.work || state.running != seen.running ||
+    const bool workChanged = state.work != seen.work || state.running != seen.running ||
                              state.starting != seen.starting || state.requests != seen.requests;
+    const bool libraryUpdate = workChanged || state.hold != seen.hold || state.offline != seen.offline ||
+                               libraryRevision != desk.library().revision || attaching != desk.resuming();
+    libraryRevision = desk.library().revision;
+    attaching = desk.resuming();
     if (state.work != seen.work) {
         if (state.work[state.slot - 1].automatic != seen.work[state.slot - 1].automatic) focus = {};
         seen.work = state.work;
         refresh();
     }
-    if (panel.kind == Pane::Exit && exitChanged) show(Pane::Exit);
+    if (panel.kind == Pane::Exit && workChanged) show(Pane::Exit);
     if (state.slot != seen.slot) {
+        if (panel.library()) dismiss();
         cancelPointer();
         coaster = {};
         writing = true;
@@ -247,7 +304,10 @@ void Studio::sync() {
         resize(layout.width, layout.height);
     }
     if (state.auth != seen.auth) {
-        if (state.auth == "ready") workspaceOpen = true;
+        if (state.auth == "ready") {
+            workspaceOpen = true;
+            show(Pane::Picker);
+        }
         loginNote.clear();
         loginError = false;
     }
@@ -258,6 +318,8 @@ void Studio::sync() {
         refresh();
     }
     if (seen != state) {
+        if (seen.running != state.running || seen.starting != state.starting || seen.stopping != state.stopping)
+            cancelPointer();
         seen = std::move(state);
         focus = {};
         if (panel.kind == Pane::Reply && !prompt(panel.key)) dismiss();
@@ -277,9 +339,11 @@ void Studio::sync() {
         }
         refresh();
     }
+    if (libraryUpdate && panel.library()) libraryChanged();
 
     auto& view = chat();
     const int oldMax = maxScroll();
+    const size_t oldCount = view.posts.size();
     size_t reposition = view.posts.size();
     bool geometry = false;
     for (const auto& [index, replaced] : desk.take_changes()) {
@@ -289,6 +353,7 @@ void Studio::sync() {
         auto& post = view.posts.at(index);
         auto& flow = post.body;
         const int previous = flow.count();
+        const int oldHeader = post.textTop;
         int first = 0;
         const bool changed = fresh || replaced || entry.text.size() != flow.bytes.size();
         if (replaced && !post.selection.empty() &&
@@ -303,24 +368,26 @@ void Studio::sync() {
         } else if (changed) {
             first = flow.append(type, layout.textWidth(), std::string_view(entry.text).substr(flow.bytes.size()));
         }
-        if (fresh || previous != flow.count() || replaced) {
+        post.measure(entry);
+        if (fresh || previous != flow.count() || oldHeader != post.textTop || replaced || post.hidden()) {
             geometry = true;
             reposition = std::min(reposition, index);
         } else {
             Rect visible;
             if (changed) {
-                int y = topOf(post) + Post::textTop + first * type.step;
+                int y = topOf(post) + post.textTop + first * type.step;
                 Rect strip{layout.messageX(), y, layout.textWidth(), (flow.count() - first) * type.step};
                 if (SDL_GetRectIntersection(&strip, &layout.feed, &visible)) invalidate(visible);
             }
             // The last delta and completion can arrive in the same pump.
             if (!changed || entry.status.empty()) {
-                Rect header{layout.composer.x, topOf(post), layout.composer.w, Post::textTop};
+                Rect header{layout.inset, topOf(post), layout.historyWidth(), post.textTop};
                 if (SDL_GetRectIntersection(&header, &layout.feed, &visible)) invalidate(visible);
             }
         }
     }
     if (geometry) {
+        if (oldCount && oldCount < view.posts.size()) invalidate(copyBox(view.posts[oldCount - 1]));
         positionPosts(reposition);
         if (!view.bookmark) view.scroll = maxScroll();
         else if (view.bookmark->post >= reposition || view.scroll > maxScroll()) arrange();
@@ -344,7 +411,7 @@ void Studio::tick(Uint64 now) {
         toast.clear();
         refresh();
     }
-    if (coaster.update(ride(desk.activity()), now) && rideBox().w) trainDirty = true;
+    if (coaster.update(ride(desk.activity()), now) && workspaceOpen && !panel.library()) trainDirty = true;
 }
 
 int Studio::wait(Uint64 now) const {

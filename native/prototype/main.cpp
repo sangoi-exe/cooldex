@@ -64,7 +64,7 @@ void run() {
     // Keep all session transitions, clipboard effects and rendering on one
     // thread. A terminal or malformed frame can still retire unsent data.
     while (!studio.done()) {
-        server.pump();
+        if (server.pump() && !studio.quitting()) desk.dispatch_queued();
         studio.sync();
         for (const auto& msg : desk.take_output()) server.send(msg.dump());
         studio.tick(SDL_GetTicks());

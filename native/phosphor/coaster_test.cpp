@@ -18,12 +18,12 @@ void check(bool condition, std::source_location source = std::source_location::c
 }
 
 auto frame(const Coaster& coaster) {
-    constexpr int width = 270, height = 168, floor = 150;
+    constexpr int width = 182, height = 90, left = 32, top = 6;
     std::vector<std::uint32_t> pixels(width * height);
-    coaster.draw({pixels.data(), width * 4, 0, 0, width, height}, floor);
+    coaster.draw({pixels.data(), width * 4, 0, 0, width, height}, left, top, 1);
     for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x)
-            if (x >= 252 || y < floor - 136 || y > floor) check(!pixels[y * width + x]);
+            if (x < left || x >= left + 126 || y < top || y >= top + 69) check(!pixels[y * width + x]);
     return pixels;
 }
 } // namespace

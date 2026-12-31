@@ -212,40 +212,41 @@ void Transport::send(std::string line) {
 
 bool Transport::pending_write() const { return !state->outgoing.empty(); }
 
-void Transport::pump() {
+bool Transport::pump() {
     auto& s = *state;
     constexpr int frame_budget = 128, read_budget = 8;
     int frames = frame_budget;
     int reads = read_budget;
     while (s.reader >= 0) {
         s.dispatch(frames);
-        if (s.reader < 0) return;
-        if (!frames && s.incoming.find('\n') != std::string::npos) return;
+        if (s.reader < 0) return false;
+        if (!frames && s.incoming.find('\n') != std::string::npos) return false;
 
         // Finish buffered frames before writing, but don't let fresh output starve an interrupt.
         pollfd pipes[] = {{s.reader, POLLIN, 0}, {pending_write() ? s.writer : -1, POLLOUT, 0}};
         if (poll(pipes, 2, 0) < 0) {
             if (errno != EINTR) s.lost();
-            return;
+            return false;
         }
         bool served_input = reads < read_budget || frames < frame_budget;
         if (!pipes[0].revents || (served_input && pipes[0].revents == POLLIN && pipes[1].revents == POLLOUT)) {
             if (s.writer < 0) s.lost();
             else if (pipes[1].revents) s.flush();
-            return;
+            return s.writer >= 0 && !pipes[0].revents && s.incoming.empty();
         }
-        if (!frames || !reads) return;
+        if (!frames || !reads) return false;
 
         char bytes[16384];
         auto count = read(s.reader, bytes, sizeof bytes);
-        if (count < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        if (count < 0 && (errno == EINTR || errno == EAGAIN)) return false;
         if (count <= 0) {
             s.lost();
-            return;
+            return false;
         }
         s.incoming.append(bytes, count);
         --reads;
     }
+    return false;
 }
 
 std::string Transport::login_blocker() {

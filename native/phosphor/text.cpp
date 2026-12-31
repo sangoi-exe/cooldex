@@ -171,34 +171,41 @@ void Flow::layout(const Typeset& type, int width, int from) {
     }
 }
 
+void Flow::paintRow(SDL_Surface* target, const Typeset& type, int x, int y, int row, Color color, Selection selection, int caret) const {
+    const auto& line = rows[row];
+    const int height = TTF_GetFontHeight(type.body.get());
+    const int top = y + (type.step - height) / 2;
+    const bool highlight = !selection.empty() && selection.start() < line.end() && selection.end() > line.start();
+    const bool cursor = caret >= line.start() && caret <= line.end() && row == rowAt(caret);
+    SDL_Rect clip{};
+    if (highlight || cursor) check(SDL_GetSurfaceClipRect(target, &clip));
+    Canvas canvas{static_cast<std::uint32_t*>(target->pixels), target->pitch, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h};
+    if (highlight) {
+        int left = line.xAt(selection.start());
+        int right = line.xAt(selection.end());
+        phosphor_fill(&canvas, x + left, y, right - left, type.step, 0xff226448);
+    }
+    if (line.ink) drawText(target, line.ink.get(), x, top, color);
+    if (cursor) {
+        SDL_Rect block{x + line.xAt(caret), top, type.cell, height};
+        phosphor_fill(&canvas, block.x, block.y, block.w, block.h, 0xff9affae);
+        SDL_Rect visible;
+        if (line.ink && SDL_GetRectIntersection(&clip, &block, &visible)) {
+            check(SDL_SetSurfaceClipRect(target, &visible));
+            drawText(target, line.ink.get(), x, top, 0xff06140f);
+            check(SDL_SetSurfaceClipRect(target, &clip));
+        }
+    }
+}
+
 int Flow::paint(SDL_Surface* target, const Typeset& type, int x, int y, Color color, Selection selection, int caret) const {
     SDL_Rect clip;
     check(SDL_GetSurfaceClipRect(target, &clip));
-    Canvas canvas{static_cast<std::uint32_t*>(target->pixels), target->pitch, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h};
     const int first = std::max(0, (clip.y - y) / type.step);
     const int bottom = clip.y + clip.h;
-    const int height = TTF_GetFontHeight(type.body.get());
     int painted = 0;
     for (int i = first; i < count() && y + i * type.step < bottom; ++i) {
-        const auto& line = rows[i];
-        const int top = y + i * type.step;
-        const int baselineBox = top + (type.step - height) / 2;
-        if (!selection.empty() && selection.start() < line.end() && selection.end() > line.start()) {
-            int left = line.xAt(selection.start());
-            int right = line.xAt(selection.end());
-            phosphor_fill(&canvas, x + left, top, right - left, type.step, 0xff226448);
-        }
-        if (line.ink) drawText(target, line.ink.get(), x, baselineBox, color);
-        if (caret >= line.start() && caret <= line.end() && i == rowAt(caret)) {
-            SDL_Rect block{x + line.xAt(caret), baselineBox, type.cell, height};
-            phosphor_fill(&canvas, block.x, block.y, block.w, block.h, 0xff9affae);
-            SDL_Rect visible;
-            if (line.ink && SDL_GetRectIntersection(&clip, &block, &visible)) {
-                check(SDL_SetSurfaceClipRect(target, &visible));
-                drawText(target, line.ink.get(), x, baselineBox, 0xff06140f);
-                check(SDL_SetSurfaceClipRect(target, &clip));
-            }
-        }
+        paintRow(target, type, x, y + i * type.step, i, color, selection, caret);
         ++painted;
     }
     return painted;

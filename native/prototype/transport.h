@@ -18,7 +18,8 @@ public:
     void start(std::function<void(std::string)> on_line, std::function<void()> on_loss);
     void stop();
     void send(std::string line);
-    void pump();
+    // True only after draining the currently available input batch.
+    bool pump();
     bool pending_write() const;
     static std::string login_blocker();
 

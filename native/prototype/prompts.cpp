@@ -227,7 +227,7 @@ Result Desk::respond(Word key, const std::string& value, bool skip) {
         return {false, "Choose a valid answer."};
     if (it->kind == PromptKind::Async) {
         if (!skip) {
-            if (c.starting || c.stopping || c.hold)
+            if (!can_steer() && !can_send())
                 return {false, "Wait until this conversation can accept an answer."};
             auto result = submit(value, c.running != 0, &*it);
             if (!result.accepted)

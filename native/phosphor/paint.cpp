@@ -7,7 +7,7 @@
 namespace phosphor {
 namespace {
 
-constexpr Color black = 0xff07110e, rail = 0xff0b1914, top = 0xff0d1e17, surface = 0xff10251d;
+constexpr Color black = 0xff07110e, rail = 0xff0b1914, top = 0xff0d1e17, highlight = 0xff173526;
 constexpr Color edge = 0xff244335, bright = 0xff91ffb0, white = 0xffd4fbe1, body = 0xffb6e8c8;
 constexpr Color soft = 0xff85b699, muted = 0xff719780, amber = 0xffffd386;
 constexpr Bevel raised{0xff153524, 0xff3e7152, 0xff244832};
@@ -17,7 +17,6 @@ using Glyph = std::array<std::uint8_t, 8>;
 constexpr Glyph terminal{0, 0x40, 0x20, 0x10, 0x20, 0x4e};
 constexpr Glyph star{0x18, 0x5a, 0x3c, 0xff, 0xff, 0x3c, 0x5a, 0x18};
 constexpr Glyph chevron{0, 0x40, 0x20, 0x10, 0x08, 0x10, 0x20, 0x40};
-constexpr Glyph bubble{0, 0xff, 0x81, 0x81, 0x81, 0xff, 0x50, 0x60};
 constexpr Glyph copyMark{0xfc, 0x84, 0xbf, 0xa1, 0xa1, 0xe1, 0x21, 0x3f};
 constexpr Glyph plus{0, 0x18, 0x18, 0x7e, 0x7e, 0x18, 0x18};
 constexpr Glyph minus{0, 0, 0, 0x7e, 0x7e};
@@ -51,6 +50,18 @@ struct Brush {
     void icon(int x, int y, const Glyph& glyph, Color color, int scale = 2) const {
         phosphor_glyph(&canvas, x, y, scale, glyph.data(), color);
     }
+    void foldIcon(int x, int y, bool expanded, Color color) const {
+        for (int side : {-1, 1}) {
+            const int bar = expanded ? 2 : 9;
+            fill({x - 8, y + side * bar - 1, 16, 2}, color);
+            for (int i = 0; i < 4; ++i) {
+                const int offset = expanded ? 4 + i : 7 - i;
+                fill({x - 1 - i, y + side * offset, 2 + 2 * i, 1}, color);
+            }
+            for (int i = 1; i <= 3; ++i)
+                fill({x - 1, y + side * (expanded ? 6 + i : i), 2, 1}, color);
+        }
+    }
     void label(int x, int center, std::string_view value, TTF_Font* font, Color color, bool centered = false) const {
         int height = TTF_GetFontHeight(font);
         if (center + height / 2 < canvas.top || center - height / 2 >= canvas.bottom) return;
@@ -65,19 +76,19 @@ struct Brush {
     }
 };
 
-void wordmark(const Brush& pen) {
+void wordmark(const Brush& pen, int left) {
     constexpr Glyph c{0x78, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0x78};
     constexpr Glyph o{0x70, 0xd8, 0xd8, 0xd8, 0xd8, 0xd8, 0x70};
     constexpr Glyph l{0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xf8};
     constexpr Glyph d{0xf0, 0xd8, 0xd8, 0xd8, 0xd8, 0xd8, 0xf0};
     constexpr Glyph e{0xf8, 0xc0, 0xc0, 0xf0, 0xc0, 0xc0, 0xf8};
     constexpr Glyph x{0xd8, 0xd8, 0x70, 0x20, 0x70, 0xd8, 0xd8};
-    pen.panel({22, 15, 34, 34}, glow);
-    pen.icon(23, 18, terminal, black, 4);
-    int at = 69;
+    pen.panel({left, 10, 24, 24}, glow);
+    pen.icon(left + 1, 10, terminal, black, 3);
+    int at = left + 34;
     for (const auto& glyph : {c, o, o, l, d, e, x}) {
-        pen.icon(at, 22, glyph, white, 3);
-        at += 18;
+        pen.icon(at, 15, glyph, bright, 2);
+        at += 12;
     }
 }
 
@@ -123,6 +134,61 @@ const char* speaker(const std::string& role) {
     if (role == "web") return "WEB SEARCH";
     return "SYSTEM";
 }
+
+// The server sends raw contents for adds/deletes and signed lines for updates.
+// Color the logical line through soft wraps; never edit the text that gets copied.
+Color paintChange(const Brush& pen, const cooldex::Entry& entry, size_t byte, Rect row) {
+    const auto range = std::lower_bound(entry.files.begin(), entry.files.end(), byte,
+        [](const cooldex::FileSpan& part, size_t at) { return part.end <= at; });
+    if (range == entry.files.end() || byte < range->start) return 0xff8bd8e7;
+    const size_t start = entry.text.rfind('\n', byte - 1) + 1;
+    const auto line = std::string_view(entry.text).substr(start);
+    bool added = range->kind == "add", removed = range->kind == "delete";
+    if (range->kind == "update") {
+        if (line.starts_with("@@")) return 0xff8bd8e7;
+        if (line.starts_with("+++ ") || line.starts_with("--- ")) return soft;
+        added = line.starts_with('+');
+        removed = line.starts_with('-');
+    }
+    if (!added && !removed) return body;
+    const Color ink = added ? 0xffafffbe : 0xffffbaad;
+    pen.fill(row, added ? 0xff0d3f24 : 0xff462323);
+    if (range->kind != "update" && byte == start)
+        pen.icon(row.x + 4, row.y + row.h / 2 - 8, added ? plus : minus, ink);
+    return ink;
+}
+
+int paintEntry(const Brush& pen, const Layout& layout, const Post& post, const cooldex::Entry& entry, int y) {
+    const int x = layout.messageX(), step = pen.type.step;
+    const bool user = entry.role == "user";
+    const bool answer = entry.role == "agent";
+    if (user)
+        pen.fill({layout.inset, y, layout.historyWidth(), post.textTop + step * post.visibleRows()}, 0xff12251e);
+    const int markerY = y + (post.textTop ? post.textTop : step) / 2;
+    if (user) pen.icon(layout.inset + 4, markerY - 8, chevron, bright);
+    else if (!post.foldRows) pen.fill({layout.inset + 8, markerY - 3, 6, 6}, answer ? bright : soft);
+    if (post.textTop) {
+        pen.label(x, markerY, speaker(entry.role), pen.type.small.get(), user ? soft : bright);
+        pen.label(x + 100, markerY, entry.status, pen.type.small.get(), soft);
+    }
+    y += post.textTop;
+    const int first = std::max(0, (pen.canvas.top - y) / step);
+    int painted = 0;
+    for (int row = first; row < post.visibleRows() && y + row * step < pen.canvas.bottom; ++row) {
+        if (post.hidden() && row == post.foldAt) continue;
+        const int source = post.sourceRow(row);
+        const size_t byte = post.body.rows[source].start();
+        const int top = y + row * step;
+        Color ink = body;
+        if (user) ink = white;
+        else if (entry.role == "command") ink = byte < entry.output_start ? white : soft;
+        else if (entry.role == "file")
+            ink = paintChange(pen, entry, byte, {layout.inset, top, layout.historyWidth(), step});
+        post.body.paintRow(pen.target, pen.type, x, top, source, ink, post.selection);
+        ++painted;
+    }
+    return painted;
+}
 } // namespace
 
 void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
@@ -131,10 +197,11 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
     auto* label = type.label.get();
     const auto box = panel.box;
     if (!pen.clip(box)) return;
-    pen.panel(box, {rail, 0xff52966a, edge});
+    pen.panel(box, {panel.library() ? black : rail, 0xff52966a, edge});
     pen.fill({box.x + 1, box.y + 1, box.w - 2, 51}, top);
-    pen.label(box.x + 24, box.y + 27, panel.title, type.title.get(), white);
-    if (pen.clip(panel.content)) {
+    if (panel.library()) pen.icon(box.x + 24, box.y + 19, terminal, bright);
+    pen.label(box.x + (panel.library() ? 52 : 24), box.y + 27, panel.settings ? "Project settings" : panel.title, type.title.get(), white);
+    if (!panel.info.bytes.empty() && pen.clip(panel.content)) {
         panel.info.paint(surface, type, panel.content.x, panel.content.y - panel.scroll, body);
         const int full = panel.info.count() * type.step;
         if (full > panel.content.h) {
@@ -148,6 +215,9 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
         if (pen.clip({field.x - 10, field.y - 6, field.w + 20, field.h + 12})) {
             pen.panel({field.x - 10, field.y - 6, field.w + 20, field.h + 12}, {black, soft, edge});
             if (pen.clip(field)) {
+                if (panel.library() && panel.draft.bytes.empty() && composition.empty())
+                    pen.label(field.x + type.cell + 4, field.y + field.h / 2,
+                              panel.kind == Pane::Picker ? "Search by title or folder" : "Filter folders", type.body.get(), muted);
                 panel.draft.paint(surface, type, field.x, field.y - panel.draftRow * type.step, white,
                                   panel.editing, panel.focus < 0 ? panel.editing.cursor : -1);
                 if (!composition.empty()) pen.label(caretArea().x, field.y + field.h / 2, composition, type.body.get(), amber);
@@ -156,6 +226,7 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
     }
     if (pen.clip(box)) {
         std::string footer = "Esc  Back   ↑↓  Choose   PgUp/Dn  Scroll";
+        if (panel.library()) footer = panel.settings ? "Space  Toggle     Esc  Back" : "↑↓  Move     Enter  Select";
         if (panel.actions.size() > static_cast<size_t>(panel.rows))
             footer += "   " + std::to_string(panel.first + 1) + "–" + std::to_string(panel.first + panel.rows) +
                       " of " + std::to_string(panel.actions.size());
@@ -164,11 +235,27 @@ void Studio::paintPanel(SDL_Surface* surface, Rect dirty) {
     }
     for (auto [control, rect] : controls()) {
         if (!pen.clip(rect)) continue;
+        if (control.action == Action::Settings) {
+            pen.label(rect.x + rect.w / 2, rect.y + 16, "Settings", label, control == hot ? bright : soft, true);
+            continue;
+        }
         const bool back = control.action == Action::Back;
         bool active = control == hot || (!back && panel.focus == control.index);
         std::string name = back ? "Esc  Back" : panel.actions[control.index].label;
-        if (auto* allowed = panel.projectOption(control.index))
-            name = (*allowed ? "[x] " : "[ ] ") + name;
+        if (panel.library() && !back) {
+            const auto& value = panel.actions[control.index].value;
+            Color ink = body;
+            if (auto* allowed = panel.projectOption(control.index)) {
+                name = (*allowed ? "[x] " : "[ ] ") + name;
+                ink = *allowed ? amber : soft;
+            } else if (value == "open" || value == "new" || value == "chat") ink = bright;
+            if (active) {
+                pen.fill(rect, highlight);
+                pen.icon(rect.x + 4, rect.y + 7, chevron, bright);
+            }
+            pen.label(rect.x + 28, rect.y + 15, name, label, active ? white : ink);
+            continue;
+        }
         pen.panel(rect, active ? raised : Bevel{black, edge, edge});
         pen.label(rect.x + (back ? 3 : 12), rect.y + rect.h / 2,
                   shortText(name, (rect.w - 6) / (back ? 8 : 9)), back ? small : label, active ? bright : body);
@@ -183,31 +270,44 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
     const auto& field = layout.composer;
     const int width = layout.width;
     const int height = layout.height;
-    const bool wide = layout.rail > 64;
     auto* small = type.small.get();
     auto* label = type.label.get();
     int painted = 0;
-
-    if (pen.clip({0, 0, width, 64})) {
-        pen.fill({0, 0, width, 64}, top);
-        pen.fill({0, 63, width, 1}, edge);
-        wordmark(pen);
+    if (panel.library()) {
+        if (pen.clip({0, 0, width, height})) pen.fill(dirty, black);
+        paintPanel(target, dirty);
+        check(SDL_SetSurfaceClipRect(target, nullptr));
+        return 0;
+    }
+    const auto buttons = windowControls();
+    if (pen.clip({0, 0, width, layout.feed.y})) {
+        pen.fill({0, 0, width, layout.feed.y}, top);
+        pen.fill({0, layout.feed.y - 1, width, 1}, edge);
+        wordmark(pen, layout.inset);
+        int titleEnd = layout.toolEdge();
+        for (const auto& [control, rect] : buttons)
+            if (rect.y < 40) titleEnd = std::min(titleEnd, rect.x);
+        const int left = layout.inset + 134;
+        if (pen.clip({left, 5, titleEnd - left, 34}))
+            pen.label(left, 22, shortText(workspaceOpen ? c.title : "Phosphor", (titleEnd - left) / 9), label, white);
+        std::string scope = "Private profile";
+        const int room = (layout.toolEdge() - layout.inset) / 8;
         if (workspaceOpen) {
-            const bool attention = !c.prompts.empty() || c.offline;
-            const char* status = phase(seen.activity);
-            if (c.hold) status = "SEND ON HOLD";
-            if (c.offline) status = desk.auth() == "offline" ? "OFFLINE" : "SEND BLOCKED";
-            if (selectedWork.automatic) status = "AUTO-RESUMED";
-            if (c.stopping) status = "STOPPING";
-            int left = width - 314;
-            pen.fill({left, 28, 8, 8}, attention ? amber : bright);
-            pen.label(left + 19, 32, status, small, attention ? amber : soft);
-            pen.fill({width - 169, 21, 1, 22}, edge);
-        } else pen.label(width - 153, 32, "PRIVATE PROFILE", small, soft);
+            scope = "Just Chatting  ·  Temporary  ·  No project access";
+            if (!c.project.empty()) {
+                scope = c.project_tools.subagents ? "Subagents on" : "Subagents off";
+                if (selectedWork.lost) scope += " · Tracking lost";
+                else if (c.project_tools.subagents) scope += " · " + std::to_string(selectedWork.agents) + " running";
+                scope += c.project_tools.web ? " · Web on · " : " · Web off · ";
+                scope += pathTail(c.project, room - static_cast<int>(SDL_utf8strlen(scope.c_str())));
+            }
+        }
+        if (pen.clip({layout.inset, 37, layout.historyWidth(), 24}))
+            pen.label(layout.inset, 48, scope, small, c.lost_work ? amber : soft);
     }
     if (!workspaceOpen) {
-        if (pen.clip({0, 64, width, height - 64})) {
-            pen.fill({0, 64, width, height - 64}, black);
+        if (pen.clip({0, layout.feed.y, width, height - layout.feed.y})) {
+            pen.fill({0, layout.feed.y, width, height - layout.feed.y}, black);
             auto auth = desk.auth();
             std::string status = "Starting chat service...";
             if (auth == "signedOut") status = "We’ll copy the sign-in link. Use your preferred browser.";
@@ -222,76 +322,50 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.label(width / 2, height - 42, shortText(desk.message(), (width - 60) / 8), small, amber, true);
         }
     } else {
-        if (pen.clip({0, 64, layout.rail, height - 64})) {
-            pen.fill({0, 64, layout.rail, height - 64}, rail);
-            pen.fill({layout.rail - 1, 64, 1, height - 64}, edge);
-            if (wide) {
-                pen.label(24, 180, "CHATS", small, soft);
-                pen.label(213, 180, std::to_string(chats.size()) + "/8", small, muted);
-                if (rideBox().w) coaster.draw(pen.canvas, height - 51);
-                pen.fill({0, height - 50, layout.rail - 1, 1}, edge);
-            }
-        }
-        if (pen.clip({layout.rail, 64, width - layout.rail, 76})) {
-            pen.fill({layout.rail, 64, width - layout.rail, 76}, black);
-            int reserved = (thread.bookmark ? 138 : 0) + (c.prompts.empty() ? 60 : 164);
-            pen.label(field.x, 92, shortText(c.title, (field.w - reserved) / 12), type.title.get(), white);
-            std::string subtitle = "Just Chatting  ·  No project access";
-            if (!c.project.empty()) {
-                subtitle = c.project_tools.subagents ? "Agent · Subagents on" : "Agent · Subagents off";
-                if (selectedWork.lost) subtitle += " · Tracking lost";
-                else if (c.project_tools.subagents) subtitle += " · " + std::to_string(selectedWork.agents) + " running";
-                subtitle += c.project_tools.web ? " · Web on · " : " · Web off · ";
-                subtitle += pathTail(c.project, field.w / 8 - static_cast<int>(SDL_utf8strlen(subtitle.c_str())));
-            }
-            pen.label(field.x, 122, subtitle, small, c.lost_work ? amber : soft);
-            pen.fill({field.x, 139, field.w, 1}, edge);
-        }
         if (pen.clip(layout.feed)) {
             pen.fill(layout.feed, black);
-            for (size_t i = 0; i < thread.posts.size() && pen.canvas.left < field.x + field.w; ++i) {
+            for (size_t i = 0; i < thread.posts.size(); ++i) {
                 const auto& post = thread.posts[i];
-                const auto& entry = c.entries[i];
-                int y = topOf(post);
-                if (y >= pen.canvas.bottom) break;
+                if (topOf(post) >= pen.canvas.bottom) break;
                 if (bottomOf(post) <= pen.canvas.top) continue;
-                int h = bottomOf(post) - y;
-                const bool user = entry.role == "user";
-                const bool tool = entry.role == "file" || entry.role == "command" || entry.role == "subagent" || entry.role == "web";
-                if (user || tool) {
-                    pen.fill({field.x, y, field.w, h}, user ? 0xff0f221a : rail);
-                    pen.fill({field.x, y, 3, h}, user ? 0xff448d61 : edge);
-                }
-                int x = layout.messageX();
-                pen.icon(x, y + 15, user || tool ? chevron : star, user ? soft : bright);
-                pen.label(x + 26, y + 23, speaker(entry.role), small, user ? soft : bright);
-                pen.label(x + 120, y + 23, entry.status, small, soft);
-                painted += post.body.paint(target, type, x, y + Post::textTop, tool ? soft : body, post.selection);
+                painted += paintEntry(pen, layout, post, c.entries[i], topOf(post));
             }
             if (thread.posts.empty()) {
                 int middle = layout.feed.y + layout.feed.h / 2;
-                pen.label(field.x, middle - 28, c.project.empty() ? "Just Chatting" : "Project open", type.title.get(), white);
-                pen.label(field.x, middle + 10, c.project.empty() ? "What would you like to ask ChatGPT?" :
-                          "Run commands and edit files. Shell network off by default.", small, soft);
-                pen.label(field.x, middle + 42, "F1  Shortcuts    F2  Chats    Ctrl+F  Find", small, muted);
+                pen.icon(layout.inset + 2, middle - 8, star, bright);
+                pen.label(layout.messageX(), middle, c.project.empty() ? "Just Chatting" : "Project open", type.title.get(), white);
             }
             if (maxScroll()) pen.fill(thumb(), 0xff43785a);
         }
-        if (pen.clip({layout.rail, field.y - 12, width - layout.rail, height - field.y + 12})) {
-            pen.fill({layout.rail, field.y - 12, width - layout.rail, height - field.y + 12}, black);
+        if (pen.clip(layout.dock)) {
+            pen.fill(layout.dock, black);
+            const auto track = rideBox();
+            if (SDL_HasRectIntersection(&track, &dirty)) coaster.draw(pen.canvas, track.x, track.y, layout.trackScale());
+            const int barY = field.y - 20;
+            const bool attention = !c.prompts.empty() || c.offline || c.hold;
+            std::string status = phase(seen.activity);
+            if (c.hold) status = "SEND ON HOLD";
+            if (c.offline) status = desk.auth() == "offline" ? "OFFLINE" : "SEND BLOCKED";
+            if (selectedWork.automatic) status = "AUTO-RESUMED";
+            if (c.stopping) status = "STOPPING";
+            if (!c.queued.empty())
+                status += "  ·  " + std::to_string(c.queued.size()) + " queued: " + shortText(c.queued.begin()->second, width / 8);
+            const int barEnd = layout.activityEdge(c.main_turn() && !c.stopping, !c.prompts.empty(), thread.bookmark.has_value());
+            pen.fill({field.x + 3, barY - 3, 7, 7}, attention ? amber : bright);
+            pen.label(field.x + 20, barY, shortText(status, (barEnd - field.x - 24) / 8), small, attention ? amber : soft);
             const bool composing = panel.kind == Pane::None && writing && focus.action == Action::None;
-            Color border = composing ? 0xff59af79 : edge;
-            pen.panel(field, {rail, border, border});
-            pen.icon(field.x + 13, layout.input.y + type.step / 2 - 8, chevron, bright);
+            pen.fill(field, composing ? 0xff183127 : rail);
+            pen.icon(field.x + 9, layout.input.y + type.step / 2 - 8, chevron, bright);
             std::string hint = "Enter  Send     Shift+Enter  New line";
-            if (c.starting) hint = "Starting...  Draft kept.";
-            if (c.running) hint = c.project.empty() ? "Esc  Stop    Draft kept" : "Ctrl+Enter  Intervene     Esc  Stop";
-            if (c.running && c.project_tools.subagents) hint += " turn";
-            if (selectedWork.automatic) hint = "Resumed automatically. Esc  Stop turn";
+            if (desk.can_steer()) hint = "Enter  Steer     Tab  Queue     Esc  Stop";
+            else if (selectedWork.automatic) hint = "Automatic turn     Tab  Queue     Esc  Stop";
+            else if (c.starting) hint = "Starting…     Tab  Queue";
+            else if (c.hold) hint = "Release to send again. Nothing is resent automatically.";
+            else if (!desk.can_send()) hint = "Draft kept in this window.";
             if (!desk.message().empty()) hint = desk.message();
             if (!toast.empty()) hint = toast;
-            const int room = field.w - (thread.saved.empty() ? 0 : 160);
-            pen.label(field.x, height - 23, shortText(hint, room / 8), small, !desk.message().empty() ? amber : soft);
+            const int room = field.w - (thread.saved.empty() ? 0 : 130);
+            pen.label(field.x, field.y + field.h + 15, shortText(hint, room / 8), small, !desk.message().empty() ? amber : soft);
             if (pen.clip(layout.input)) {
                 if (thread.draft.bytes.empty() && composition.empty())
                     pen.label(layout.input.x + type.cell + 4, layout.input.y + type.step / 2,
@@ -306,11 +380,10 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
         }
     }
 
-    for (const auto& [control, rect] : windowControls()) {
+    for (const auto& [control, rect] : buttons) {
         if (!pen.clip(rect)) continue;
         const bool active = hot == control || focus == control;
         const bool downNow = hot == control && pressed == control;
-        const bool selected = control.action == Action::Switch && control.index + 1 == static_cast<int>(desk.current());
         const int cy = rect.y + rect.h / 2 + downNow;
         auto button = [&](std::string_view caption, Bevel bevel, Color ink, const Glyph* icon = nullptr) {
             if (active) bevel.face = ink == black ? 0xffb3ffc5 : 0xff214632;
@@ -325,42 +398,36 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
         };
         switch (control.action) {
         case Action::Minus: case Action::Plus:
-            if (active) pen.fill(rect, surface);
+            if (active) pen.fill(rect, highlight);
             pen.icon(rect.x + 8, cy - 8, control.action == Action::Minus ? minus : plus, active ? bright : body);
             break;
         case Action::Scale:
             pen.label(rect.x + rect.w / 2, cy, std::to_string(zoom) + "%", label, active ? bright : white, true);
             break;
-        case Action::New: button(wide ? "Just Chatting" : "", raised, bright, &plus); break;
-        case Action::Project: button(wide ? "Open project" : "", {rail, edge, edge}, body, &folder); break;
-        case Action::Help:
-            pen.label(rect.x + 8, cy, wide ? "F1  Help" : "F1", small, active ? bright : soft);
-            if (wide) pen.label(163, cy, "PHOSPHOR", small, muted);
-            break;
-        case Action::Switch: {
-            if (selected || active) pen.fill(rect, selected ? 0xff193f2b : surface);
-            if (selected) pen.fill({rect.x, rect.y, 3, rect.h}, bright);
-            const auto& slot = desk.threads()[control.index];
-            const auto& work = seen.work[control.index];
-            if (wide) {
-                pen.icon(rect.x + 14, cy - 8, slot.project.empty() ? bubble : folder, selected ? bright : soft);
-                std::string badge;
-                if (work.lost) badge = "Unknown";
-                else {
-                    if (work.automatic) badge = "Auto";
-                    if (work.agents) badge += "+" + std::to_string(work.agents);
-                }
-                int available = rect.w - 52 - static_cast<int>(badge.size()) * 8;
-                pen.label(rect.x + 42, cy, shortText(slot.title, available / 9), label, selected ? bright : body);
-                pen.label(rect.x + 46 + available, cy, badge, small, amber);
-            } else {
-                pen.label(rect.x + rect.w / 2, cy, std::to_string(control.index + 1), label, selected ? bright : body, true);
-                if (work.lost) pen.label(rect.x + 5, cy, "?", small, amber);
-                else {
-                    if (work.automatic) pen.label(rect.x + 5, cy, "A", small, amber);
-                    if (work.agents) pen.fill({rect.x + rect.w - 9, cy - 3, 6, 6}, amber);
-                }
+        case Action::New: case Action::Project: case Action::Sessions: case Action::Help: {
+            std::string_view text = "F1";
+            if (control.action == Action::New) text = "+ Chat";
+            if (control.action == Action::Project) text = "Project";
+            if (control.action == Action::Sessions) text = "F2 Sessions";
+            if (active) pen.fill(rect, highlight);
+            int center = rect.x + rect.w / 2;
+            if (control.action == Action::Project) {
+                pen.icon(rect.x + 7, cy - 8, folder, active ? bright : soft);
+                center += 11;
             }
+            pen.label(center, cy, text, label, active ? bright : soft, true);
+            break;
+        }
+        case Action::Fold:
+            if (active) pen.fill(rect, highlight);
+            pen.foldIcon(rect.x + 12, rect.y + 10, thread.posts[control.index].expanded, active ? white : bright);
+            break;
+        case Action::More: {
+            const auto& post = thread.posts[control.index];
+            const auto text = "… +" + std::to_string(post.foldRows) + " lines";
+            if (active) pen.fill(rect, highlight);
+            const int center = topOf(post) + post.textTop + post.foldAt * type.step + type.step / 2;
+            pen.label(rect.x, center, text, small, active ? bright : muted);
             break;
         }
         case Action::Submit: button("Send", glow, black, &send); break;
@@ -368,8 +435,9 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             button(c.project_tools.subagents ? "Stop turn" : "Stop", {0xff2d2819, 0xff77653d, 0xff514127}, amber,
                    c.project_tools.subagents ? nullptr : &stop);
             break;
-        case Action::Intervene: button("Intervene", raised, bright); break;
-        case Action::Latest: button("Jump to end", raised, bright, &down); break;
+        case Action::Steer: button("Steer", glow, black); break;
+        case Action::Queue: button("Queue", raised, bright); break;
+        case Action::Latest: button("Latest", raised, bright, &down); break;
         case Action::Pending: button("F8  Review", {0xff2d2819, 0xff77653d, 0xff514127}, amber); break;
         case Action::Saved: button("F7  Drafts", raised, bright); break;
         case Action::Release: button("Release", raised, amber); break;
@@ -377,10 +445,12 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
         case Action::Link: button("Copy link", glow, black); break;
         case Action::Cancel: button("Cancel sign-in", raised, white); break;
         case Action::Find: case Action::Copy:
-            if (active) pen.fill(rect, surface);
+            if (control.action == Action::Copy && control.index + 1 != static_cast<int>(thread.posts.size()) &&
+                focus != control && !overMessage(control.index, pointerY)) break;
+            if (active) pen.fill(rect, highlight);
             pen.icon(rect.x + (rect.w - 16) / 2, cy - 8, control.action == Action::Find ? search : copyMark, active ? bright : soft);
             break;
-        case Action::None: case Action::Option: case Action::Back: break;
+        case Action::None: case Action::Option: case Action::Back: case Action::Settings: break;
         }
         if (focus == control) {
             pen.fill({rect.x, rect.y, rect.w, 2}, white);

@@ -4,6 +4,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -14,10 +16,19 @@
 namespace cooldex {
 using Json = nlohmann::json;
 
+struct FileSpan {
+    size_t start, end;
+    std::string kind;
+};
+
 struct Entry {
     std::string role, text, status;
     Word occurrence = 0, attempt = 0;
+    size_t output_start = 0;
+    std::vector<FileSpan> files{};
 };
+
+Entry search_entry(const Json& item, bool done, const std::string& origin);
 
 enum class Activity { Idle, Waiting, Streaming, Tool, Decision, Compact, Complete, Stopped };
 enum class PromptKind { Approval, Question, Async };
@@ -48,6 +59,19 @@ struct Delivery {
 struct ProjectTools {
     bool subagents = false;
     bool web = false;
+};
+
+struct SavedProject {
+    std::string id, path, title;
+    std::int64_t updated = 0;
+};
+
+struct ProjectLibrary {
+    ProjectTools defaults;
+    std::vector<SavedProject> saved;
+    std::string error;
+    bool loading = false;
+    Word revision = 0;
 };
 
 struct Search {
@@ -105,6 +129,8 @@ struct Conversation {
     // More than one occurrence can target a turn. Late recording evidence
     // is still meaningful after completion, including on a parked slot.
     std::map<std::string, Delivery> awaiting_receipt;
+    // The reducer orders occurrences. Only the window owns unsent text.
+    std::map<Word, std::string> queued;
     std::vector<Prompt> prompts;
     Activity terminal = Activity::Idle;
     // Maps each admitted main turn (including a wake) to its original lineage.
@@ -141,7 +167,16 @@ public:
     const std::string& message() const { return notice; }
     Activity activity() const;
 
+    const ProjectLibrary& library() const { return projects; }
+    std::filesystem::path private_root() const { return std::filesystem::path(profile).parent_path(); }
+    bool resuming() const { return loading_project.has_value(); }
+    void refresh_projects();
+    Result resume_project(const std::string& id, ProjectTools tools);
     Result open_project(const std::string& path, ProjectTools tools);
+    bool can_steer() const;
+    bool can_queue() const;
+    bool can_send() const;
+    void dispatch_queued();
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
@@ -173,6 +208,8 @@ private:
     Word selected = 1, sequence = 0;
     std::vector<Conversation> conversations{1};
     std::vector<Restored> restored;
+    ProjectLibrary projects;
+    std::optional<Conversation> loading_project;
 
     // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
@@ -187,9 +224,17 @@ private:
     void read_account();
     void cancel_login(std::string reason);
     void reply(const Request& pending, const Json& frame);
+    void project_reply(const Request& pending, const Json& frame);
+    Json thread_options(const Conversation& c) const;
+    bool matches_scope(const Json& result, const std::string& project) const;
+    std::string project_problem(const std::string& path) const;
+    void request_projects(const std::string& cursor);
+    void read_history_page(const Json& page);
     void notify(const Json& frame);
     Effect fact(Event event);
     Result submit(const std::string& text, bool intervene, const Prompt* answer = nullptr);
+    void begin_start(Effect effect, std::string text, const Prompt* answer = nullptr);
+    void retire_delivery(Word slot);
     void start_turn();
     void replay_early();
     void refuse_start();

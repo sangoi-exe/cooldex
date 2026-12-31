@@ -8,9 +8,10 @@ enum class Ride { Idle, Lift, Streaming, Tool, Decision, Compact, Returning, Bra
 
 class Coaster {
 public:
+    static constexpr int width = 126, height = 69;
     bool update(Ride state, std::uint64_t now_ms);
     bool moving() const;
-    void draw(const Canvas& canvas, int floor) const;
+    void draw(const Canvas& canvas, int left, int top, int scale) const;
 
 private:
     static constexpr int station = 13;

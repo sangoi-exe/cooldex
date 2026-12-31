@@ -5,17 +5,23 @@
 
 namespace cooldex {
 namespace {
-std::string describe_changes(const Json& changes) {
+void describe_changes(Entry& entry, const Json& changes) {
     std::string text;
+    std::vector<FileSpan> files;
     for (const auto& change : changes) {
         const auto& kind = change.at("kind");
+        const auto& action = kind.at("type").get_ref<const std::string&>();
         if (!text.empty()) text += "\n\n";
-        text += kind.at("type").get<std::string>() + "  " + change.at("path").get<std::string>();
+        text += action + "  " + change.at("path").get<std::string>();
         if (kind.contains("move_path") && kind.at("move_path").is_string())
             text += " → " + kind.at("move_path").get<std::string>();
-        text += "\n" + change.at("diff").get<std::string>();
+        text += '\n';
+        const size_t start = text.size();
+        text += change.at("diff").get_ref<const std::string&>();
+        files.push_back({start, text.size(), action});
     }
-    return text;
+    entry.text = std::move(text);
+    entry.files = std::move(files);
 }
 
 std::string outcome(const Json& item) {
@@ -76,9 +82,7 @@ void search_event(Conversation& c, Searches& calls, const Json& item, bool done,
     const auto& id = item.at("id").get_ref<const std::string&>();
     auto pos = calls.find(id);
     if (pos != calls.end() && (pos->second.finished || !done)) return;
-    auto text = search_text(item, done);
-    if (!origin.empty()) text = origin + "\n" + text;
-    Entry entry{"web", std::move(text), done ? "Search ended" : "Searching"};
+    auto entry = search_entry(item, done, origin);
     if (pos == calls.end()) {
         calls.emplace(id, Search{c.add(std::move(entry)), done});
     } else {
@@ -146,6 +150,12 @@ void agent_activity(Conversation& c, const Json& item, const std::string& root) 
     }
 }
 } // namespace
+
+Entry search_entry(const Json& item, bool done, const std::string& origin) {
+    auto text = search_text(item, done);
+    if (!origin.empty()) text = origin + "\n" + text;
+    return {"web", std::move(text), done ? "Search ended" : "Searching"};
+}
 
 size_t Conversation::running_agents() const {
     return std::ranges::count_if(agents, [](const auto& pair) {
@@ -257,7 +267,7 @@ void TurnActivity::tool_event(Conversation& c, const Json& frame) {
             entry.text += params.at("delta").get_ref<const std::string&>();
             c.touch(index);
         } else if (method == "item/fileChange/patchUpdated" && entry.role == "file") {
-            entry.text = describe_changes(params.at("changes"));
+            describe_changes(entry, params.at("changes"));
             c.touch(index, true);
         }
         return;
@@ -280,9 +290,10 @@ void TurnActivity::tool_event(Conversation& c, const Json& frame) {
     if (inserted) c.add({kind == "fileChange" ? "file" : "command", "", "In progress"});
     auto& entry = c.entries[pos->second];
     if (kind == "fileChange") {
-        entry.text = describe_changes(item.at("changes"));
+        describe_changes(entry, item.at("changes"));
     } else if (inserted || (item.contains("aggregatedOutput") && item.at("aggregatedOutput").is_string())) {
         entry.text = item.at("cwd").get<std::string>() + "\n$ " + item.at("command").get<std::string>() + "\n";
+        entry.output_start = entry.text.size();
         if (item.contains("aggregatedOutput") && item.at("aggregatedOutput").is_string())
             entry.text += item.at("aggregatedOutput").get_ref<const std::string&>();
     }

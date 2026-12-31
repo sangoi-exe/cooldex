@@ -426,6 +426,20 @@ void retry_start() {
 }
 
 void interrupt() {
+    Trace wake{{"unsent"}};
+    wake.step({Q_OBSERVED, 1, 0}, {}, Q_INVALID);
+    wake.step({Q_OBSERVED, 1, 11});
+    wake.step({Q_FOCUS, 1, 1});
+    wake.step({Q_TAB, 1, 1});
+    wake.step({Q_COMPLETED, 1, 10});
+    wake.step({Q_POLL, 1});
+    wake.step({Q_ESC, 1}, {Q_INTERRUPT, 11, 1});
+    wake.step({Q_INTERRUPT_REFUSED, 1, 1});
+    wake.step({Q_ESC, 1}, {Q_INTERRUPT, 11, 2});
+    wake.step({Q_INTERRUPTED, 1, 11});
+    wake.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 1});
+    wake.step({Q_POLL, 1});
+
     Trace t{{"open", "before", "after"}};
     t.begin();
     t.step({Q_ENTER, 1, 2}, {Q_STEER, 10, 2, 2});
@@ -474,6 +488,21 @@ void disconnect() {
 }
 
 void intervention() {
+    Trace interrupted{{"opening", "queued", "steer", "later"}};
+    interrupted.step({Q_FOCUS, 1, 1});
+    interrupted.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+    interrupted.step({Q_STARTED, 1, 1, 10});
+    interrupted.step({Q_TAB, 1, 2});
+    interrupted.step({Q_INTERVENE, 1, 3}, {Q_STEER, 10, 2, 3});
+    interrupted.step({Q_INTERRUPTED, 1, 10});
+    interrupted.step({Q_POLL, 1}, {Q_RESTORE, 0, 0, 2});
+    interrupted.step({Q_TAB, 1, 4});
+    interrupted.step({Q_POLL, 1});
+    interrupted.step({Q_RECEIPT, 1, 1});
+    interrupted.step({Q_POLL, 1});
+    interrupted.step({Q_RECEIPT, 1, 2});
+    interrupted.step({Q_POLL, 1}, {Q_START, 0, 3, 4});
+
     for (Word terminal : {Q_INTERRUPTED, Q_COMPLETED}) {
         Trace t{{"open", "prompt", "answer", "ordinary steer", "during stop"}};
         t.begin();

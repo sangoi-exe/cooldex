@@ -31,7 +31,7 @@ void Studio::editChanged() {
         arrange();
     } else {
         panel.focus = -1;
-        if (panel.kind == Pane::Picker) {
+        if (panel.library()) {
             filter();
             layoutPanel();
         }
@@ -48,8 +48,8 @@ void Studio::insert(std::string_view value) {
             clean += '\n';
         } else clean += value[i];
     }
-    if (panel.kind == Pane::Project && clean.find('\n') != clean.npos)
-        return flash("Enter the path on one line.");
+    if (panel.library() && clean.find('\n') != clean.npos)
+        return flash("Use one line to filter the list.");
     editor().replace(type, editWidth(), clean);
     editChanged();
 }
@@ -86,8 +86,15 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
     const auto& c = session();
     if (ctrl && key == SDLK_Q) return show(Pane::Exit);
     if (!composition.empty()) return;
-    if (key == SDLK_TAB) return cycle(shift);
+    if (desk.resuming() && panel.library()) return;
+    if (key == SDLK_TAB) {
+        if (!modal && !shift && !ctrl && writing && focus.action == Action::None && desk.can_queue() &&
+            !chat().draft.bytes.empty())
+            return activate({Action::Queue, 0, c.starting ? c.starting : c.main_turn()});
+        return cycle(shift);
+    }
     if (key == SDLK_ESCAPE) {
+        if (panel.settings) return settings();
         if (modal) return dismiss();
         if (desk.auth() == "waiting") return activate({Action::Cancel});
         if (c.main_turn()) return activate({Action::Stop, 0, c.main_turn()});
@@ -95,9 +102,17 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         return refresh();
     }
     if (modal) {
+        if (panel.library() && ctrl && key == SDLK_COMMA) return settings();
+        if (panel.library() && ctrl && key == SDLK_O) return newProject();
+        if (panel.library() && ctrl && key == SDLK_N) {
+            dismiss();
+            return activate({Action::New});
+        }
+        if (panel.library() && key == SDLK_F2) return show(Pane::Picker);
         if (key == SDLK_SPACE && panel.projectOption(panel.focus)) return choose(panel.focus);
         if (enter) {
             if (panel.focus >= 0) choose(panel.focus);
+            else if (panel.library()) libraryChoice(-1);
             else if (panel.field) choose(0);
             return;
         }
@@ -115,18 +130,17 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
     } else {
         if (key == SDLK_F1) return show(Pane::Help);
-        if (ctrl && enter && workspaceOpen) {
-            if (c.running && !c.stopping && !c.project.empty()) return activate({Action::Intervene, 0, c.running});
-            return flash("Intervene only during a project turn you started.");
-        }
+        if (ctrl && enter) return;
         if (enter && focus.action != Action::None) return activate(focus);
         if (!workspaceOpen) {
             if (enter && desk.auth() == "signedOut") return activate({Action::Login});
             if (enter && desk.can_copy_login()) return activate({Action::Link});
             return;
         }
-        if (ctrl && key >= SDLK_1 && key <= SDLK_8 && key - SDLK_1 < chats.size())
-            return activate({Action::Switch, static_cast<int>(key - SDLK_1)});
+        if (ctrl && key >= SDLK_1 && key <= SDLK_8 && key - SDLK_1 < chats.size()) {
+            act("focus", {}, 0, key - SDLK_1 + 1);
+            return;
+        }
         if (ctrl) {
             switch (key) {
             case SDLK_N: return activate({Action::New});
@@ -151,8 +165,9 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         }
         if (enter) {
             if (shift) return insert("\n");
-            if (c.main_turn() || c.starting) return flash("Draft kept. Wait for the turn to finish.");
-            return activate({Action::Submit});
+            if (desk.can_steer()) return activate({Action::Steer, 0, c.running});
+            if (desk.can_send()) return activate({Action::Submit, 0, desk.current()});
+            return flash("Draft kept. This turn can’t accept a message now.");
         }
         if (!writing) {
             if (ctrl && key == SDLK_A) {
@@ -218,16 +233,17 @@ HistoryPoint Studio::historyAt(int x, int y) const {
     const auto& thread = chat();
     for (size_t i = 0; i < thread.posts.size(); ++i) {
         const auto& post = thread.posts[i];
-        int top = topOf(post) + Post::textTop;
+        int top = topOf(post) + post.textTop;
         if (y < top) return {i, 0};
         int row = (y - top) / type.step;
-        if (row < post.body.count()) return {i, post.body.rows[row].at(x - layout.messageX())};
+        if (row < post.visibleRows()) return {i, post.body.rows[post.sourceRow(row)].at(x - layout.messageX())};
     }
     return thread.end();
 }
 
 void Studio::cancelPointer() {
     hot = pressed = clickOrigin = {};
+    pointerY = -1;
     drag = Drag::None;
 }
 
@@ -236,7 +252,10 @@ void Studio::pointer(int x, int y, SDL_EventType event, bool extend, int clicks)
     Control over;
     for (const auto& [control, box] : controls()) {
         if (SDL_PointInRect(&point, &box)) over = control;
+        if (control.action == Action::Copy && overMessage(control.index, pointerY) != overMessage(control.index, y))
+            invalidate(box);
     }
+    pointerY = y;
     if (hot != over) {
         hot = over;
         refresh();
@@ -320,7 +339,17 @@ void Studio::event(const SDL_Event& event) {
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
         float amount = event.wheel.y * (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0f : 1.0f);
-        if (panel.kind != Pane::None) {
+        if (panel.library() && !panel.settings && panel.rows && event.wheel.mouse_y >= panel.input.y + panel.input.h) {
+            int step = static_cast<int>(std::round(amount * 3));
+            int first = std::clamp(panel.first - step, 0, static_cast<int>(panel.actions.size()) - panel.rows);
+            if (first != panel.first) {
+                panel.first = first;
+                panel.focus = -1;
+                cancelPointer();
+                ++panelSerial;
+                refresh();
+            }
+        } else if (panel.kind != Pane::None) {
             panel.scroll -= static_cast<int>(std::round(amount * 3 * type.step));
             layoutPanel();
         } else if (SDL_GetModState() & SDL_KMOD_CTRL) changeZoom(zoom + (amount > 0 ? 10 : -10));
@@ -333,6 +362,11 @@ void Studio::event(const SDL_Event& event) {
         break;
     case SDL_EVENT_MOUSE_MOTION:
         pointer(event.motion.x, event.motion.y, event.motion.type, false);
+        break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        pointerY = -1;
+        hot = {};
+        refresh();
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         cancelPointer();

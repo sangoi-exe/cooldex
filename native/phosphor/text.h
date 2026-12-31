@@ -69,6 +69,8 @@ public:
     int adjacent(int byte, int direction) const;
     void wrap(const Typeset& type, int width);
     int append(const Typeset& type, int width, std::string_view delta);
+    void paintRow(SDL_Surface* target, const Typeset& type, int x, int y, int row,
+                  Color color, Selection selection, int caret = -1) const;
     int paint(SDL_Surface* target, const Typeset& type, int x, int y,
               Color color, Selection selection = {}, int caret = -1) const;
 
