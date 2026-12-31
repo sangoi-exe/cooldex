@@ -280,7 +280,8 @@ void Studio::sync() {
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
     for (size_t i = 0; i < desk.threads().size(); ++i) {
         const auto& slot = desk.threads()[i];
-        state.work[i] = {slot.running_agents(), slot.automatic_target() ? slot.automatic->token : 0, slot.lost_work, slot.queued.size()};
+        state.work[i] = {slot.running_agents(), slot.automatic_target() ? slot.automatic->token : 0,
+                         slot.lost_work, slot.queued.size(), !slot.prompts.empty()};
     }
     const bool workChanged = state.work != seen.work || state.running != seen.running ||
                              state.starting != seen.starting || state.requests != seen.requests;

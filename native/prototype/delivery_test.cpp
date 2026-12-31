@@ -48,7 +48,7 @@ struct Chat {
     }
 
     void quiet() {
-        desk.dispatch_queued();
+        desk.finish_batch(true, false);
         check(desk.take_output().empty(), "unexpected transmission");
     }
 };
@@ -79,7 +79,7 @@ void exact_delivery() {
     chat.receipt(steer);
     chat.quiet();
     check(desk.act("focus", 1).accepted && desk.take_output().empty(), "focus is not a poll");
-    desk.dispatch_queued();
+    desk.finish_batch(true, false);
     auto next = chat.next("turn/start").at("params");
     check(next.at("threadId") == "chat" && next.at("clientUserMessageId") == "cooldex-3" &&
           next.at("input").at(0).at("text") == "same" && desk.threads()[0].queued.empty() &&
@@ -122,7 +122,7 @@ void failed_start() {
         if (code == -32602) {
             check(edits.size() == 1 && edits.front().text == "same" && c.hold && c.queued.size() == 1, "return refused start");
             check(desk.act("release", 1, {}, c.hold).accepted, "release refused start");
-            desk.dispatch_queued();
+            desk.finish_batch(true, false);
             check(chat.next("turn/start").at("params").at("input").at(0).at("text") == "next", "release only unsent text");
         } else {
             check(c.offline && c.entries.front().status == "Unconfirmed" && edits.size() == 1 &&
@@ -131,10 +131,27 @@ void failed_start() {
         }
     }
 }
+
+void early_receipt() {
+    for (const auto& [thread, client] : {std::pair{"chat", "cooldex-1"}, std::pair{"other", "cooldex-1"},
+                                        std::pair{"chat", "cooldex-2"}}) {
+        Chat chat;
+        auto& desk = chat.desk;
+        const auto& c = desk.threads()[0];
+        desk.receive({{"method", "item/started"}, {"params", {{"threadId", thread}, {"turnId", "live"},
+                      {"item", {{"type", "userMessage"}, {"clientId", client}}}}}});
+        check(!c.main_turn() && c.starting && !desk.can_steer(), "a receipt is not an admission");
+        desk.disconnect("EOF");
+        const bool recorded = std::string_view(thread) == "chat" && std::string_view(client) == "cooldex-1";
+        check(c.entries.front().status == (recorded ? "Recorded" : "Unconfirmed") &&
+              desk.take_restored().empty() && desk.take_output().empty(), "only exact early evidence survives EOF");
+    }
+}
 } // namespace
 
 int main() {
     exact_delivery();
     interrupted();
     failed_start();
+    early_receipt();
 }

@@ -10,6 +10,12 @@ const cooldex::Prompt* Studio::prompt(Word key) const {
     return it == prompts.end() ? nullptr : &*it;
 }
 
+void Studio::back() {
+    if (panel.settings) return settings();
+    if (panel.kind == Pane::Exit && desk.resuming()) return show(Pane::Picker);
+    dismiss();
+}
+
 void Studio::dismiss() {
     if (panel.kind == Pane::Reply && panel.field)
         chat().replies[panel.key] = panel.draft.bytes;
@@ -104,7 +110,7 @@ void Studio::show(Pane pane, Word key) {
             body += "\n\nSubagents are running. Quitting may not stop them.";
         if (std::ranges::any_of(seen.work, &Observation::lost))
             body += "\n\nConnection lost. Some work may still be running.";
-        if (std::ranges::any_of(desk.threads(), [](const auto& c) { return !c.prompts.empty(); }))
+        if (std::ranges::any_of(seen.work, &Observation::pending))
             body += "\nYou have pending questions or approvals.";
         choices = {{"Stay", ""}, {"Quit and discard", ""}};
         panel.focus = 0;
@@ -196,7 +202,8 @@ void Studio::choose(int index) {
     const Word key = panel.key;
     switch (panel.kind) {
     case Pane::Exit:
-        if (index == 1) closing = true;
+        if (index == 0) return back();
+        closing = true;
         dismiss();
         return;
     case Pane::Find:

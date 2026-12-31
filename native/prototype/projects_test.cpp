@@ -147,6 +147,31 @@ void browse_and_resume() {
     check(desk.act("send", 2, "continue").accepted && next(desk, "turn/start").at("params").at("threadId") == "b", "continue exact thread");
 }
 
+void refreshed_titles() {
+    auto desk = connected();
+    reply(desk, list(desk, Json::array()), {{"data", Json::array({record("b")})}, {"nextCursor", nullptr}});
+    check(desk.resume_project("b", {true, false}).accepted, "open the saved project");
+    reply(desk, next(desk, "thread/resume"), resumed(page("first", Json::array())));
+    auto cold = record("a");
+    cold["name"] = "Named project";
+    auto warm = record("b");
+    warm["status"]["type"] = "idle";
+    warm["canAcceptDirectInput"] = true;
+    warm["preview"] = "First prompt";
+    reply(desk, list(desk, Json::array()), {{"data", Json::array({cold, warm})}, {"nextCursor", nullptr}});
+    const auto& open = desk.threads().at(1);
+    const auto& saved = desk.library().saved;
+    check(open.title == "First prompt" && saved.size() == 1 && saved.front().id == "a" &&
+          saved.front().title == "Named project", "same-folder projects use their own service titles");
+    warm["name"] = "Renamed project";
+    auto wrong = warm;
+    wrong["cwd"] = "/other";
+    wrong["name"] = "Unrelated";
+    reply(desk, list(desk, Json::array()), {{"data", Json::array({warm, wrong})}, {"nextCursor", nullptr}});
+    check(open.title == "Renamed project" && open.project_tools.subagents && desk.current() == 2 &&
+          desk.threads().size() == 2 && saved.empty() && desk.take_output().empty(), "only refresh the matching open title");
+}
+
 void failure_isolation() {
     for (auto problem : {"scope", "identity", "busy", "history"}) {
         auto desk = connected();
@@ -170,5 +195,6 @@ void failure_isolation() {
 int main() {
     defaults();
     browse_and_resume();
+    refreshed_titles();
     failure_isolation();
 }

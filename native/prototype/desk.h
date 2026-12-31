@@ -52,6 +52,7 @@ struct Prompt {
 };
 
 struct Delivery {
+    // Empty until turn/start replies. A recording can arrive before admission.
     std::string turn;
     size_t entry;
 };
@@ -92,6 +93,7 @@ struct Subagent {
     std::string path, model;
     std::optional<AgentTurn> launch;
     std::map<std::string, AgentTurn> turns;
+    std::vector<size_t> unnamed_searches;
 };
 
 struct Conversation;
@@ -106,7 +108,7 @@ struct TurnActivity {
 };
 
 // A child error can wake its parent without a new local submission.
-// The work is observable and interruptible, but has no delivery queue row.
+// The work is observable and interruptible even when an in-flight start joins it.
 struct AutomaticTurn {
     std::string id;
     Word token;
@@ -176,7 +178,7 @@ public:
     bool can_steer() const;
     bool can_queue() const;
     bool can_send() const;
-    void dispatch_queued();
+    void finish_batch(bool drained, bool quitting);
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
     void disconnect(std::string reason);
@@ -213,10 +215,13 @@ private:
 
     // One foreground start or turn. Steers are bound to this exact turn.
     size_t prompt = 0;
+    bool input_drained = true;
     std::string turn_id;
     TurnActivity foreground;
     std::map<Word, Prompt> pending_answers;
     std::vector<Json> early;
+    // A child can reject its first input before the parent names its thread.
+    std::map<std::string, std::string> unlinked_rejections;
 
     Conversation& current_thread() { return conversations[selected - 1]; }
     Result open(Conversation next);
@@ -236,6 +241,7 @@ private:
     void begin_start(Effect effect, std::string text, const Prompt* answer = nullptr);
     void retire_delivery(Word slot);
     void start_turn();
+    void observe_wake(Conversation& c, const std::string& id, Word token);
     void replay_early();
     void refuse_start();
     void restore(Word slot, size_t index, Effect effect);
@@ -244,6 +250,7 @@ private:
     void turn_event(const Json& frame);
     void finish(Conversation& c, const Json& turn, bool automatic);
     void child_event(const Json& frame);
+    void agent_activity(Conversation& c, const Json& item, const std::string& root);
     void stop_observing(Conversation& c);
     void server_request(const Json& frame);
     void abandon_requests(const Json* rpc_id = nullptr);

@@ -344,10 +344,14 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             const int barY = field.y - 20;
             const bool attention = !c.prompts.empty() || c.offline || c.hold;
             std::string status = phase(seen.activity);
-            if (c.hold) status = "SEND ON HOLD";
-            if (c.offline) status = desk.auth() == "offline" ? "OFFLINE" : "SEND BLOCKED";
             if (selectedWork.automatic) status = "AUTO-RESUMED";
             if (c.stopping) status = "STOPPING";
+            if (c.hold) status += "  ·  SEND ON HOLD";
+            if (c.offline) {
+                if (desk.auth() == "offline") status = "OFFLINE";
+                else if (c.main_turn()) status = "SEND BLOCKED  ·  " + status;
+                else status = "SEND BLOCKED";
+            }
             if (!c.queued.empty())
                 status += "  ·  " + std::to_string(c.queued.size()) + " queued: " + shortText(c.queued.begin()->second, width / 8);
             const int barEnd = layout.activityEdge(c.main_turn() && !c.stopping, !c.prompts.empty(), thread.bookmark.has_value());
@@ -357,12 +361,14 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
             pen.fill(field, composing ? 0xff183127 : rail);
             pen.icon(field.x + 9, layout.input.y + type.step / 2 - 8, chevron, bright);
             std::string hint = "Enter  Send     Shift+Enter  New line";
-            if (desk.can_steer()) hint = "Enter  Steer     Tab  Queue     Esc  Stop";
-            else if (selectedWork.automatic) hint = "Automatic turn     Tab  Queue     Esc  Stop";
-            else if (c.starting) hint = "Starting…     Tab  Queue";
+            if (c.stopping) hint = "Waiting for the turn to stop…";
+            else if (desk.can_steer()) hint = "Enter  Steer     Tab  Queue     Esc  Stop";
+            else if (desk.can_queue() && c.starting) hint = "Starting…     Tab  Queue";
+            else if (desk.can_queue()) hint = "Automatic turn     Tab  Queue     Esc  Stop";
+            else if (selectedWork.automatic) hint = "Automatic turn     Esc  Stop";
             else if (c.hold) hint = "Release to send again. Nothing is resent automatically.";
             else if (!desk.can_send()) hint = "Draft kept in this window.";
-            if (!desk.message().empty()) hint = desk.message();
+            if (!desk.message().empty() && !c.stopping && !selectedWork.automatic) hint = desk.message();
             if (!toast.empty()) hint = toast;
             const int room = field.w - (thread.saved.empty() ? 0 : 130);
             pen.label(field.x, field.y + field.h + 15, shortText(hint, room / 8), small, !desk.message().empty() ? amber : soft);

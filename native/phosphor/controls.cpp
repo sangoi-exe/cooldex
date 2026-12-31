@@ -139,9 +139,7 @@ void Studio::activate(Control control) {
         if (control.key == panelSerial) choose(control.index);
         return;
     case Action::Settings: return settings();
-    case Action::Back:
-        if (panel.settings) return settings();
-        return dismiss();
+    case Action::Back: return back();
     case Action::None: return;
     }
     hot = {};

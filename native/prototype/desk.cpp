@@ -103,8 +103,17 @@ void Desk::disconnect(std::string reason) {
     if (account == "offline") return;
     auto& current = current_thread();
     if (current.starting) {
-        current.entries.at(prompt).status = "Unconfirmed";
-        current.touch(prompt);
+        // thread/start carries only session options, never the user's text.
+        // A turn/start still in our own outbox has not left the window either.
+        if (current.thread_id.empty() || std::ranges::any_of(output, [](const Json& rpc) {
+                return rpc.value("method", "") == "turn/start";
+            })) {
+            auto& entry = current.entries.at(prompt);
+            restored.push_back({selected, Q_PROMPT, entry.text});
+            entry.status = "Returned";
+            current.touch(prompt);
+            std::erase_if(current.awaiting_receipt, [&](const auto& row) { return row.second.entry == prompt; });
+        }
         current.starting = 0;
         // Without a reply we can still recognize older roots. Never dispatch
         // a buffered server request after losing the connection.
@@ -152,7 +161,7 @@ bool Desk::can_send() const {
 
 bool Desk::can_queue() const {
     const auto& c = conversations[selected - 1];
-    return account == "ready" && !resuming() && !c.offline && !c.hold && !c.stopping && (c.starting || c.main_turn());
+    return account == "ready" && !resuming() && !c.offline && !c.stopping && (c.starting || c.main_turn());
 }
 
 bool Desk::can_steer() const {
@@ -226,7 +235,7 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         if (!can_send()) return denied("Wait for the response or queued messages. Your draft is still here.");
         return submit(value, false);
     }
-    if (action == "release" && token && token == c.hold) {
+    if (action == "release" && token && token == c.hold && !c.main_turn()) {
         fact({Q_RELEASE, slot, token});
         c.hold = 0;
         notice.clear();

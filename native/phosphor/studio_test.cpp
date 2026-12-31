@@ -78,17 +78,21 @@ struct Window {
         button(SDL_EVENT_MOUSE_BUTTON_UP, x, y, 1);
     }
 
+    Json project_result(Json thread) const {
+        Json roots = Json::array({folder});
+        thread["environments"] = Json::array({{{"environmentId", "local"}, {"cwd", folder}, {"runtimeWorkspaceRoots", roots}}});
+        return {{"cwd", folder}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"}, {"runtimeWorkspaceRoots", roots},
+                {"thread", std::move(thread)},
+                {"sandbox", {{"type", "workspaceWrite"}, {"writableRoots", Json::array()}, {"networkAccess", false},
+                             {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}};
+    }
+
     void project_turn(cooldex::ProjectTools tools = {}) {
         expect(desk.open_project(folder, tools).accepted, "open project");
         studio.sync();
         type("inspect");
         key(SDLK_RETURN);
-        Json roots = Json::array({folder});
-        Json local = Json::array({{{"environmentId", "local"}, {"cwd", folder}, {"runtimeWorkspaceRoots", roots}}});
-        reply({{"cwd", folder}, {"approvalPolicy", "on-request"}, {"approvalsReviewer", "user"}, {"runtimeWorkspaceRoots", roots},
-               {"thread", {{"id", "thread"}, {"ephemeral", false}, {"canAcceptDirectInput", true}, {"cwd", folder}, {"environments", local}}},
-               {"sandbox", {{"type", "workspaceWrite"}, {"writableRoots", Json::array()}, {"networkAccess", false},
-                            {"excludeTmpdirEnvVar", true}, {"excludeSlashTmp", true}}}});
+        reply(project_result({{"id", "thread"}, {"ephemeral", false}, {"canAcceptDirectInput", true}, {"cwd", folder}}));
         reply({{"turn", {{"id", "turn"}, {"rootTurnId", "turn"}, {"status", "inProgress"}}}});
         studio.sync();
     }
@@ -97,6 +101,12 @@ struct Window {
         params["threadId"] = "thread";
         params["turnId"] = "turn";
         desk.receive({{"method", method}, {"params", std::move(params)}});
+    }
+
+    void project_question() {
+        project_turn();
+        receive("item/completed", {{"item", {{"type", "agentMessage"}, {"id", "ask"}, {"text", "Choose"},
+                                            {"questions", Json::array({{{"title", "Where?"}}})}}}});
     }
 };
 
@@ -234,6 +244,94 @@ struct Image {
     }
 };
 
+void resume_exit() {
+    for (bool settleInExit : {false, true}) {
+        Window w;
+        w.project_question();
+        w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+        w.studio.sync();
+        w.key(SDLK_F8);
+        w.type("old answer");
+        w.key(SDLK_ESCAPE);
+        w.key(SDLK_F2);
+        w.reply({{"layers", Json::array()}});
+        Json saved{{"id", "saved"}, {"name", "Saved session"}, {"cwd", w.folder}, {"updatedAt", 123},
+                   {"source", "vscode"}, {"originator", "cooldex"}, {"parentThreadId", nullptr},
+                   {"status", {{"type", "notLoaded"}}}, {"canAcceptDirectInput", nullptr}, {"ephemeral", false}};
+        w.reply({{"data", Json::array({saved})}, {"nextCursor", nullptr}});
+        w.studio.sync();
+        w.type("Saved session");
+        w.key(SDLK_RETURN);
+        saved["status"]["type"] = "idle";
+        saved["canAcceptDirectInput"] = true;
+        auto result = w.project_result(saved);
+        result["initialTurnsPage"] = {{"data", Json::array()}, {"nextCursor", "more"}};
+        w.reply(result);
+        w.studio.sync();
+        auto pages = w.desk.take_output();
+        expect(w.desk.resuming() && pages.size() == 1 && pages.front().at("method") == "thread/turns/list", "pending history page");
+        const int pickerY = w.studio.caretArea().y;
+        w.key(SDLK_Q, SDL_KMOD_CTRL);
+        w.key(SDLK_RETURN); // Stay
+        expect(!w.studio.quitting() && w.studio.caretArea().y == pickerY, "Stay lost the locked picker");
+        SDL_Event close{};
+        close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+        w.studio.event(close);
+        w.click(900, 135); // Back
+        expect(!w.studio.quitting() && w.studio.caretArea().y == pickerY, "Back lost the locked picker");
+        w.key(SDLK_Q, SDL_KMOD_CTRL);
+        if (!settleInExit) {
+            w.key(SDLK_ESCAPE);
+            w.key(SDLK_F7);
+            w.key(SDLK_F8);
+            w.key(SDLK_RETURN);
+            expect(w.studio.caretArea().y == pickerY && w.desk.take_output().empty(), "Escape exposed old session actions");
+        }
+        w.desk.receive({{"id", pages.front().at("id")}, {"result", {{"data", Json::array()}, {"nextCursor", nullptr}}}});
+        w.studio.sync();
+        if (settleInExit) {
+            expect(w.studio.quitting(), "attachment canceled exit");
+            w.key(SDLK_ESCAPE);
+        }
+        expect(w.desk.current() == 3 && !w.desk.resuming() && w.desk.threads()[2].prompts.empty(), "finish attachment");
+        w.key(SDLK_2, SDL_KMOD_CTRL);
+        w.key(SDLK_F8);
+        w.key(SDLK_RETURN);
+        expect(w.desk.current() == 2 && w.desk.threads()[1].entries.back().text == "old answer", "reply must remain with its original project");
+    }
+}
+
+void parked_refusal() {
+    for (bool exit : {false, true}) {
+        Window w;
+        w.project_question();
+        w.studio.sync();
+        w.key(SDLK_F8);
+        w.type("here");
+        w.key(SDLK_RETURN);
+        const auto steer = w.desk.take_output();
+        expect(steer.size() == 1 && steer.front().at("method") == "turn/steer", "answer during active turn");
+        w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+        w.studio.sync();
+        w.key(SDLK_1, SDL_KMOD_CTRL);
+        expect(w.desk.current() == 1 && w.desk.threads()[1].prompts.empty(), "park answered project");
+        if (exit) w.key(SDLK_Q, SDL_KMOD_CTRL);
+        else {
+            w.key(SDLK_F2);
+            w.reply({{"layers", Json::array()}});
+            w.reply({{"data", Json::array()}, {"nextCursor", nullptr}});
+            w.studio.sync();
+        }
+        Image before, after;
+        before.full(w.studio);
+        w.desk.receive({{"id", steer.front().at("id")}, {"error", {{"code", -32602}}}});
+        w.studio.sync();
+        after.full(w.studio);
+        expect(w.desk.threads()[1].prompts.at(0).draft == "here" && w.desk.take_output().empty(), "restore only the parked question");
+        expect(!(before == after), exit ? "Exit missed the pending question warning" : "Sessions missed the Review status");
+    }
+}
+
 void session_status() {
     Window w;
     w.project_turn();
@@ -285,7 +383,7 @@ void copy_hover() {
 void folded_output() {
     Window w;
     w.project_turn();
-    const std::string output = "one\ntwo\nthree\nneedle\nfive\nsix\nseven\neight";
+    const std::string output = "one\r\ntwo\r\nthree\r\nneedle\r\nfive\r\nsix\r\nseven\r\neight";
     Json command{{"type", "commandExecution"}, {"id", "cmd"}, {"cwd", w.folder}, {"command", "inspect"},
                  {"status", "completed"}, {"exitCode", 0}, {"aggregatedOutput", output}};
     w.receive("item/completed", {{"item", command}});
@@ -374,6 +472,51 @@ void parked_wake() {
     const auto send = w.desk.take_output();
     expect(send.size() == 1 && send.front().at("method") == "turn/start" &&
            send.front().at("params").at("input").at(0).at("text") == "send after wake", "send the preserved draft after completion");
+}
+
+void joined_wake() {
+    Window w;
+    w.project_turn({.subagents = true});
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+    w.desk.finish_batch(false, false);
+    w.studio.sync();
+    w.type("in transit");
+    w.key(SDLK_RETURN);
+    w.click(1110, 721);
+    expect(w.desk.take_output().empty(), "neither Enter nor Send may bypass buffered server input");
+    w.desk.finish_batch(true, false);
+    w.key(SDLK_RETURN);
+    auto calls = w.desk.take_output();
+    expect(calls.size() == 1 && calls[0].at("method") == "turn/start" &&
+           calls[0].at("params").at("input").at(0).at("text") == "in transit", "fresh gesture sends the retained draft");
+    Json wake{{"id", "wake"}, {"rootTurnId", "turn"}, {"status", "inProgress"}};
+    w.desk.receive({{"id", calls[0].at("id")}, {"result", {{"turn", wake}}}});
+    w.receive("turn/started", {{"turn", wake}});
+    w.studio.sync();
+    w.type("after");
+    w.key(SDLK_RETURN);
+    w.click(1024, 721);
+    w.click(1110, 721);
+    const auto& c = w.desk.threads()[1];
+    expect(w.desk.take_output().empty() && c.queued.size() == 1 && c.queued.begin()->second == "after",
+           "the joined turn offers Queue, not another steer");
+    w.key(SDLK_ESCAPE);
+    auto stop = w.desk.take_output();
+    expect(stop.size() == 1 && stop[0].at("method") == "turn/interrupt" &&
+           stop[0].at("params").at("turnId") == "wake", "Stop targets the joined automatic turn");
+}
+
+void unsent_prompt() {
+    Window w;
+    w.type("unsent");
+    const int caret = w.studio.caretArea().x;
+    w.key(SDLK_RETURN);
+    auto start = w.desk.take_output();
+    expect(start.size() == 1 && start[0].at("method") == "thread/start", "only the handshake left the client");
+    w.desk.disconnect("EOF");
+    w.studio.sync();
+    expect(w.studio.caretArea().x == caret && w.desk.take_output().empty() &&
+           w.desk.threads()[0].entries.front().status == "Returned", "handshake loss returns the prompt to the editor");
 }
 
 void delayed_wake_terminal() {
@@ -477,8 +620,8 @@ int main() {
     }
     int failures = 0;
     for (auto test : {project_clicks, project_keys, delayed_defaults, approval_clicks, held_send, steer_and_queue,
-                      session_status, copy_hover, folded_output, parked_search,
-                      parked_wake, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
+                      resume_exit, parked_refusal, session_status, copy_hover, folded_output, parked_search,
+                      parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
         try {
             test();
         } catch (const std::exception& error) {

@@ -148,6 +148,9 @@ void isolation() {
         result["thread"]["environments"] = environments;
         respond(desk, next(desk, "thread/start"), result);
         check(desk.auth() == "offline" && desk.take_output().empty(), "no prompt before policy read-back");
+        auto restored = desk.take_restored();
+        check(restored.size() == 1 && restored[0].text == "must stay local" &&
+              desk.threads()[0].entries.front().status == "Returned", "scope failure returns the unsent prompt");
     }
     auto desk = connect();
     auto pending = send_first(desk, "prompt");
@@ -209,10 +212,10 @@ Desk project(bool extra_root = false, ProjectTools tools = {}) {
     return desk;
 }
 
-void child_turn(Desk& desk, const char* id, const char* status, const char* root = "run") {
+void child_turn(Desk& desk, const char* id, const char* status, const char* root = "run", const char* thread = "child") {
     Json turn{{"id", id}, {"rootTurnId", root}, {"status", status}};
     desk.receive({{"method", turn["status"] == "inProgress" ? "turn/started" : "turn/completed"},
-                  {"params", {{"threadId", "child"}, {"turn", turn}}}});
+                  {"params", {{"threadId", thread}, {"turn", turn}}}});
 }
 
 void project_activity() {
@@ -291,8 +294,56 @@ void child_identity() {
           "only unresolved work loses confirmation");
 }
 
-void child_search(Desk& desk, const Json& search, const char* turn = "read") {
-    desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "child"}, {"turnId", turn}, {"item", search}}}});
+void rejected_child() {
+    for (bool named : {false, true}) {
+        auto desk = project(false, {.subagents = true});
+        const auto& c = desk.threads()[1];
+        Json spawn{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "spawn"},
+                   {"agentThreadId", "child"}, {"agentPath", "/root/reader"}};
+        Json error{{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "first"},
+                   {"willRetry", true}, {"error", {{"message", "fixture"}}}}}};
+        if (named) item(desk, "run", spawn, "item/started");
+        desk.receive(error);
+        check(c.running_agents() == (named ? 1u : 0u), "a retry is not a terminal or a new launch");
+        error["params"]["willRetry"] = false;
+        error["params"]["threadId"] = "other";
+        desk.receive(error);
+        check(c.running_agents() == (named ? 1u : 0u), "another thread cannot end this launch");
+        error["params"]["threadId"] = "child";
+        desk.receive(error);
+        item(desk, "run", spawn);
+        check(c.entries.size() == 2 && c.entries[1].status == "Failed" && !c.running_agents(),
+              "an admission error without a start ends the exact child launch");
+        child_turn(desk, "next", "inProgress");
+        desk.receive(error);
+        error["params"]["turnId"] = "next";
+        desk.receive(error);
+        check(c.running_agents() == 1 && c.entries[2].status == "Running", "started follow-up needs its own terminal");
+        child_turn(desk, "next", "completed");
+        check(!c.running_agents() && c.entries[1].status == "Failed" && c.entries[2].status == "Completed",
+              "actual outcomes remain distinct");
+    }
+}
+
+void child_search(Desk& desk, const Json& search, const char* turn = "read", const char* thread = "child") {
+    desk.receive({{"method", "item/completed"}, {"params", {{"threadId", thread}, {"turnId", turn}, {"item", search}}}});
+}
+
+void unnamed_searches() {
+    auto desk = project(false, {.subagents = true, .web = true});
+    for (auto thread : {"east", "west"}) {
+        child_turn(desk, "read", "inProgress", "run", thread);
+        child_search(desk, {{"type", "webSearch"}, {"id", "query"}, {"action", nullptr}, {"query", thread}}, "read", thread);
+    }
+    child_turn(desk, "read", "completed", "run", "east");
+    desk.take_changes();
+    for (auto thread : {"west", "east"})
+        item(desk, "run", {{"type", "subAgentActivity"}, {"kind", "started"}, {"agentThreadId", thread},
+                           {"agentPath", std::string("/root/") + thread}, {"id", thread}});
+    const auto& rows = desk.threads()[1].entries;
+    const auto changed = desk.take_changes();
+    check(rows[2].text.starts_with("/root/east\neast\n") && rows[4].text.starts_with("/root/west\nwest\n") &&
+          changed.at(2) && changed.at(4), "late names update only their own live or completed search rows");
 }
 
 void delayed_child_search() {
@@ -401,6 +452,9 @@ void wake_during_submission() {
     for (auto reply : {Reply::Joined, Reply::Separate, Reply::Rejected, Reply::Unknown}) {
         auto desk = project(false, {.subagents = true});
         const auto& c = desk.threads()[1];
+        item(desk, "run", {{"type", "userMessage"}, {"clientId", "cooldex-1"}});
+        item(desk, "run", {{"type", "agentMessage"}, {"id", "q"}, {"text", "Question"},
+                           {"questions", Json::array({{{"title", "Which route?"}}})}});
         terminal(desk, "run", "completed");
         check(desk.act("send", 2, "new input").accepted, "ordinary start");
         auto start = next(desk, "turn/start");
@@ -409,18 +463,31 @@ void wake_during_submission() {
         if (reply == Reply::Joined) {
             item(desk, "wake", {{"type", "userMessage"}, {"clientId", start.at("params").at("clientUserMessageId")}});
             respond(desk, start, {{"turn", {{"id", "wake"}, {"rootTurnId", "run"}, {"status", "inProgress"}}}});
-            check(c.running && !c.automatic && c.entries.at(2).status == "Recorded" && c.entries.size() == 4,
-                  "a joined start must share the same stream and recording receipt");
+            check(c.automatic_target() && c.entries.at(2).status == "Recorded" && c.entries.size() == 5 &&
+                  !desk.act("steer", 2, "draft", c.main_turn()).accepted &&
+                  !desk.act("respond", 2, "answer", c.prompts.at(0).key).accepted && desk.can_queue(),
+                  "a joined start shares one stream and receipt without granting intervention");
         } else if (reply == Reply::Separate) {
             terminal(desk, "wake", "completed");
             admit(desk, start, "new");
-            check(c.running && !c.automatic && c.entries.back().text == "Resumed", "prior terminal must not finish the new start");
+            check(desk.can_steer() && !c.automatic && c.entries.back().text == "Resumed", "a separate start is user-owned");
         } else {
             reject(desk, start, reply == Reply::Rejected ? -32602 : -32603);
             check(c.automatic && !c.running && c.offline == (reply == Reply::Unknown) &&
                   (c.hold != 0) == (reply == Reply::Rejected), "start failure must not discard observed work");
         }
         check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
+        if (reply == Reply::Rejected) {
+            check(!desk.act("release", 2, {}, c.hold).accepted && desk.act("queue", 2, "later", c.main_turn()).accepted,
+                  "queue during a held wake without releasing the refusal");
+            terminal(desk, "wake", "completed");
+            desk.finish_batch(true, false);
+            auto drafts = desk.take_restored();
+            check(drafts.size() == 1 && drafts.front().text == "new input" && desk.take_output().empty() &&
+                  desk.act("release", 2, {}, c.hold).accepted, "only explicit release clears this hold");
+            desk.finish_batch(true, false);
+            check(next(desk, "turn/start").at("params").at("input").at(0).at("text") == "later", "no refused input replay");
+        }
     }
 }
 
@@ -437,7 +504,7 @@ void queued_wake() {
     check(desk.act("stop", 2, {}, c.main_turn()).accepted, "stop again after refusal");
     next(desk, "turn/interrupt");
     terminal(desk, "wake", "interrupted");
-    desk.dispatch_queued();
+    desk.finish_batch(true, false);
     auto edits = desk.take_restored();
     check(edits.size() == 1 && edits.front().text == "later" && edits.front().slot == 2 &&
           desk.take_output().empty() && c.queued.empty(), "interrupted wake returns the edit");
@@ -456,11 +523,11 @@ void draining_wake() {
     check(c.automatic && desk.can_steer() && desk.act("queue", 2, "after", c.running).accepted,
           "earlier wake does not own current input");
     terminal(desk, "wake", "interrupted");
-    desk.dispatch_queued();
+    desk.finish_batch(true, false);
     check(c.running && desk.take_output().empty() && desk.take_restored().empty(), "wake cannot release foreground queue");
     terminal(desk, "new", "completed");
     check(desk.take_output().empty(), "terminal is not a dispatch boundary");
-    desk.dispatch_queued();
+    desk.finish_batch(true, false);
     check(next(desk, "turn/start").at("params").at("input").at(0).at("text") == "after", "foreground completion releases queue");
 }
 
@@ -813,6 +880,8 @@ int main() {
     project(true);
     project_activity();
     child_identity();
+    rejected_child();
+    unnamed_searches();
     delayed_child_search();
     delayed_child_outcomes();
     invalid_first_search();

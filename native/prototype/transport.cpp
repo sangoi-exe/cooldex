@@ -208,6 +208,7 @@ void Transport::send(std::string line) {
     if (s.writer < 0) return;
     s.outgoing += line;
     s.outgoing += '\n';
+    s.flush();
 }
 
 bool Transport::pending_write() const { return !state->outgoing.empty(); }

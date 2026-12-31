@@ -94,8 +94,7 @@ void Studio::key(SDL_Keycode key, SDL_Keymod mod) {
         return cycle(shift);
     }
     if (key == SDLK_ESCAPE) {
-        if (panel.settings) return settings();
-        if (modal) return dismiss();
+        if (modal) return back();
         if (desk.auth() == "waiting") return activate({Action::Cancel});
         if (c.main_turn()) return activate({Action::Stop, 0, c.main_turn()});
         focus = {};

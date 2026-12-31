@@ -112,14 +112,18 @@ void Flow::wrap(const Typeset& type, int width) {
 }
 
 int Flow::append(const Typeset& type, int width, std::string_view delta) {
-    // Only the last visual line can still wrap. Starting a new paragraph
-    // preserves even that line and its SDL_ttf drawing operations.
     int from = size();
-    if (!rows.empty() && !delta.starts_with('\n')) {
+    const bool joinsCR = delta.starts_with('\n') && bytes.ends_with('\r');
+    if (!rows.empty() && delta.starts_with('\n') && !joinsCR) {
+        ++from;
+    } else if (!rows.empty()) {
         from = rows.back().start();
         rows.pop_back();
-    } else if (!rows.empty()) {
-        ++from;
+        // The former lone CR may have pushed a word onto a soft continuation.
+        if (joinsCR && !rows.empty() && rows.back().end() == from) {
+            from = rows.back().start();
+            rows.pop_back();
+        }
     }
     const int first = count();
     bytes.append(delta);
@@ -137,11 +141,16 @@ void Flow::layout(const Typeset& type, int width, int from) {
         int end = start;
         int space = start;
         int x = 0;
-        while (end < last && bytes[offsets[end]] != '\n') {
-            // SDL_ttf's substring rectangles bound ink, not caret positions.
-            // Spaces have no ink, and a fallback emoji can span more than a cell.
+        bool hardBreak = false;
+        while (end < last) {
             const int length = offsets[end + 1] - offsets[end];
             const char first = bytes[offsets[end]];
+            if (first == '\n' || (first == '\r' && bytes[offsets[end] + 1] == '\n')) {
+                hardBreak = true;
+                break;
+            }
+            // SDL_ttf's substring rectangles bound ink, not caret positions.
+            // Spaces have no ink, and a fallback emoji can span more than a cell.
             int advance = first == '\t' ? tabCells * type.cell : type.cell;
             if (length > 1)
                 check(TTF_GetStringSize(type.body.get(), bytes.data() + offsets[end], length, &advance, nullptr));
@@ -167,7 +176,7 @@ void Flow::layout(const Typeset& type, int width, int from) {
             line.ink = type.make(type.body.get(), source);
         }
         if (end == last) break;
-        start = end + (bytes[offsets[end]] == '\n');
+        start = end + hardBreak;
     }
 }
 

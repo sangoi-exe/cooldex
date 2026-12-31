@@ -78,19 +78,21 @@ std::string search_text(const Json& item, bool done) {
     return text;
 }
 
-void search_event(Conversation& c, Searches& calls, const Json& item, bool done, const std::string& origin) {
+std::optional<size_t> search_event(Conversation& c, Searches& calls, const Json& item, bool done, const std::string& origin) {
     const auto& id = item.at("id").get_ref<const std::string&>();
     auto pos = calls.find(id);
-    if (pos != calls.end() && (pos->second.finished || !done)) return;
+    if (pos != calls.end() && (pos->second.finished || !done)) return {};
     auto entry = search_entry(item, done, origin);
     if (pos == calls.end()) {
-        calls.emplace(id, Search{c.add(std::move(entry)), done});
-    } else {
-        auto& call = pos->second;
-        c.entries[call.entry] = std::move(entry);
-        c.touch(call.entry, true);
-        call.finished = true;
+        const auto row = c.add(std::move(entry));
+        calls.emplace(id, Search{row, done});
+        return row;
     }
+    auto& call = pos->second;
+    c.entries[call.entry] = std::move(entry);
+    c.touch(call.entry, true);
+    call.finished = true;
+    return {};
 }
 
 void settle_searches(Conversation& c, Searches& calls) {
@@ -117,7 +119,15 @@ void finish_child(Conversation& c, AgentTurn& run, std::optional<std::string> te
     c.touch(run.entry);
 }
 
-void agent_activity(Conversation& c, const Json& item, const std::string& root) {
+void reject_launch(Conversation& c, Subagent& agent, const std::string& id) {
+    auto& run = agent.turns[id];
+    run = std::move(*agent.launch);
+    agent.launch.reset();
+    finish_child(c, run, "Failed");
+}
+} // namespace
+
+void Desk::agent_activity(Conversation& c, const Json& item, const std::string& root) {
     const auto& kind = item.at("kind");
     const auto& thread = item.at("agentThreadId").get_ref<const std::string&>();
     // The two item envelopes describe the same activity. A message need
@@ -137,7 +147,18 @@ void agent_activity(Conversation& c, const Json& item, const std::string& root) 
     auto& agent = c.agents[thread];
     agent.path = item.at("agentPath").get<std::string>();
     agent.model = text_field(item, "model");
+    for (auto row : agent.unnamed_searches) {
+        c.entries[row].text.replace(0, thread.size(), agent.path);
+        c.touch(row, true);
+    }
+    agent.unnamed_searches.clear();
     if (agent.launch) return;
+    auto rejected = unlinked_rejections.extract(thread);
+    if (!rejected.empty() && !agent.turns.contains(rejected.mapped())) {
+        // A follow-up may already have its own row by the time the name arrives.
+        auto row = c.add({"subagent", agent_label(agent), "Failed"});
+        agent.turns.emplace(rejected.mapped(), AgentTurn{root, row, AgentTurn::Phase::Closed, {}});
+    }
     if (agent.turns.empty()) {
         size_t row = c.add({"subagent", agent_label(agent), "Starting"});
         agent.launch = AgentTurn{root, row, AgentTurn::Phase::Running, {}};
@@ -149,7 +170,6 @@ void agent_activity(Conversation& c, const Json& item, const std::string& root) 
         }
     }
 }
-} // namespace
 
 Entry search_entry(const Json& item, bool done, const std::string& origin) {
     auto text = search_text(item, done);
@@ -183,6 +203,21 @@ void Desk::child_event(const Json& frame) {
     const auto& method = frame.at("method");
     const auto& params = frame.at("params");
     const auto& thread = params.at("threadId").get_ref<const std::string&>();
+    if (method == "error") {
+        const auto& id = params.at("turnId").get_ref<const std::string&>();
+        if (thread.empty() || id.empty() || params.at("willRetry").get<bool>()) return;
+        for (auto& c : conversations) {
+            auto agent = c.agents.find(thread);
+            if (agent == c.agents.end()) continue;
+            // A run with a start owns its own terminal. A rejected launch
+            // emits only the non-retry error on this child's listener.
+            if (agent->second.launch) reject_launch(c, agent->second, id);
+            return;
+        }
+        if (current_thread().starting && current_thread().project_tools.subagents) early.push_back(frame);
+        else unlinked_rejections.try_emplace(thread, id);
+        return;
+    }
     if (method == "turn/started" || method == "turn/completed") {
         const auto& turn = params.at("turn");
         auto root = text_field(turn, "rootTurnId");
@@ -234,8 +269,10 @@ void Desk::child_event(const Json& frame) {
             if (it == agent->second.turns.end()) continue;
             auto& run = it->second;
             if (kind == "subAgentActivity") return agent_activity(c, item, run.root);
-            if (c.project_tools.web && run.phase != AgentTurn::Phase::Closed)
-                search_event(c, run.searches, item, method == "item/completed", agent->second.path);
+            if (c.project_tools.web && run.phase != AgentTurn::Phase::Closed) {
+                auto row = search_event(c, run.searches, item, method == "item/completed", agent->second.path);
+                if (row && agent->second.path == thread) agent->second.unnamed_searches.push_back(*row);
+            }
             return;
         }
     } else return;
@@ -276,7 +313,10 @@ void TurnActivity::tool_event(Conversation& c, const Json& frame) {
     const auto& item = params.at("item");
     const auto& kind = item.at("type");
     const bool done = method == "item/completed";
-    if (kind == "webSearch" && c.project_tools.web) return search_event(c, searches, item, done, {});
+    if (kind == "webSearch" && c.project_tools.web) {
+        search_event(c, searches, item, done, {});
+        return;
+    }
     if (kind == "contextCompaction") {
         const auto& id = item.at("id").get_ref<const std::string&>();
         if (done) compacting.erase(id);

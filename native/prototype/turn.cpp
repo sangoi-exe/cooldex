@@ -64,6 +64,7 @@ Effect Desk::fact(Event event) {
 }
 
 Result Desk::submit(const std::string& text, bool intervene, const Prompt* answer) {
+    if (!intervene && !input_drained) return {false, "Still receiving updates. Your draft is here."};
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) return {false, "Enter a message first."};
     Event input{Word(intervene ? Q_INTERVENE : Q_ENTER), selected, ++sequence, Word(answer ? Q_ANSWER : Q_PROMPT)};
     Effect effect{};
@@ -88,7 +89,9 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
     return {};
 }
 
-void Desk::dispatch_queued() {
+void Desk::finish_batch(bool drained, bool quitting) {
+    input_drained = drained;
+    if (!drained || quitting) return;
     auto& c = current_thread();
     if (account != "ready" || resuming() || c.offline || c.starting || c.main_turn()) return;
     while (!c.queued.empty()) {
@@ -116,8 +119,9 @@ void Desk::begin_start(Effect effect, std::string text, const Prompt* answer) {
 }
 
 void Desk::start_turn() {
-    const auto& c = current_thread();
+    auto& c = current_thread();
     auto it = pending_answers.find(c.starting);
+    c.awaiting_receipt.emplace(client_id(c.starting), Delivery{{}, prompt});
     request("turn/start", turn_input(c, c.entries.at(prompt), it == pending_answers.end() ? nullptr : &it->second));
 }
 
@@ -147,12 +151,13 @@ void Desk::replay_early() {
 
 void Desk::refuse_start() {
     auto& c = current_thread();
+    c.awaiting_receipt.erase(client_id(c.starting));
     fact({Q_REJECT, selected, c.starting});
     restore(selected, prompt, fact({Q_POLL, selected}));
     c.hold = c.starting;
     c.starting = 0;
     c.terminal = Activity::Stopped;
-    notice = "Message rejected. Check your draft and select Release.";
+    notice = "Message rejected. Your text was returned.";
     replay_early();
 }
 
@@ -203,30 +208,53 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         c.thread_id = std::move(id);
         return start_turn();
     }
+    auto receipt = c.awaiting_receipt.find(client_id(c.starting));
     if (frame.contains("error")) {
-        if (definite_refusal(frame)) return refuse_start();
+        if (receipt != c.awaiting_receipt.end() && definite_refusal(frame)) return refuse_start();
         retire_delivery(selected);
-        c.entries.at(prompt).status = "Unconfirmed";
-        c.touch(prompt);
-        c.add({"system", "Delivery is uncertain. Copy your text and start another conversation.", ""});
+        if (receipt != c.awaiting_receipt.end()) {
+            c.entries.at(prompt).status = "Unconfirmed";
+            c.touch(prompt);
+            c.add({"system", "Delivery is uncertain. Copy your text and start another conversation.", ""});
+        } else {
+            c.add({"system", "Message recorded. The server didn’t confirm the active turn.", ""});
+        }
         c.starting = 0;
         replay_early();
         return;
     }
 
     const auto& turn = frame.at("result").at("turn");
-    turn_id = turn.at("id").get<std::string>();
-    if (turn_id.empty() || turn.at("status") != "inProgress")
+    const auto& id = turn.at("id").get_ref<const std::string&>();
+    if (id.empty() || turn.at("status") != "inProgress")
         return disconnect("The server didn’t confirm the start of the turn.");
-    if (c.project_tools.subagents)
-        c.project_turns.emplace(turn_id, turn.at("rootTurnId").get<std::string>());
-    c.running = ++sequence;
-    fact({Q_STARTED, selected, c.starting, c.running});
-    c.awaiting_receipt.emplace(client_id(c.starting), Delivery{turn_id, prompt});
-    c.entries[prompt].status = "Sent";
-    c.touch(prompt);
+    // This client never supplies a root. If the service returns an older
+    // root, it steered our input into an automatic turn, not a new one.
+    bool joined = false;
+    if (c.project_tools.subagents) {
+        const auto& root = turn.at("rootTurnId").get_ref<const std::string&>();
+        joined = root != id;
+        c.project_turns.emplace(id, root);
+    }
+    const Word token = ++sequence;
+    fact({Q_STARTED, selected, c.starting, token});
+    if (joined) observe_wake(c, id, token);
+    else {
+        c.running = token;
+        turn_id = id;
+    }
+    if (receipt != c.awaiting_receipt.end()) {
+        receipt->second.turn = id;
+        c.entries[prompt].status = "Sent";
+        c.touch(prompt);
+    }
     c.starting = 0;
     replay_early();
+}
+
+void Desk::observe_wake(Conversation& c, const std::string& id, Word token) {
+    auto row = c.add({"system", "The agent resumed this project automatically.", c.running ? "Awaiting result" : "Running"});
+    c.automatic = AutomaticTurn{id, token, row, {}};
 }
 
 void Desk::turn_event(const Json& frame) {
@@ -248,8 +276,7 @@ void Desk::turn_event(const Json& frame) {
         const auto* root = turn.at("rootTurnId").get_ptr<const std::string*>();
         if (turn.at("status") != "inProgress" || id.empty() || !root || id == *root || !c.project_turns.contains(*root)) return;
         if (!c.project_turns.emplace(id, *root).second) return;
-        auto row = c.add({"system", "The agent resumed this project automatically.", c.running ? "Awaiting result" : "Running"});
-        c.automatic = AutomaticTurn{id, ++sequence, row, {}};
+        observe_wake(c, id, ++sequence);
         if (!c.running && !c.offline)
             fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, c.automatic->token});
         return;
@@ -262,7 +289,8 @@ void Desk::turn_event(const Json& frame) {
         if (item.at("type") == "subAgentActivity") return child_event(frame);
         if (item.at("type") == "userMessage" && item.contains("clientId") && item.at("clientId").is_string()) {
             auto waiting = c.awaiting_receipt.find(item.at("clientId").get_ref<const std::string&>());
-            if (waiting != c.awaiting_receipt.end() && waiting->second.turn == external_turn) {
+            if (waiting != c.awaiting_receipt.end() && !external_turn.empty() &&
+                (waiting->second.turn.empty() || waiting->second.turn == external_turn)) {
                 auto slot = static_cast<Word>(it - conversations.begin()) + 1;
                 auto& entry = c.entries[waiting->second.entry];
                 fact({Q_RECEIPT, slot, entry.attempt});
@@ -326,6 +354,12 @@ void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
         return disconnect("The server didn’t confirm the end of the turn.");
     auto outcome = status == "completed" ? Activity::Complete : Activity::Stopped;
     Word terminal = status == "interrupted" ? Q_INTERRUPTED : Q_COMPLETED;
+    const auto& completed_id = automatic ? c.automatic->id : turn_id;
+    for (const auto& [id, delivery] : c.awaiting_receipt) {
+        if (delivery.turn != completed_id) continue;
+        c.entries[delivery.entry].status = "Unconfirmed";
+        c.touch(delivery.entry);
+    }
     if (automatic) {
         if (!c.running && !c.offline)
             fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, c.automatic->token});
@@ -345,11 +379,6 @@ void Desk::finish(Conversation& c, const Json& turn, bool automatic) {
     fact({terminal, selected, c.running});
     if (c.automatic) fact({Q_OBSERVED, selected, c.automatic->token});
     c.terminal = outcome;
-    for (const auto& [id, delivery] : c.awaiting_receipt) {
-        if (delivery.turn != turn_id) continue;
-        c.entries[delivery.entry].status = "Unconfirmed";
-        c.touch(delivery.entry);
-    }
     foreground.settle_unfinished_tools(c);
     if (status == "interrupted")
         c.add({"system", "Response interrupted.", ""});

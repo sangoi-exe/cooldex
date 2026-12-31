@@ -61,21 +61,27 @@ void run() {
         }
     }, [&] { desk.disconnect("Connection lost. Check the installed codex and reopen Cooldex."); });
 
-    // Keep all session transitions, clipboard effects and rendering on one
-    // thread. A terminal or malformed frame can still retire unsent data.
+    SDL_Event event{};
+    bool have_event = false;
     while (!studio.done()) {
-        if (server.pump() && !studio.quitting()) desk.dispatch_queued();
+        // Read the server again after waiting for input. An idle-looking
+        // composer must not start a turn across an undrained wake notification.
+        const bool drained = server.pump();
+        desk.finish_batch(drained, studio.quitting() || (have_event &&
+            (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)));
         studio.sync();
+        if (have_event) {
+            int left = 64;
+            do {
+                if (event.type == SDL_EVENT_WINDOW_RESIZED) frame.resize(studio);
+                else studio.event(event);
+            } while (!studio.done() && --left && SDL_PollEvent(&event));
+        }
+        if (studio.done()) break;
         for (const auto& msg : desk.take_output()) server.send(msg.dump());
         studio.tick(SDL_GetTicks());
         frame.present(studio);
-        SDL_Event event;
-        if (!SDL_WaitEventTimeout(&event, server.pending_write() ? 1 : studio.wait(SDL_GetTicks()))) continue;
-        int left = 64;
-        do {
-            if (event.type == SDL_EVENT_WINDOW_RESIZED) frame.resize(studio);
-            else studio.event(event);
-        } while (!studio.done() && --left && SDL_PollEvent(&event));
+        have_event = SDL_WaitEventTimeout(&event, server.pending_write() ? 1 : studio.wait(SDL_GetTicks()));
     }
     check(SDL_StopTextInput(window.get()));
 }

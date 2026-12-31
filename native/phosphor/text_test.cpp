@@ -42,10 +42,39 @@ void editingCases(const Typeset& type, int width) {
     expect(!editor.undo(type, width, false) && editor.draft.bytes == "freshx", "undo history exceeded limit");
 }
 
+void crlfCases(const Typeset& type) {
+    const int width = 4 * type.cell;
+    const std::string source = "a bc\r\n\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n";
+    Flow whole, split;
+    whole.bytes = source;
+    whole.wrap(type, width);
+    split.append(type, width, "a bc\r");
+    expect(split.count() == 2 && split.rows.back().end() == 5, "lone CR should occupy a cell");
+    expect(split.append(type, width, "\n\r") == 0, "CRLF did not undo the word wrap");
+    for (auto part : {"\n3\r", "\n4\r", "\n5\r", "\n6\r", "\n7\r", "\n8\r", "\n"})
+        split.append(type, width, part);
+    for (auto* flow : {&whole, &split}) {
+        expect(flow->count() == 9 && flow->rows[0].end() == 4 && flow->rows[1].start() == 6 &&
+               flow->rows[1].end() == 6 && flow->rows.back().start() == flow->size(), "CRLF row boundaries");
+        for (int i = 1; i < flow->count(); ++i) {
+            const int before = flow->rows[i - 1].end();
+            const int after = flow->rows[i].start();
+            expect(flow->bytes.substr(before, after - before) == "\r\n" &&
+                   flow->adjacent(before, 1) == after && flow->adjacent(after, -1) == before, "split CRLF stop");
+        }
+        Selection selected{flow->rows[2].end(), flow->rows[0].at(type.cell)};
+        flow->wrap(type, 2 * type.cell);
+        expect(flow->count() == 10 && flow->rows[1].start() == 2 && flow->rows[1].end() == 4 &&
+               flow->bytes == source && flow->bytes.substr(selected.start(), selected.end() - selected.start()) == " bc\r\n\r\n3",
+               "rewrap changed CRLF selection");
+    }
+}
+
 void exercise() {
     Typeset type;
     const int width = 54 * type.cell;
     editingCases(type, width);
+    crlfCases(type);
     Flow text;
     text.bytes = "Ação, café! 👽";
     text.wrap(type, width);

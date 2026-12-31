@@ -235,17 +235,21 @@ void Desk::project_reply(const Request& pending, const Json& frame) {
         if (method == "thread/list") {
             const auto& page = frame.at("result");
             for (const auto& thread : page.at("data").get_ref<const Json::array_t&>()) {
-                if (!project_root(thread) || thread.at("status").at("type") != "notLoaded" ||
-                    thread.at("canAcceptDirectInput") == false) continue;
+                if (!project_root(thread) || thread.at("canAcceptDirectInput") == false) continue;
                 auto id = thread.at("id").get<std::string>();
                 if (id.empty() || !thread.at("updatedAt").is_number_integer()) throw InvalidProjectData{};
-                if (std::ranges::find(conversations, id, &Conversation::thread_id) != conversations.end() ||
-                    std::ranges::find(projects.saved, id, &SavedProject::id) != projects.saved.end()) continue;
+                auto slot = std::ranges::find(conversations, id, &Conversation::thread_id);
+                if (slot == conversations.end() && thread.at("status").at("type") != "notLoaded") continue;
+                if (std::ranges::find(projects.saved, id, &SavedProject::id) != projects.saved.end()) continue;
                 auto path = thread.at("cwd").get<std::string>();
                 std::string title;
                 if (!thread.at("name").is_null()) title = thread.at("name").get<std::string>();
                 if (title.empty()) title = thread.at("preview").get<std::string>();
                 if (title.empty()) title = std::filesystem::path(path).filename().string();
+                if (slot != conversations.end()) {
+                    if (!slot->project.empty() && slot->project == path) slot->title = std::move(title);
+                    continue;
+                }
                 projects.saved.push_back({std::move(id), std::move(path), std::move(title), thread.at("updatedAt").get<std::int64_t>()});
             }
             auto cursor = next_cursor(page);

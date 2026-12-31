@@ -2,6 +2,7 @@
 
 #include <ctime>
 #include <filesystem>
+#include <map>
 
 namespace phosphor {
 namespace {
@@ -153,9 +154,9 @@ void Studio::filter() {
     const int cells = (layout.width - 120) / 9;
     if (picker) {
         const auto sessionRow = [cells](std::string prefix, const std::string& title, const std::string& folder) {
-            prefix.resize(18, ' ');
+            prefix.resize(std::max<size_t>(18, prefix.size() + 2), ' ');
             if (folder.empty()) return prefix + compact(title, cells - 18);
-            const int space = cells - 20;
+            const int space = cells - static_cast<int>(prefix.size()) - 2;
             auto name = compact(title, space / 2);
             const int used = static_cast<int>(SDL_utf8strlen(name.c_str()));
             const int column = std::max(used, std::min(30, space / 2));
@@ -170,9 +171,19 @@ void Studio::filter() {
             auto label = sessionRow(std::to_string(slot) + "  " + attention(c), c.title, c.project);
             rows.push_back({std::move(label), "slot:" + std::to_string(slot)});
         }
+        const auto firstSaved = rows.size();
+        std::map<std::string, std::vector<std::pair<size_t, const cooldex::SavedProject*>>> labels;
         for (const auto& saved : library.saved) {
             if (!matches(saved.title, query) && !matches(saved.path, query)) continue;
             rows.push_back({sessionRow(updated(saved.updated), saved.title, saved.path), "saved:" + saved.id});
+            labels[rows.back().label].emplace_back(rows.size() - 1, &saved);
+        }
+        for (const auto& [label, group] : labels) {
+            if (group.size() < 2) continue;
+            for (auto [index, saved] : group) {
+                auto prefix = "#" + std::to_string(index - firstSaved + 1) + " " + updated(saved->updated);
+                rows[index].label = sessionRow(std::move(prefix), saved->title, saved->path);
+            }
         }
     } else {
         if (query.empty() && panel.folder.empty()) rows.push_back({"/  Filesystem root", "dir:/"});

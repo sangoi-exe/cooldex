@@ -143,6 +143,7 @@ private:
         Word automatic;
         bool lost;
         size_t queued;
+        bool pending;
         bool operator==(const Observation&) const = default;
     };
     struct State {
@@ -192,6 +193,7 @@ private:
     int editWidth() const;
     void cycle(bool reverse);
     void show(Pane pane, Word key = 0);
+    void back();
     void dismiss();
     void layoutPanel();
     void choose(int index);
