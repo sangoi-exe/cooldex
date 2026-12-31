@@ -131,8 +131,9 @@ void browse_and_resume() {
     Json web{{"type", "webSearch"}, {"query", "past query"}, {"action", nullptr},
              {"results", Json::array({{{"url", "https://example.org/"}}})}};
     Json report{{"type", "subAgentActivity"}, {"kind", "started"}, {"agentPath", "/root/helper"}};
+    Json wait{{"type", "collabAgentToolCall"}, {"tool", "wait"}, {"status", "completed"}};
     Json answer{{"type", "agentMessage"}, {"text", "réponse"}, {"questions", Json::array({{{"id", "old"}}})}};
-    reply(desk, more, page("end", Json::array({web, report, answer, Json{{"type", "unsupported"}}})));
+    reply(desk, more, page("end", Json::array({web, report, wait, answer, Json{{"type", "unsupported"}}})));
     check(desk.current() == 2 && !desk.resuming() && desk.take_output().empty(), "history alone cannot dispatch");
     const auto& c = desk.threads().at(1);
     const auto& entries = c.entries;

@@ -66,6 +66,9 @@ void saved_item(Conversation& c, const Json& item) {
         auto label = item.at("agentPath").get<std::string>();
         if (item.contains("model") && item.at("model").is_string()) label += "  ·  " + item.at("model").get<std::string>();
         c.add({"subagent", std::move(label), "Reported: " + item.at("kind").get<std::string>()});
+    } else if (kind == "collabAgentToolCall" && item.at("tool") == "wait" && item.at("status") == "completed") {
+        // A successful wait is coordination, not another child outcome.
+        return;
     } else {
         c.add({"system", "Saved item isn’t displayed: " + kind, ""});
     }
