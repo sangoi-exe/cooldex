@@ -202,7 +202,7 @@ void answer_during_recovery() {
     Window w;
     w.project_question();
     w.studio.sync();
-    w.type("later");
+    w.type("queued edit");
     const int returned = w.studio.caretArea().x;
     w.key(SDLK_TAB);
     w.type("keep");
@@ -302,6 +302,22 @@ void composition_before_resume() {
     w.key(SDLK_ESCAPE);
     expect(locked == control && !w.desk.library().error.empty() && w.studio.caretArea().y != filter.y,
            "the previous composition survived the lock or blocked Escape after refusal");
+}
+
+void composition_on_local_refusal() {
+    Window w;
+    w.project_turn();
+    const auto editor = w.studio.caretArea();
+    saved_session(w);
+    const auto filter = w.studio.caretArea();
+    compose(w, "partial");
+    w.library_row(0);
+    const auto refused = w.studio.caretArea();
+    expect(!w.desk.resuming() && w.desk.take_output().empty() && refused.x == filter.x && refused.y > filter.y,
+           "local refusal must keep the filter and show its error above it without requesting a resume");
+    w.key(SDLK_ESCAPE);
+    expect(w.studio.caretArea().y == editor.y && w.desk.threads()[1].running && w.desk.take_output().empty(),
+           "the old composition blocked Escape after a local refusal");
 }
 
 Json pending_history(Window& w) {
@@ -934,7 +950,8 @@ int main() {
     return phosphor::test::runWindowTests({
         project_clicks, project_keys, delayed_defaults, exit_during_account_check, unavailable_folder, approval_clicks,
         held_send, returned_during_press, answer_during_wake, answer_during_recovery, steer_and_queue, empty_review, resume_exit,
-        resume_quarantined, composition_before_resume, refused_history, unwritten_answer, parked_refusal, refused_answer_loss,
+        resume_quarantined, composition_before_resume, composition_on_local_refusal, refused_history,
+        unwritten_answer, parked_refusal, refused_answer_loss,
         open_draft_list, open_drafts_on_loss,
         session_status, late_session_title, copy_hover, folded_output, disappearing_fold, parked_search,
         parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection

@@ -66,7 +66,6 @@ void Studio::settings() {
 
 void Studio::newProject() {
     static_cast<Editor&>(panel) = {};
-    composition.clear();
     panel.settings = false;
     panel.field = true;
     panel.kind = Pane::Project;
@@ -97,7 +96,6 @@ void Studio::browse(const std::string& path) {
             static_cast<Editor&>(panel) = {};
             panel.first = 0;
             panel.focus = -1;
-            composition.clear();
         }
         if (error) panel.problem = "Can’t list " + folder.string() + ": " + error.message();
     }
@@ -124,7 +122,6 @@ void Studio::filter() {
     ++panelSerial;
     auto& info = panel.info.bytes;
     if (desk.resuming()) {
-        composition.clear();
         info = "Opening saved project and checking its permissions…";
         panel.scroll = 0;
         return;
@@ -212,6 +209,9 @@ void Studio::libraryChoice(int index) {
         panel.focus = index;
         return libraryChanged();
     }
+    // A row activation ends filter preedit even if the folder or session
+    // is refused locally, before the browser can enter its locked state.
+    composition.clear();
     const auto value = panel.actions[index].value;
     if (value == "new") return newProject();
     if (value == "up") return browse(fs::path(panel.folder).parent_path().string());
