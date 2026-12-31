@@ -21,6 +21,9 @@
 #define Q_RECONNECT 15
 #define Q_INTERVENE 16
 #define Q_OBSERVED 17
+#define Q_UNWRITTEN 18
+#define Q_RETIRE 19
+#define Q_JOINED 20
 
 #define Q_PROMPT 0
 #define Q_ANSWER 1
@@ -46,7 +49,8 @@
 #define THREAD_INTERRUPT 24
 #define THREAD_HOLD 32
 #define THREAD_OFFLINE 40
-#define THREAD_ROWS 48
+#define THREAD_AUTOMATIC 48
+#define THREAD_ROWS 56
 #define ROW_ID 0
 #define ROW_ATTEMPT 8
 #define ROW_SOURCE 16
@@ -66,6 +70,12 @@
 #define EFFECT_ATTEMPT 24
 #define EFFECT_SOURCE 32
 #define EFFECT_ID 40
+#define VIEW_TARGET 0
+#define VIEW_RUNNING 8
+#define VIEW_STARTING 16
+#define VIEW_STOPPING 24
+#define VIEW_HOLD 32
+#define VIEW_OFFLINE 40
 
 #ifndef __ASSEMBLER__
 #include <cstddef>
@@ -78,7 +88,7 @@ struct Row {
     Word id, attempt, source, phase, cohort, uncertain;
 };
 struct Thread {
-    Word running, starting, count, interrupt, hold, offline;
+    Word running, starting, count, interrupt, hold, offline, automatic;
     Row rows[QUEUE_ROWS];
 };
 struct Book {
@@ -88,7 +98,9 @@ struct Book {
 
 // Thread slots are 1-based. Enter/Tab/Intervene carry (occurrence, source), Started carries
 // (start attempt, turn), Focus carries writable (0/1), terminals carry turn.
-// Observed carries a standalone automatic turn without a local occurrence.
+// Observed carries a standalone automatic turn. Joined binds a local start to one.
+// Unwritten takes an exact attempt whose text never reached the pipe. Retire
+// drains local edits on permanent loss (0 = slot only, 1 = whole service).
 // Receipt/Reject/Uncertain carry the message attempt. Release takes the refused
 // start attempt returned by Restore. InterruptRefused takes the Interrupt token
 // in its own sequence. Reconnect carries the reconciled turn (0 = idle).
@@ -101,10 +113,21 @@ struct Effect {
     Word kind, thread, turn, attempt, source, id;
 };
 
+// The window copies this projection after each accepted event. Only a turn
+// initiated by the operator supplies a nonzero intervention target (running).
+struct QueueView {
+    Word target = 0, running = 0, starting = 0, stopping = 0, hold = 0;
+    bool offline = false;
+};
+
 // Initialize the book to zero once. Deliver in order, then poll after the batch.
 // One effect carries at most one occurrence. Text stays with the caller.
 extern "C" unsigned cooldex_queue_step(Book*, const Event*, Effect*) noexcept;
+extern "C" void cooldex_queue_view(const Book*, Word slot, QueueView*) noexcept;
 
+static_assert(offsetof(QueueView, target) == VIEW_TARGET && offsetof(QueueView, running) == VIEW_RUNNING
+              && offsetof(QueueView, starting) == VIEW_STARTING && offsetof(QueueView, stopping) == VIEW_STOPPING
+              && offsetof(QueueView, hold) == VIEW_HOLD && offsetof(QueueView, offline) == VIEW_OFFLINE);
 static_assert(offsetof(Book, threads) == BOOK_THREADS && offsetof(Book, sequence) == BOOK_SEQUENCE
               && offsetof(Book, interrupt_sequence) == BOOK_INTERRUPT_SEQUENCE
               && offsetof(Book, selected) == BOOK_SELECTED && offsetof(Book, writable) == BOOK_WRITABLE);
@@ -112,7 +135,7 @@ static_assert(sizeof(Thread) == THREAD_SIZE && offsetof(Thread, rows) == THREAD_
               && offsetof(Thread, running) == THREAD_RUNNING && offsetof(Thread, starting) == THREAD_START
               && offsetof(Thread, interrupt) == THREAD_INTERRUPT && offsetof(Thread, hold) == THREAD_HOLD
               && offsetof(Thread, offline) == THREAD_OFFLINE
-              && offsetof(Thread, count) == THREAD_COUNT);
+              && offsetof(Thread, automatic) == THREAD_AUTOMATIC && offsetof(Thread, count) == THREAD_COUNT);
 static_assert(sizeof(Row) == ROW_SIZE && offsetof(Row, id) == ROW_ID && offsetof(Row, attempt) == ROW_ATTEMPT
               && offsetof(Row, source) == ROW_SOURCE && offsetof(Row, phase) == ROW_PHASE
               && offsetof(Row, cohort) == ROW_COHORT && offsetof(Row, uncertain) == ROW_UNCERTAIN);

@@ -110,7 +110,7 @@ void Desk::server_request(const Json& frame) {
     const auto& id = field(frame, "id");
     const auto& params = field(frame, "params");
     auto error = [&](int code, const char* message) {
-        output.push_back({{"id", id}, {"error", {{"code", code}, {"message", message}}}});
+        output.push_back({Json{{"id", id}, {"error", {{"code", code}, {"message", message}}}}});
     };
     const bool command = method == "item/commandExecution/requestApproval";
     const bool file = method == "item/fileChange/requestApproval";
@@ -132,7 +132,7 @@ void Desk::server_request(const Json& frame) {
     if (!command && !file) {
         const auto& questions = field(params, "questions");
         if (!bound || !valid_questions(questions)) {
-            output.push_back({{"id", id}, {"result", {{"answers", Json::object()}}}});
+            output.push_back({Json{{"id", id}, {"result", {{"answers", Json::object()}}}}});
             return;
         }
         p.kind = PromptKind::Question;
@@ -165,18 +165,19 @@ void Desk::server_request(const Json& frame) {
             p.detail = "Apply these changes on disk?\n" + c.entries[it->second].text;
         }
     }
-    if (offered(decisions, "decline"))
+    const auto offer = cooldex_offer(eligible, offered(decisions, "decline"), offered(decisions, "cancel"), offered(decisions, "accept"));
+    if (offer & OFFER_DECLINE)
         p.choices.push_back({"Decline and continue", "decline"});
-    if (offered(decisions, "cancel"))
+    if (offer & OFFER_CANCEL)
         p.choices.push_back({"Decline and stop", "cancel"});
-    if (!eligible || p.choices.empty()) {
-        if (p.choices.empty())
+    if (!(offer & OFFER_SHOW)) {
+        if (!offer)
             error(-32602, "Unsupported decision options");
         else
-            output.push_back(decision_reply(id, p.choices.front().value));
+            output.push_back({decision_reply(id, p.choices.front().value)});
         return;
     }
-    if (offered(decisions, "accept"))
+    if (offer & OFFER_ONCE)
         p.choices.push_back({"Allow once", "accept"});
     if (reason.is_string())
         p.detail += "\nReason: " + reason.get<std::string>();
@@ -184,14 +185,18 @@ void Desk::server_request(const Json& frame) {
     c.prompts.push_back(std::move(p));
 }
 
+void Desk::recover_answers(Word slot, const Json& answers) {
+    for (const auto& response : answers)
+        for (const auto& answer : response.at("answers"))
+            restored.push_back({slot, Q_ANSWER, answer.get<std::string>()});
+}
+
 void Desk::abandon_requests(const Json* rpc_id) {
     // Only the foreground turn owns server callbacks. A group is sent as one
     // reply, so answers to earlier questions are still drafts until the last.
     std::erase_if(current_thread().prompts, [&](const Prompt& pending) {
         if (pending.kind == PromptKind::Async || (rpc_id && pending.rpc_id != *rpc_id)) return false;
-        for (const auto& response : pending.answers)
-            for (const auto& answer : response.at("answers"))
-                restored.push_back({selected, Q_ANSWER, answer.get<std::string>()});
+        recover_answers(selected, pending.answers);
         return true;
     });
 }
@@ -225,29 +230,34 @@ Result Desk::respond(Word key, const std::string& value, bool skip) {
         return {false, "This request is no longer available."};
     if (!skip && (blank(value) || (!it->free_text && std::ranges::find(it->choices, value, &Choice::value) == it->choices.end())))
         return {false, "Choose a valid answer."};
-    if (it->kind == PromptKind::Async) {
-        if (!skip) {
-            if (!can_steer() && !can_send())
-                return {false, "Wait until this conversation can accept an answer."};
-            auto result = submit(value, c.running != 0, &*it);
-            if (!result.accepted)
-                return result;
-        }
-    } else if (!c.running || c.stopping || c.project.empty()) {
+    const auto keys = targets();
+    const auto action = cooldex_answer(it->kind, &keys, skip, !c.project.empty(), !it->remaining.empty());
+    switch (action) {
+    case ANSWER_WAIT:
+        return {false, "Wait until this conversation can accept an answer."};
+    case ANSWER_EXPIRED:
         return {false, "This request is no longer active."};
-    } else if (!ready_to_submit()) {
+    case ANSWER_SKIP: break;
+    case ANSWER_START: case ANSWER_STEER: {
+        auto result = submit(value, action == ANSWER_STEER, &*it);
+        if (!result.accepted) return result;
+        break;
+    }
+    case ANSWER_DECISION: case ANSWER_MORE: case ANSWER_GROUP:
         // The server does not acknowledge a reply to a retired request.
-        return {false, "Still receiving updates. Your answer is here."};
-    } else if (it->kind == PromptKind::Approval) {
-        // Refusal is always the first choice, even when only cancel is available.
-        output.push_back(decision_reply(it->rpc_id, skip ? it->choices.front().value : value));
-    } else {
+        if (!ready_to_submit()) return {false, "Still receiving updates. Your answer is here."};
+        if (action == ANSWER_DECISION) {
+            // Refusal is always the first choice, even when only cancel is available.
+            output.push_back({decision_reply(it->rpc_id, skip ? it->choices.front().value : value)});
+            break;
+        }
         it->answers[it->question_id] = {{"answers", skip ? Json::array() : Json::array({value})}};
-        if (!it->remaining.empty()) {
+        if (action == ANSWER_MORE) {
             next_question(*it, ++sequence);
             return {};
         }
-        output.push_back({{"id", it->rpc_id}, {"result", {{"answers", it->answers}}}});
+        output.push_back({Json{{"id", it->rpc_id}, {"result", {{"answers", std::move(it->answers)}}}}, selected});
+        break;
     }
     c.prompts.erase(it);
     return {};

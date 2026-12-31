@@ -119,6 +119,15 @@ void exercise() {
     const auto& row = tabs.rows.front();
     expect(tabs.bytes == "a\tb" && tabs.count() == 2 && row.end() == 2 && row.xAt(2) == 5 * type.cell, "tab wrap");
     expect(row.at(2 * type.cell) == 1 && row.at(4 * type.cell) == 2 && tabs.adjacent(2, -1) == 1, "tab hit test");
+    expect(row.at(3 * type.cell) == 2, "tab midpoint should choose the following stop");
+    Flow narrow;
+    narrow.bytes = "👽 ";
+    narrow.wrap(type, 1);
+    expect(narrow.count() == 2 && narrow.rows[0].end() == 4 && narrow.adjacent(4, -1) == 0, "overwide first grapheme");
+    narrow.paint(surface.get(), type, 0, 0, 0xffaaffaa, {}, 4);
+    expect(buffer[width * (type.step + type.step / 2)] == 0xff9affae &&
+           buffer[width * (type.step / 2) + narrow.rows[0].xAt(4)] != 0xff9affae, "caret must appear only on the continuation");
+    std::fill(buffer.begin(), buffer.end(), 0);
     tabs.paint(surface.get(), type, 0, 0, 0xffaaffaa, {1, 2});
     for (int y = 0; y < type.step; ++y)
         for (int x = type.cell; x < 5 * type.cell; ++x)

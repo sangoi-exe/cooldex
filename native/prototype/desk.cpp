@@ -30,18 +30,28 @@ Desk::Desk(std::string profile, std::string work, std::function<std::string()> l
 
 void Desk::request(const std::string& method, Json params, Word token) {
     requests.emplace(++request_id, Request{method, token, selected});
-    output.push_back({{"id", request_id}, {"method", method}, {"params", std::move(params)}});
+    Json frame{{"id", request_id}, {"method", method}, {"params", std::move(params)}};
+    if (method == "turn/start" || method == "turn/steer")
+        output.push_back({std::move(frame), selected, token});
+    else output.push_back({std::move(frame)});
 }
 
 bool Desk::flush_output(const std::function<bool(const Json&)>& send) {
     // An untouched request must still be here if the writer reports loss.
     auto next = output.begin();
-    while (next != output.end() && send(*next)) ++next;
+    while (next != output.end() && send(next->frame)) ++next;
     output.erase(output.begin(), next);
     return output.empty();
 }
 
-std::vector<Json> Desk::take_output() { return std::exchange(output, {}); }
+std::vector<Json> Desk::take_output() {
+    std::vector<Json> frames;
+    flush_output([&](const Json& frame) {
+        frames.push_back(frame);
+        return true;
+    });
+    return frames;
+}
 std::vector<Restored> Desk::take_restored() { return std::exchange(restored, {}); }
 Changes Desk::take_changes() { return std::exchange(current_thread().changes, {}); }
 
@@ -59,23 +69,21 @@ size_t Conversation::add(Entry entry) {
 
 Activity Desk::activity() const {
     const auto& c = conversations[selected - 1];
-    if (c.starting) return Activity::Waiting;
-    if (!c.main_turn()) return c.offline ? Activity::Stopped : c.terminal;
-    const auto& activity = c.running ? foreground : c.automatic->activity;
-    bool awaiting_answer = false;
+    const auto& activity = c.automatic ? c.automatic->activity : foreground;
+    Signals signals{};
     for (const auto& request : c.prompts) {
-        if (request.kind == PromptKind::Approval || request.blocking) return Activity::Decision;
-        if (request.kind == PromptKind::Question) awaiting_answer = true;
+        if (request.kind == PromptKind::Approval || request.blocking) signals.blocking = true;
+        if (request.kind == PromptKind::Question) signals.question = true;
     }
-    if (!activity.compacting.empty()) return Activity::Compact;
-    if (!activity.active_tools.empty() || std::ranges::any_of(activity.searches, [](const auto& pair) { return !pair.second.finished; }))
-        return Activity::Tool;
-    if (!activity.streaming.empty()) return Activity::Streaming;
-    return awaiting_answer ? Activity::Decision : Activity::Waiting;
+    signals.compact = !activity.compacting.empty();
+    signals.command = !activity.active_tools.empty();
+    signals.search = std::ranges::any_of(activity.searches, [](const auto& pair) { return !pair.second.finished; });
+    signals.stream = !activity.streaming.empty();
+    return cooldex_activity(&c, c.terminal, &signals);
 }
 
 bool Desk::can_copy_login() const {
-    return account == "waiting" && !pending_login.url.empty();
+    return account == Auth::Waiting && !pending_login.url.empty();
 }
 
 std::string Desk::take_login_copy() {
@@ -84,70 +92,77 @@ std::string Desk::take_login_copy() {
     return pending_login.url;
 }
 
-void Desk::read_account() {
-    pending_login = {};
-    account = "checking";
-    request("account/read", {{"refreshToken", false}});
+void Desk::login_event(unsigned event) {
+    switch (cooldex_login(&account, event)) {
+    case LOGIN_READ:
+        pending_login = {};
+        return request("account/read", {{"refreshToken", false}});
+    case LOGIN_REQUEST:
+        return request("account/login/start", {{"type", "chatgpt"}});
+    case LOGIN_COPY:
+        pending_login.copy_requested = true;
+        break;
+    case LOGIN_WITHDRAW:
+        pending_login.copy_requested = false;
+        return request("account/login/cancel", {{"loginId", pending_login.id}});
+    case LOGIN_RETRY_CANCEL:
+        notice = "The server didn’t confirm cancellation. Try canceling again.";
+        break;
+    case LOGIN_ENABLE:
+        notice.clear();
+        fact({Q_FOCUS, selected, 1});
+        break;
+    }
 }
 
-void Desk::cancel_login(std::string reason) {
-    account = "cancelling";
-    pending_login.copy_requested = false;
-    notice = std::move(reason);
-    request("account/login/cancel", {{"loginId", pending_login.id}});
-}
-
-void Desk::retire_delivery(Word slot) {
+void Desk::retire_delivery(Word slot, bool disconnected) {
     auto& c = conversations.at(slot - 1);
-    fact({Q_DISCONNECT, slot});
-    // This window never reconnects a retired slot. Recover only text that
-    // never left the local queue; attempted transmissions stay in history.
-    for (auto& [id, text] : c.queued)
-        restored.push_back({slot, Q_PROMPT, std::move(text)});
-    c.queued.clear();
-    c.offline = true;
+    for (;;) {
+        const auto effect = fact({Q_RETIRE, slot, disconnected});
+        if (effect.kind == Q_NONE) break;
+        auto edit = c.queued.extract(effect.id);
+        if (edit.empty()) throw std::logic_error("Missing retired edit");
+        restored.push_back({slot, effect.source, std::move(edit.mapped())});
+    }
 }
 
 void Desk::disconnect(std::string reason) {
-    if (account == "offline") return;
+    if (account == Auth::Offline) return;
     auto& current = current_thread();
-    if (current.starting) {
-        // thread/start carries only session options, never the user's text.
-        // A turn/start still in our own outbox has not left the window either.
-        if (current.thread_id.empty() || std::ranges::any_of(output, [](const Json& rpc) {
-                return rpc.value("method", "") == "turn/start";
-            })) {
-            auto& entry = current.entries.at(prompt);
-            restored.push_back({selected, Q_PROMPT, entry.text});
-            entry.status = "Returned";
-            current.touch(prompt);
-            std::erase_if(current.awaiting_receipt, [&](const auto& row) { return row.second.entry == prompt; });
-        }
-        current.starting = 0;
+    const Word starting = current.starting;
+    // thread/start carries only options. All other wholly unwritten text is
+    // still in this ordered outbox, even behind a partial write on another slot.
+    if (starting && current.thread_id.empty()) recover_input(selected, starting);
+    for (const auto& item : std::exchange(output, {})) {
+        if (!item.slot) continue;
+        if (item.attempt) recover_input(item.slot, item.attempt);
+        else recover_answers(item.slot, item.frame.at("result").at("answers"));
+    }
+    if (starting) {
+        retire_delivery(selected, false);
         // Without a reply we can still recognize older roots. Never dispatch
         // a buffered server request after losing the connection.
         std::erase_if(early, [](const Json& frame) { return frame.contains("id"); });
         replay_early();
-        if (account == "offline") return; // Incompatible buffered notification.
+        if (account == Auth::Offline) return; // Incompatible buffered notification.
     }
     stop_transport();
     foreground.settle_unfinished_tools(current);
     abandon_requests();
     for (Word slot = 1; slot <= conversations.size(); ++slot) {
         auto& c = conversations[slot - 1];
-        retire_delivery(slot);
+        if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
+        retire_delivery(slot, true);
         stop_observing(c);
         for (const auto& [id, delivery] : c.awaiting_receipt) {
             c.entries[delivery.entry].status = "Unconfirmed";
             c.touch(delivery.entry);
         }
-        if (c.running) c.add({"system", "Connection lost before the response finished.", ""});
         c.prompts.clear();
-        c.running = c.stopping = 0;
     }
     loading_project.reset();
     projects.loading = false;
-    account = "offline";
+    login_event(LOGIN_LOST);
     notice = std::move(reason);
     pending_login = {};
     output.clear();
@@ -155,35 +170,27 @@ void Desk::disconnect(std::string reason) {
 }
 
 Result Desk::open(Conversation next) {
-    if (account != "ready") return denied("Sign in with ChatGPT to get started.");
+    if (account != Auth::Ready) return denied("Sign in with ChatGPT to get started.");
     if (resuming()) return denied("Wait for the saved project to open.");
-    if (current_thread().starting || current_thread().running) return denied("Wait for the response or stop the turn.");
+    if (!targets().navigate) return denied("Wait for the response or stop the turn.");
     if (conversations.size() == QUEUE_THREADS) return denied("This window can hold up to eight conversations.");
     conversations.push_back(std::move(next));
     return act("focus", conversations.size());
 }
 
-bool Desk::can_send() const {
+Targets Desk::targets() const {
     const auto& c = conversations[selected - 1];
-    return account == "ready" && !resuming() && !c.offline && !c.hold && !c.starting && !c.main_turn() && c.queued.empty();
-}
-
-bool Desk::can_queue() const {
-    const auto& c = conversations[selected - 1];
-    return account == "ready" && !resuming() && !c.offline && !c.stopping && (c.starting || c.main_turn());
-}
-
-bool Desk::can_steer() const {
-    return can_queue() && conversations[selected - 1].running;
+    Targets keys;
+    cooldex_targets(&c, selected, account == Auth::Ready, resuming(), !c.queued.empty(), &keys);
+    return keys;
 }
 
 Result Desk::act(const std::string& action, Word slot, const std::string& value, Word token) {
     if (!slot || slot > conversations.size()) return denied("Conversation not found.");
-    if (action == "login" && account == "signedOut") {
+    if (action == "login" && account == Auth::SignedOut) {
         notice = login_blocker();
         if (!notice.empty()) return denied(notice);
-        account = "loginStarting";
-        request("account/login/start", {{"type", "chatgpt"}});
+        login_event(LOGIN_BEGIN);
         return {};
     }
     if (action == "copyLink") {
@@ -191,48 +198,44 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
         pending_login.copy_requested = true;
         return {};
     }
-    if (action == "cancel" && account == "waiting") {
-        cancel_login("Sign-in canceled.");
+    if (action == "cancel" && account == Auth::Waiting) {
+        notice = "Sign-in canceled.";
+        login_event(LOGIN_CANCEL);
         return {};
     }
 
     if (action == "new") return open({});
     auto& c = current_thread();
+    const auto keys = targets();
     if (action == "focus") {
         if (resuming()) return denied("Wait for the saved project to open.");
-        if (c.starting || c.running) return denied("Wait for the response or stop the turn.");
+        if (!keys.navigate) return denied("Wait for the response or stop the turn.");
         selected = slot;
-        fact({Q_FOCUS, selected, account == "ready" && !current_thread().offline});
-        if (account == "ready") notice.clear();
+        fact({Q_FOCUS, selected, account == Auth::Ready && !current_thread().offline});
+        if (account == Auth::Ready) notice.clear();
         return {};
     }
     if (slot != selected) return denied("Open the conversation first.");
-    if (action == "stop" && c.main_turn() && (!token || token == c.main_turn()) && !c.stopping) {
-        if (!c.offline) {
-            auto effect = fact({Q_ESC, slot});
-            if (effect.kind != Q_INTERRUPT) return denied("There’s no active turn to stop.");
-            c.stopping = effect.attempt;
-        } else {
-            // A quarantined start has no reducer binding for its observed wake.
-            c.stopping = c.automatic->token;
-        }
-        request("turn/interrupt", {{"threadId", c.thread_id}, {"turnId", c.running ? turn_id : c.automatic->id}}, c.main_turn());
+    if (action == "stop" && keys.stop && (!token || token == keys.stop)) {
+        auto effect = fact({Q_ESC, slot});
+        if (effect.kind != Q_INTERRUPT) return denied("There’s no active turn to stop.");
+        request("turn/interrupt", {{"threadId", c.thread_id}, {"turnId", c.running ? turn_id : c.automatic->id}}, effect.turn);
         return {};
     }
-    if (account != "ready" || c.offline) return denied("You can’t send messages in this conversation.");
+    if (account != Auth::Ready || c.offline) return denied("You can’t send messages in this conversation.");
     if (action == "respond" || action == "skip") return respond(token, value, action == "skip");
     if (action == "steer") {
-        if (!can_steer() || c.running != token)
+        if (!token || keys.steer != token)
             return denied("You can’t intervene in this turn. Your draft is still here.");
         return submit(value, true);
     }
     if (action == "queue") {
-        if (!can_queue() || token != (c.starting ? c.starting : c.main_turn()))
+        if (!token || keys.queue != token)
             return denied("You can’t queue for this turn. Your draft is still here.");
         if (value.find_first_not_of(" \t\r\n") == std::string::npos) return denied("Enter a message first.");
         Event input{Q_TAB, slot, ++sequence, Q_PROMPT};
         Effect effect{};
-        auto result = cooldex_queue_step(&book, &input, &effect);
+        auto result = apply(input, effect);
         if (result == Q_FULL) return denied("The queue is full. Your draft is still here.");
         if (result != Q_OK || effect.kind != Q_NONE) throw std::logic_error("Expected local queue admission");
         c.queued.emplace(input.value, value);
@@ -241,12 +244,11 @@ Result Desk::act(const std::string& action, Word slot, const std::string& value,
     }
     if (action == "send") {
         if (c.hold) return denied("Select Release before sending.");
-        if (!can_send()) return denied("Wait for the response or queued messages. Your draft is still here.");
+        if (!keys.send) return denied("Wait for the response or queued messages. Your draft is still here.");
         return submit(value, false);
     }
-    if (action == "release" && token && token == c.hold && !c.main_turn()) {
+    if (action == "release" && token && token == keys.release) {
         fact({Q_RELEASE, slot, token});
-        c.hold = 0;
         notice.clear();
         return {};
     }
@@ -259,23 +261,21 @@ void Desk::reply(const Request& pending, const Json& frame) {
     if (method == "initialize") {
         if (failed || frame.at("result").at("codexHome") != profile)
             return disconnect("Couldn’t verify the private Cooldex profile.");
-        output.push_back({{"method", "initialized"}});
-        read_account();
+        output.push_back({Json{{"method", "initialized"}}});
+        login_event(LOGIN_INITIALIZED);
     } else if (method == "account/read") {
         if (failed) return disconnect("Couldn’t verify your account. Reopen Cooldex.");
         const auto& user = frame.at("result").at("account");
         if (user.is_null()) {
-            account = "signedOut";
+            login_event(LOGIN_NO_ACCOUNT);
         } else if (user.at("type") == "chatgpt") {
-            account = "ready";
-            notice.clear();
-            fact({Q_FOCUS, selected, 1});
+            login_event(LOGIN_VERIFIED);
         } else {
             disconnect("This Cooldex profile requires a ChatGPT account.");
         }
     } else if (method == "account/login/start") {
         if (failed) {
-            account = "signedOut";
+            login_event(LOGIN_NO_ACCOUNT);
             notice = "Couldn’t start sign-in. Check for another sign-in in progress.";
             return;
         }
@@ -284,23 +284,19 @@ void Desk::reply(const Request& pending, const Json& frame) {
         if (pending_login.id.empty() || login.at("type") != "chatgpt")
             return disconnect("The server didn’t start ChatGPT sign-in.");
         auto url = login.at("authUrl").get<std::string>();
-        if (!authorization_url(url))
-            return cancel_login("The sign-in link doesn’t point to auth.openai.com.");
-        pending_login.url = std::move(url);
-        pending_login.copy_requested = true;
-        account = "waiting";
-    } else if (method == "account/login/cancel") {
-        // The completion notification can precede this reply.
-        if (account != "cancelling") return;
-        if (failed) {
-            account = "waiting";
-            notice = "The server didn’t confirm cancellation. Try canceling again.";
-            return;
+        if (!authorization_url(url)) {
+            notice = "The sign-in link doesn’t point to auth.openai.com.";
+            return login_event(LOGIN_CANCEL);
         }
+        pending_login.url = std::move(url);
+        login_event(LOGIN_LINK);
+    } else if (method == "account/login/cancel") {
+        if (failed) return login_event(LOGIN_CANCEL_FAILED);
+        if (account != Auth::Cancelling) return;
         const auto& status = frame.at("result").at("status");
         if (status != "canceled" && status != "notFound")
             return disconnect("Invalid cancellation response.");
-        read_account();
+        login_event(LOGIN_CANCEL_DONE);
     } else if (method == "config/read" || method == "thread/list" || method == "thread/resume" || method == "thread/turns/list") {
         project_reply(pending, frame);
     } else {
@@ -313,12 +309,12 @@ void Desk::notify(const Json& frame) {
     if (method == "account/login/completed") {
         const auto& params = frame.at("params");
         if (pending_login.id.empty() || params.at("loginId") != pending_login.id) return;
-        if (!params.at("success").get<bool>() && account != "cancelling")
+        if (!params.at("success").get<bool>() && account != Auth::Cancelling)
             notice = "Sign-in didn’t finish. Try signing in again.";
-        read_account();
+        login_event(LOGIN_COMPLETED);
     } else if (method == "account/updated") {
-        if (account == "signedOut") read_account();
-        if (account == "ready" && frame.at("params").at("authMode") != "chatgpt")
+        login_event(LOGIN_UPDATED);
+        if (account == Auth::Ready && frame.at("params").at("authMode") != "chatgpt")
             disconnect("Your ChatGPT session changed. Reopen Cooldex to sign in.");
     } else if (method == "serverRequest/resolved") {
         const auto& params = frame.at("params");
@@ -334,7 +330,7 @@ void Desk::notify(const Json& frame) {
 }
 
 void Desk::receive(const Json& frame) {
-    if (account == "offline") return;
+    if (account == Auth::Offline) return;
     try {
         if (frame.contains("method")) {
             if (!frame.contains("id")) return notify(frame);

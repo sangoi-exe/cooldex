@@ -36,10 +36,7 @@ struct Selection {
     int start() const { return std::min(anchor, cursor); }
     int end() const { return std::max(anchor, cursor); }
     bool empty() const { return anchor == cursor; }
-    void move(int to, bool extend = false) {
-        cursor = to;
-        if (!extend) anchor = to;
-    }
+    void move(int to, bool extend = false);
 };
 
 struct Stop {

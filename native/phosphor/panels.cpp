@@ -1,4 +1,4 @@
-#include "studio.h"
+#include "controls.h"
 
 #include <utility>
 
@@ -11,14 +11,20 @@ const cooldex::Prompt* Studio::prompt(Word key) const {
 }
 
 void Studio::back() {
-    if (panel.settings) return settings();
-    if (panel.kind == Pane::Exit && desk.resuming()) return show(Pane::Picker);
-    dismiss();
+    switch (phosphor_panel_back(static_cast<int>(panel.kind), panel.settings, suspendedPicker.has_value())) {
+    case CHOICE_SETTINGS: return settings();
+    case CHOICE_PICKER:
+        dismiss();
+        panel = std::move(*suspendedPicker);
+        suspendedPicker.reset();
+        return libraryChanged();
+    default: return dismiss();
+    }
 }
 
 void Studio::dismiss() {
     if (panel.kind == Pane::Reply && panel.field)
-        chat().replies[panel.key] = panel.draft.bytes;
+        chats.at(seen.slot - 1).replies[panel.key] = panel.draft.bytes;
     panel = {};
     composition.clear();
     focus = {};
@@ -28,6 +34,10 @@ void Studio::dismiss() {
 
 void Studio::show(Pane pane, Word key) {
     if (pane == Pane::Reply && !prompt(key)) return;
+    // Exit may cover a pending attachment. A new list request on Back
+    // would clear a refusal received while the confirmation was visible.
+    if (pane == Pane::Exit && panel.kind == Pane::Picker && desk.resuming())
+        suspendedPicker.emplace(std::move(panel));
     dismiss();
     ++panelSerial;
     panel.kind = pane;
@@ -121,27 +131,22 @@ void Studio::show(Pane pane, Word key) {
     layoutPanel();
 }
 
+Menu menuFacts(const Panel& panel) {
+    return {panel.box, panel.content, panel.input, panel.rows, panel.first,
+            panel.library(), panel.settings, panel.scroll};
+}
+
 void Studio::layoutPanel() {
-    const bool library = panel.library();
-    const int width = library ? layout.width - 40 : std::min(760, layout.width - 48);
-    const int height = library ? layout.height - 40 : std::min(570, layout.height - 48);
-    panel.box = {(layout.width - width) / 2, (layout.height - height) / 2, width, height};
-    int x = panel.box.x + 24, y = panel.box.y + (library ? 52 : 62);
-    int fieldHeight = panel.field ? type.step + 24 : 0;
-    panel.info.wrap(type, width - 48);
-    int rowLimit = (height - 136 - fieldHeight) / 64;
-    int bodyHeight;
-    if (library) {
-        int room = height - 92 - fieldHeight;
-        int info = panel.info.bytes.empty() ? 0 : panel.info.count() * type.step;
-        bodyHeight = std::min(info, std::max(type.step, room - 5 * 32)) + 8;
-        rowLimit = (room - bodyHeight) / 32;
-    }
-    panel.rows = std::min(static_cast<int>(panel.actions.size()), std::max(1, rowLimit));
-    if (!library) bodyHeight = height - fieldHeight - 118 - 38 * panel.rows;
-    panel.content = {x, y, width - 48, bodyHeight};
-    panel.input = {x + 10, y + bodyHeight + 12, width - 68, type.step};
-    panel.scroll = std::clamp(panel.scroll, 0, std::max(0, panel.info.count() * type.step - bodyHeight));
+    auto menu = menuFacts(panel);
+    menu.box = phosphor_panel_box(layout.width, layout.height, menu.library);
+    panel.info.wrap(type, menu.box.w - 48);
+    phosphor_menu_layout(&menu, type.step, panel.field, panel.info.count(),
+                         static_cast<int>(panel.actions.size()), panel.info.bytes.empty());
+    panel.box = menu.box;
+    panel.content = menu.content;
+    panel.input = menu.input;
+    panel.scroll = menu.scroll;
+    panel.rows = menu.rows;
     if (panel.field) {
         panel.draft.wrap(type, editWidth());
         panel.draftRow = panel.draft.rowAt(panel.editing.cursor);
@@ -149,18 +154,10 @@ void Studio::layoutPanel() {
     reveal(panel.focus);
 }
 
-Rect Panel::optionBox(int index) const {
-    int top = library() ? input.y + input.h + 12 : box.y + box.h - 42 - 38 * rows;
-    if (settings) top = content.y + content.h;
-    return {box.x + 24, top + (library() ? 32 : 38) * (index - first), box.w - 48, library() ? 30 : 34};
-}
-
 void Studio::reveal(int index) {
     panel.focus = index;
     const auto previous = panel.first;
-    if (index >= 0 && panel.rows > 0)
-        panel.first = std::clamp(panel.first, index - panel.rows + 1, index);
-    panel.first = std::min(panel.first, std::max(0, static_cast<int>(panel.actions.size()) - panel.rows));
+    panel.first = phosphor_reveal(previous, panel.rows, static_cast<int>(panel.actions.size()), index);
     if (panel.library() && panel.first != previous) {
         ++panelSerial;
         cancelPointer();
@@ -196,38 +193,30 @@ void Studio::find() {
 }
 
 void Studio::choose(int index) {
-    if (panel.library()) return libraryChoice(index);
-    if (index < 0 || index >= static_cast<int>(panel.actions.size())) return;
-    const auto value = panel.actions[index].value;
     const Word key = panel.key;
-    switch (panel.kind) {
-    case Pane::Exit:
-        if (index == 0) return back();
+    const int count = static_cast<int>(panel.actions.size());
+    const bool empty = index >= 0 && index < count && panel.actions[index].value.empty();
+    const bool pending = panel.kind == Pane::Reply && prompt(key);
+    switch (phosphor_panel_choice(static_cast<int>(panel.kind), index, count, panel.field, empty, pending)) {
+    case CHOICE_LIBRARY: return libraryChoice(index);
+    case CHOICE_BACK: return back();
+    case CHOICE_CLOSE:
         closing = true;
-        dismiss();
-        return;
-    case Pane::Find:
+        return dismiss();
+    case CHOICE_FIND:
         findText = panel.draft.bytes;
         if (findText.empty()) return;
         dismiss();
         return find();
-    case Pane::Inbox:
-        return show(Pane::Reply, std::stoull(value));
-    case Pane::Reply: {
-        auto* pending = prompt(key);
-        if (!pending) return dismiss();
-        const bool skip = value.empty() && !(panel.field && index == 0);
-        const auto answer = value.empty() ? panel.draft.bytes : value;
-        act(skip ? "skip" : "respond", answer, key);
-        return;
-    }
-    case Pane::Drafts: return show(Pane::Draft, index);
-    case Pane::Draft: {
+    case CHOICE_REPLY: return show(Pane::Reply, std::stoull(panel.actions[index].value));
+    case CHOICE_DISMISS: return dismiss();
+    case CHOICE_SKIP: act("skip", panel.draft.bytes, key); return;
+    case CHOICE_TYPED: act("respond", panel.draft.bytes, key); return;
+    case CHOICE_VALUE: act("respond", panel.actions[index].value, key); return;
+    case CHOICE_DRAFT: return show(Pane::Draft, index);
+    case CHOICE_COPY: copy(chat().saved.at(key)); return;
+    case CHOICE_EDIT: {
         auto& view = chat();
-        if (index == 1) {
-            copy(view.saved.at(key));
-            return;
-        }
         auto draft = std::move(view.saved.at(key));
         view.saved.erase(view.saved.begin() + key);
         if (!view.draft.bytes.empty()) view.saved.push_back(view.draft.bytes);

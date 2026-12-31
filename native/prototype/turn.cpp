@@ -56,9 +56,15 @@ Json turn_input(const Conversation& thread, const Entry& entry, const Prompt* qu
 }
 } // namespace
 
+unsigned Desk::apply(Event event, Effect& effect) {
+    const auto result = cooldex_queue_step(&book, &event, &effect);
+    if (result == Q_OK) cooldex_queue_view(&book, event.thread, &conversations.at(event.thread - 1));
+    return result;
+}
+
 Effect Desk::fact(Event event) {
     Effect effect{};
-    if (cooldex_queue_step(&book, &event, &effect) != Q_OK)
+    if (apply(event, effect) != Q_OK)
         throw std::logic_error("Unexpected native queue event");
     return effect;
 }
@@ -68,7 +74,7 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
     if (text.find_first_not_of(" \t\r\n") == std::string::npos) return {false, "Enter a message first."};
     Event input{Word(intervene ? Q_INTERVENE : Q_ENTER), selected, ++sequence, Word(answer ? Q_ANSWER : Q_PROMPT)};
     Effect effect{};
-    auto result = cooldex_queue_step(&book, &input, &effect);
+    auto result = apply(input, effect);
     if (result == Q_FULL) return {false, "Too many unconfirmed messages. Start a new conversation."};
     if (result != Q_OK || effect.kind != static_cast<Word>(intervene ? Q_STEER : Q_START))
         throw std::logic_error("The selected slot must match the delivery requested");
@@ -91,8 +97,7 @@ Result Desk::submit(const std::string& text, bool intervene, const Prompt* answe
 
 void Desk::dispatch_queued() {
     auto& c = current_thread();
-    if (account != "ready" || resuming() || c.offline || c.starting || c.main_turn()) return;
-    if (c.queued.empty() || !ready_to_submit()) return;
+    if (!targets().poll || !ready_to_submit()) return;
     while (!c.queued.empty()) {
         const auto effect = fact({Q_POLL, selected});
         if (effect.kind == Q_NONE) return;
@@ -112,7 +117,6 @@ void Desk::begin_start(Effect effect, std::string text, const Prompt* answer) {
     }
     prompt = c.add({"user", std::move(text), "Starting", effect.id, effect.attempt});
     if (answer) pending_answers.emplace(effect.attempt, *answer);
-    c.starting = effect.attempt;
     if (c.thread_id.empty()) request("thread/start", thread_options(c));
     else start_turn();
 }
@@ -121,7 +125,23 @@ void Desk::start_turn() {
     auto& c = current_thread();
     auto it = pending_answers.find(c.starting);
     c.awaiting_receipt.emplace(client_id(c.starting), Delivery{{}, prompt});
-    request("turn/start", turn_input(c, c.entries.at(prompt), it == pending_answers.end() ? nullptr : &it->second));
+    request("turn/start", turn_input(c, c.entries.at(prompt), it == pending_answers.end() ? nullptr : &it->second), c.starting);
+}
+
+void Desk::recover_input(Word slot, Word attempt) {
+    const auto effect = fact({Q_UNWRITTEN, slot, attempt});
+    if (effect.kind == Q_NONE) return;
+    auto& c = conversations.at(slot - 1);
+    const auto delivery = c.awaiting_receipt.extract(client_id(attempt));
+    // A handshake has no turn request and therefore no receipt entry yet.
+    const size_t index = delivery.empty() ? prompt : delivery.mapped().entry;
+    auto& entry = c.entries.at(index);
+    if (effect.id != entry.occurrence || effect.attempt != entry.attempt)
+        throw std::logic_error("Unwritten input lost its occurrence");
+    pending_answers.erase(attempt);
+    restored.push_back({slot, effect.source, entry.text});
+    entry.status = "Returned";
+    c.touch(index);
 }
 
 void Desk::restore(Word slot, size_t index, Effect effect) {
@@ -153,8 +173,6 @@ void Desk::refuse_start() {
     c.awaiting_receipt.erase(client_id(c.starting));
     fact({Q_REJECT, selected, c.starting});
     restore(selected, prompt, fact({Q_POLL, selected}));
-    c.hold = c.starting;
-    c.starting = 0;
     c.terminal = Activity::Stopped;
     notice = "Message rejected. Your text was returned.";
     replay_early();
@@ -186,13 +204,12 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
     auto& c = conversations.at(pending.slot - 1);
     if (pending.method == "turn/interrupt") {
         if (pending.token == c.main_turn() && c.stopping && frame.contains("error")) {
-            if (!c.offline) fact({Q_INTERRUPT_REFUSED, pending.slot, c.stopping});
+            fact({Q_INTERRUPT_REFUSED, pending.slot, c.stopping});
             if (c.running) {
                 notice = "The server declined the stop request. The turn is still running.";
             } else {
                 c.add({"system", "The server declined the stop request.", ""});
             }
-            c.stopping = 0;
         }
         return; // An acknowledgement doesn't establish the terminal outcome.
     }
@@ -210,7 +227,7 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
     auto receipt = c.awaiting_receipt.find(client_id(c.starting));
     if (frame.contains("error")) {
         if (receipt != c.awaiting_receipt.end() && definite_refusal(frame)) return refuse_start();
-        retire_delivery(selected);
+        retire_delivery(selected, false);
         if (receipt != c.awaiting_receipt.end()) {
             c.entries.at(prompt).status = "Unconfirmed";
             c.touch(prompt);
@@ -218,7 +235,6 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         } else {
             c.add({"system", "Message recorded. The server didn’t confirm the active turn.", ""});
         }
-        c.starting = 0;
         replay_early();
         return;
     }
@@ -236,23 +252,19 @@ void Desk::turn_reply(const Request& pending, const Json& frame) {
         c.project_turns.emplace(id, root);
     }
     const Word token = ++sequence;
-    fact({Q_STARTED, selected, c.starting, token});
+    fact({Word(joined ? Q_JOINED : Q_STARTED), selected, c.starting, token});
     if (joined) observe_wake(c, id, token);
-    else {
-        c.running = token;
-        turn_id = id;
-    }
+    else turn_id = id;
     if (receipt != c.awaiting_receipt.end()) {
         receipt->second.turn = id;
         c.entries[prompt].status = "Sent";
         c.touch(prompt);
     }
-    c.starting = 0;
     replay_early();
 }
 
 void Desk::observe_wake(Conversation& c, const std::string& id, Word token) {
-    const bool earlier = c.main_turn() != 0;
+    const bool earlier = c.main_turn() != token;
     auto row = c.add({"system", "The agent resumed this project automatically.", earlier ? "Awaiting result" : "Running"});
     auto& stream = earlier ? c.draining : c.automatic;
     stream = AutomaticTurn{id, token, row, {}};
@@ -278,9 +290,8 @@ void Desk::turn_event(const Json& frame) {
         if (turn.at("status") != "inProgress" || id.empty() || !root || id == *root || !c.project_turns.contains(*root)) return;
         if (!c.project_turns.emplace(id, *root).second) return;
         const Word token = ++sequence;
+        fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, token});
         observe_wake(c, id, token);
-        if (c.main_turn() == token && !c.offline)
-            fact({Q_OBSERVED, static_cast<Word>(it - conversations.begin()) + 1, token});
         return;
     }
     const auto& id = method == "turn/completed" ? params.at("turn").at("id") : params.at("turnId");
@@ -375,10 +386,9 @@ void Desk::finish(Conversation& c, const Json& turn, AutomaticTurn* wake) {
             c.draining.reset();
             return;
         }
-        if (!c.offline) fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, wake->token});
+        fact({terminal, static_cast<Word>(&c - conversations.data()) + 1, wake->token});
         c.automatic.reset();
         c.terminal = outcome;
-        c.stopping = 0;
         return;
     }
     fact({terminal, selected, c.running});
@@ -397,6 +407,5 @@ void Desk::finish(Conversation& c, const Json& turn, AutomaticTurn* wake) {
     notice.clear();
     turn_id.clear();
     foreground = {};
-    c.running = c.stopping = 0;
 }
 } // namespace cooldex

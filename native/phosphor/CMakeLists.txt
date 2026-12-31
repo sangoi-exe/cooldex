@@ -7,13 +7,17 @@ find_file(PHOSPHOR_SYMBOLS DejaVuSans.ttf PATHS /usr/share/fonts/truetype/dejavu
 find_file(PHOSPHOR_EMOJI unifont_upper.otf PATHS /usr/share/fonts/opentype/unifont REQUIRED)
 
 add_library(raster STATIC raster.S)
-add_library(typeset STATIC text.cpp)
+add_library(typeset STATIC text.cpp lines.S caret.S)
 target_link_libraries(typeset PUBLIC raster SDL3::SDL3 SDL3_ttf::SDL3_ttf ICU::uc)
 foreach(font MONO BOLD SYMBOLS EMOJI)
     target_compile_definitions(typeset PRIVATE PHOSPHOR_${font}="${PHOSPHOR_${font}}")
 endforeach()
 
-add_library(phosphor STATIC studio.cpp input.cpp controls.cpp panels.cpp library.cpp paint.cpp coaster.cpp)
+add_library(phosphor STATIC
+    studio.cpp viewport.S transcript.S
+    input.cpp gestures.S pointer.S
+    controls.cpp controls.S panels.cpp panels.S library.cpp
+    paint.cpp chrome.S coaster.S)
 target_include_directories(phosphor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(phosphor PUBLIC typeset desk)
 

@@ -141,7 +141,7 @@ void browse_and_resume() {
           entries[2].status == "Failed" && entries[2].files.size() == 1 && entries[3].text.find("https://example.org/") != std::string::npos &&
           entries[4].text == "/root/helper" && entries[5].text == "réponse" && entries[6].role == "system", "stored content and ordering");
     check(!c.running_agents() && c.prompts.empty() && c.awaiting_receipt.empty() && c.queued.empty() &&
-          !c.project_tools.web && c.project_turns.contains("end") && desk.can_send(), "historical items never become live actions");
+          !c.project_tools.web && c.project_turns.contains("end") && desk.targets().send, "historical items never become live actions");
     check(desk.act("focus", 1).accepted && desk.resume_project("b", {true, true}).accepted &&
           desk.current() == 2 && !c.project_tools.web && desk.take_output().empty(), "refocus keeps original choices");
     check(desk.act("send", 2, "continue").accepted && next(desk, "turn/start").at("params").at("threadId") == "b", "continue exact thread");
@@ -185,7 +185,7 @@ void failure_isolation() {
         auto revision = desk.library().revision;
         reply(desk, next(desk, "thread/resume"), result);
         if (failure == "history") desk.receive({{"id", next(desk, "thread/turns/list").at("id")}, {"error", {{"code", -32603}}}});
-        check(!desk.resuming() && desk.current() == 1 && desk.threads().size() == 1 && desk.can_send() &&
+        check(!desk.resuming() && desk.current() == 1 && desk.threads().size() == 1 && desk.targets().send &&
               desk.library().revision > revision && !desk.library().error.empty() && !desk.message().empty() &&
               !desk.resume_project("b", {}).accepted && desk.take_output().empty(), "fail closed without reconfiguring a warm thread");
     }

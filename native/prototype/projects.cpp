@@ -150,7 +150,7 @@ bool Desk::matches_scope(const Json& result, const std::string& project) const {
 }
 
 void Desk::refresh_projects() {
-    if (account != "ready" || projects.loading || loading_project) return;
+    if (account != Auth::Ready || projects.loading || loading_project) return;
     projects = {{}, {}, {}, true, projects.revision + 1};
     request("config/read", {{"includeLayers", true}});
 }
@@ -163,9 +163,9 @@ void Desk::request_projects(const std::string& cursor) {
 }
 
 Result Desk::resume_project(const std::string& id, ProjectTools tools) {
-    if (account != "ready") return {false, "Sign in with ChatGPT to get started."};
+    if (account != Auth::Ready) return {false, "Sign in with ChatGPT to get started."};
     if (loading_project) return {false, "A conversation is already opening."};
-    if (current_thread().starting || current_thread().running) return {false, "Wait for the response or stop the turn."};
+    if (!targets().navigate) return {false, "Wait for the response or stop the turn."};
     if (!id.empty()) {
         for (size_t i = 0; i < conversations.size(); ++i) {
             if (conversations[i].thread_id == id && !conversations[i].project.empty()) return act("focus", i + 1);
@@ -266,7 +266,7 @@ void Desk::project_reply(const Request& pending, const Json& frame) {
             std::erase_if(projects.saved, [&](const auto& saved) { return saved.id == c.thread_id; });
             ++projects.revision;
         }
-        if (pending.slot != selected || account != "ready") throw InvalidProjectData{};
+        if (pending.slot != selected || account != Auth::Ready) throw InvalidProjectData{};
         const auto& result = frame.at("result");
         if (method == "thread/turns/list") return read_history_page(result);
         const auto& thread = result.at("thread");

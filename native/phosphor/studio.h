@@ -1,5 +1,6 @@
 #pragma once
 
+#include "actions.h"
 #include "coaster.h"
 #include "desk.h"
 #include "text.h"
@@ -61,8 +62,32 @@ struct View : Editor {
 };
 
 enum class Action {
-    None, New, Project, Sessions, Submit, Steer, Queue, Stop, Release, Minus, Plus, Scale, Copy,
-    Latest, Help, Find, Saved, Login, Link, Cancel, Pending, Option, Back, Fold, More, Settings
+    None = ACT_NONE,
+    New = ACT_NEW,
+    Project = ACT_PROJECT,
+    Sessions = ACT_SESSIONS,
+    Submit = ACT_SUBMIT,
+    Steer = ACT_STEER,
+    Queue = ACT_QUEUE,
+    Stop = ACT_STOP,
+    Release = ACT_RELEASE,
+    Minus = ACT_MINUS,
+    Plus = ACT_PLUS,
+    Scale = ACT_SCALE,
+    Copy = ACT_COPY,
+    Latest = ACT_LATEST,
+    Help = ACT_HELP,
+    Find = ACT_FIND,
+    Saved = ACT_SAVED,
+    Login = ACT_LOGIN,
+    Link = ACT_LINK,
+    Cancel = ACT_CANCEL,
+    Pending = ACT_PENDING,
+    Option = ACT_OPTION,
+    Back = ACT_BACK,
+    Fold = ACT_FOLD,
+    More = ACT_MORE,
+    Settings = ACT_SETTINGS
 };
 
 struct Control {
@@ -72,20 +97,34 @@ struct Control {
     bool operator==(const Control&) const = default;
 };
 
+struct Button {
+    Control control;
+    Rect box;
+};
+
 struct Layout {
     int width, height, inset;
     Rect feed, dock, composer, input;
-    int trackScale() const { return width >= 960 ? 2 : 1; }
-    int historyWidth() const { return width - 2 * inset; }
-    int textWidth() const { return historyWidth() - 64; }
-    int messageX() const { return inset + 28; }
-    int toolEdge() const { return width - inset; }
-    int activityEdge(bool stopping, bool review, bool latest) const {
-        return width - inset - (stopping ? 94 : 0) - (review ? 120 : 0) - (latest ? 100 : 0);
-    }
+    int trackScale() const asm("phosphor_track_scale");
+    int historyWidth() const asm("phosphor_history_width");
+    int textWidth() const asm("phosphor_text_width");
+    int messageX() const asm("phosphor_message_x");
+    int toolEdge() const asm("phosphor_tool_edge");
+    int activityEdge(bool stopping, bool review, bool latest) const asm("phosphor_activity_edge");
 };
 
-enum class Pane { None, Help, Find, Picker, Drafts, Draft, Project, Inbox, Reply, Exit };
+enum class Pane {
+    None = PANE_NONE,
+    Help = PANE_HELP,
+    Find = PANE_FIND,
+    Picker = PANE_PICKER,
+    Drafts = PANE_DRAFTS,
+    Draft = PANE_DRAFT,
+    Project = PANE_PROJECT,
+    Inbox = PANE_INBOX,
+    Reply = PANE_REPLY,
+    Exit = PANE_EXIT
+};
 
 struct Panel : Editor {
     Pane kind = Pane::None;
@@ -103,7 +142,6 @@ struct Panel : Editor {
     bool toolsEdited = false, settings = false;
     std::vector<cooldex::Choice> directories;
     bool library() const { return kind == Pane::Picker || kind == Pane::Project; }
-    Rect optionBox(int index) const;
     bool* projectOption(int index);
 };
 
@@ -127,6 +165,7 @@ private:
     std::deque<View> chats{1};
     Layout layout{};
     Panel panel;
+    std::optional<Panel> suspendedPicker;
     Coaster coaster;
     Rect damage{};
     bool trainDirty = false;
@@ -150,7 +189,8 @@ private:
         Word slot, starting, running, stopping, hold;
         bool offline;
         cooldex::Activity activity;
-        std::string auth, notice;
+        cooldex::Auth auth;
+        std::string notice;
         std::vector<Word> requests;
         std::array<Observation, QUEUE_THREADS> work{};
         bool operator==(const State&) const = default;
@@ -185,8 +225,8 @@ private:
     HistoryPoint historyAt(int x, int y) const;
     void cancelPointer();
     void pointer(int x, int y, SDL_EventType event, bool extend, int clicks = 0);
-    std::vector<std::pair<Control, Rect>> windowControls() const;
-    std::vector<std::pair<Control, Rect>> controls() const;
+    std::vector<Button> windowControls() const;
+    std::vector<Button> controls() const;
     void activate(Control control);
     bool act(const std::string& action, const std::string& value = {}, Word token = 0, Word slot = 0);
     Editor& editor();

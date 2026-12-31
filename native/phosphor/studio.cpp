@@ -1,47 +1,29 @@
 #include "studio.h"
+#include "controls.h"
+#include "viewport.h"
 
-#include <stdexcept>
+#include <iterator>
 #include <utility>
 
 namespace phosphor {
-namespace {
-Ride ride(cooldex::Activity state) {
-    using enum cooldex::Activity;
-    switch (state) {
-    case Idle: return Ride::Idle;
-    case Waiting: return Ride::Lift;
-    case Streaming: return Ride::Streaming;
-    case Tool: return Ride::Tool;
-    case Decision: return Ride::Decision;
-    case Compact: return Ride::Compact;
-    case Complete: return Ride::Returning;
-    case Stopped: return Ride::Brake;
-    }
-    throw std::logic_error("Unknown turn activity");
-}
-} // namespace
 
 void Post::measure(const cooldex::Entry& entry) {
-    textTop = entry.role == "agent" && entry.status.empty() ? 0 : 20;
-    foldRows = 0;
-    if (!entry.output_start || entry.output_start >= entry.text.size()) return;
-    // Fold output, never the working directory or a wrapped command.
-    const int first = body.rowAt(static_cast<int>(entry.output_start));
-    const int past = body.count() - (entry.text.back() == '\n' ? 1 : 0);
-    if (past - first <= 6) return;
-    foldAt = first + 2;
-    foldRows = past - first - 4;
+    const bool output = entry.output_start && entry.output_start < entry.text.size();
+    const int first = output ? body.rowAt(static_cast<int>(entry.output_start)) : -1;
+    Measurement measured{textTop, foldAt, foldRows};
+    phosphor_measure(&measured, entry.role == "agent", !entry.status.empty(), first, body.count(),
+                     output && entry.text.back() == '\n');
+    textTop = measured.textTop;
+    foldAt = measured.foldAt;
+    foldRows = measured.foldRows;
 }
 
 int Post::displayRow(int row) const {
-    if (!hidden() || row < foldAt) return row;
-    if (row < foldAt + foldRows) return foldAt;
-    return row - foldRows + 1;
+    return phosphor_display_row(row, foldAt, hidden());
 }
 
 int Post::sourceRow(int row) const {
-    if (!hidden() || row <= foldAt) return row;
-    return row + foldRows - 1;
+    return phosphor_source_row(row, foldAt, hidden());
 }
 
 HistoryPoint View::end() const {
@@ -50,23 +32,16 @@ HistoryPoint View::end() const {
 }
 
 void View::select(HistoryPoint anchor, HistoryPoint cursor) {
-    if (readingAnchor != readingCursor) {
-        auto [first, last] = std::minmax(readingAnchor.post, readingCursor.post);
-        for (size_t i = first; i <= last; ++i) posts[i].selection = {};
+    ReadingRange range;
+    if (phosphor_reading_range(&range, &readingAnchor, &readingCursor)) {
+        for (size_t i = range.first.post; i <= range.last.post; ++i) posts[i].selection = {};
     }
     readingAnchor = anchor;
     readingCursor = cursor;
-    if (anchor == cursor) return;
-
-    // Freeze the actual byte ranges at selection time. In particular, a drag
-    // starting on a trailing blank row must not pick up later command output.
-    auto [start, end] = std::minmax(anchor, cursor);
-    for (size_t i = start.post; i <= end.post; ++i) {
+    if (!phosphor_reading_range(&range, &anchor, &cursor)) return;
+    for (size_t i = range.first.post; i <= range.last.post; ++i) {
         auto& post = posts[i];
-        const int size = post.body.size();
-        int from = i == start.post ? std::min(start.byte, size) : 0;
-        int to = i == end.post ? std::min(end.byte, size) : size;
-        post.selection = {from, to};
+        phosphor_freeze(&post.selection, &range, i, post.body.size());
     }
 }
 
@@ -84,132 +59,110 @@ std::string View::selected() const {
 Studio::Studio(cooldex::Desk& desk) : desk(desk) {}
 
 Rect Studio::rideBox() const {
-    int scale = layout.trackScale();
-    int height = Coaster::height * scale;
-    return {layout.inset, layout.dock.y + (layout.dock.h - height) / 2, Coaster::width * scale, height};
+    return phosphor_ride_box(&layout);
 }
 
 std::vector<Rect> Studio::take_damage() {
-    const Rect window{0, 0, layout.width, layout.height};
-    std::vector<Rect> result;
-    Rect clipped;
-    if (SDL_GetRectIntersection(&window, &damage, &clipped)) result.push_back(clipped);
+    Rect rects[2];
+    const int count = phosphor_damage(&layout, &damage, trainDirty, rects);
     damage = {};
-    if (trainDirty && (result.empty() || clipped.w != window.w || clipped.h != window.h)) {
-        auto track = rideBox();
-        if (track.w) result.push_back(track);
-    }
     trainDirty = false;
-    return result;
+    return {rects, rects + count};
 }
 
 void Studio::invalidate(Rect rect) {
-    if (rect.w <= 0 || rect.h <= 0) return;
-    if (damage.w == 0) damage = rect;
-    else SDL_GetRectUnion(&damage, &rect, &damage);
+    phosphor_invalidate(&damage, &rect);
 }
 
 void Studio::refresh() {
-    damage = {0, 0, layout.width, layout.height};
+    damage = phosphor_window(&layout);
 }
 
 int Studio::topOf(const Post& post) const {
-    return layout.feed.y + post.top - chat().scroll;
+    return phosphor_post_top(&layout, post.top, chat().scroll);
 }
 
 int Studio::bottomOf(const Post& post) const {
-    return topOf(post) + post.textTop + post.visibleRows() * type.step;
+    return phosphor_post_bottom(topOf(post), post.textTop, post.visibleRows(), type.step);
 }
 
 bool Studio::overMessage(int index, int y) const {
     const auto& post = chat().posts[index];
-    return y >= layout.feed.y && y < layout.dock.y && y >= topOf(post) && y < bottomOf(post);
+    return phosphor_over_message(&layout, topOf(post), bottomOf(post), y);
 }
 
 Rect Studio::copyBox(const Post& post) const {
-    const int y = std::max(topOf(post), layout.feed.y);
-    if (!post.body.size() || y + 21 > std::min(bottomOf(post), layout.dock.y)) return {};
-    return {layout.toolEdge() - 29, y, 27, 21};
+    return phosphor_copy_box(&layout, topOf(post), bottomOf(post), post.body.size());
 }
+
+namespace {
+int nextPost(const Post& post, int step) {
+    return phosphor_next_post(post.top, post.textTop, post.visibleRows(), step);
+}
+} // namespace
 
 int Studio::maxScroll() const {
     const auto& posts = chat().posts;
-    if (posts.empty()) return 0;
-    const auto& last = posts.back();
-    return std::max(0, last.top + last.textTop + last.visibleRows() * type.step + Post::gap - layout.feed.h);
+    return posts.empty() ? 0 : phosphor_scroll_range(&layout, nextPost(posts.back(), type.step));
 }
 
 Rect Studio::thumb() const {
-    int range = maxScroll();
-    const auto& feed = layout.feed;
-    if (!range) return {};
-    int height = std::max(28, feed.h * feed.h / (range + feed.h));
-    int offset = static_cast<int>(static_cast<long long>(chat().scroll) * (feed.h - height) / range);
-    return {layout.width - 13, feed.y + offset, 6, height};
+    return phosphor_thumb(&layout, maxScroll(), chat().scroll);
 }
 
 void Studio::scroll(int to) {
     auto& thread = chat();
-    const int maximum = maxScroll();
-    thread.scroll = std::clamp(to, 0, maximum);
-    const bool wasReading = thread.bookmark.has_value();
-    if (thread.scroll == maximum) {
-        thread.bookmark.reset();
+    Scroll move;
+    phosphor_scroll(&move, to, maxScroll(), thread.bookmark.has_value());
+    thread.scroll = move.position;
+    if (move.reading) {
+        // Only deliberate scrolling replaces the byte anchor. Locate its owner
+        // in the ordered posts without building a second index of their tops.
+        const auto& posts = thread.posts;
+        auto next = std::upper_bound(posts.begin() + 1, posts.end(), move.position,
+                                     [](int y, const Post& post) { return y < post.top; });
+        const auto& post = *std::prev(next);
+        Anchor anchor;
+        phosphor_anchor(&anchor, move.position, post.top, post.textTop, post.visibleRows(), type.step);
+        const int byte = post.body.rows[post.sourceRow(anchor.row)].start();
+        thread.bookmark = View::Bookmark{static_cast<size_t>(next - posts.begin() - 1), byte, anchor.offset};
     } else {
-        // Only a deliberate scroll picks a new anchor. Repeated zoom steps
-        // must not round the position to a different line on every reflow.
-        size_t i = 0;
-        while (i + 1 < thread.posts.size() && thread.posts[i + 1].top <= thread.scroll) ++i;
-        const auto& post = thread.posts[i];
-        const int offset = thread.scroll - post.top - post.textTop;
-        int row = std::clamp(offset / type.step, 0, post.visibleRows() - 1);
-        thread.bookmark = View::Bookmark{i, post.body.rows[post.sourceRow(row)].start(), offset - row * type.step};
+        thread.bookmark.reset();
     }
-    if (wasReading != thread.bookmark.has_value()) invalidate(layout.dock);
+    if (move.dockChanged) invalidate(layout.dock);
     invalidate(layout.feed);
 }
 
 void Studio::positionPosts(size_t first) {
     auto& posts = chat().posts;
-    int y = Post::gap;
-    if (first) {
-        const auto& prev = posts[first - 1];
-        y = prev.top + prev.textTop + prev.visibleRows() * type.step + Post::gap;
-    }
+    int y = first ? nextPost(posts[first - 1], type.step) : Post::gap;
     for (size_t i = first; i < posts.size(); ++i) {
-        auto& post = posts[i];
-        post.top = y;
-        y += post.textTop + post.visibleRows() * type.step + Post::gap;
+        posts[i].top = y;
+        y = nextPost(posts[i], type.step);
     }
 }
 
 void Studio::toggleOutput(size_t index) {
     auto& post = chat().posts.at(index);
     if (!post.foldRows) return;
-    const int anchor = post.top + post.textTop + post.foldAt * type.step;
-    post.expanded = !post.expanded;
+    int to = phosphor_toggle(&post.expanded, post.top, post.textTop, post.foldAt, type.step, chat().scroll);
     positionPosts(index);
-    scroll(std::min(chat().scroll, anchor));
+    scroll(to);
     cancelPointer();
 }
 
 void Studio::resize(int width, int height) {
-    layout.width = width;
-    layout.height = height;
-    layout.inset = width >= 900 ? 20 : 12;
-    layout.composer.x = 2 * layout.inset + Coaster::width * layout.trackScale();
-    layout.composer.w = layout.toolEdge() - layout.composer.x;
-    layout.input.x = layout.composer.x + 30;
-    layout.input.w = layout.composer.w - 218;
+    const int draftWidth = phosphor_resize(&layout, width, height, type.cell);
     auto& thread = chat();
-    if (thread.wrappedWidth != layout.textWidth() || thread.wrappedZoom != zoom) {
+    const int textWidth = layout.textWidth();
+    if (thread.wrappedWidth != textWidth || thread.wrappedZoom != zoom) {
         for (size_t i = 0; i < thread.posts.size(); ++i) {
             auto& post = thread.posts[i];
-            post.body.wrap(type, layout.textWidth());
+            post.body.wrap(type, textWidth);
             post.measure(session().entries.at(i));
         }
-        thread.draft.wrap(type, layout.input.w - type.cell);
-        thread.wrappedWidth = layout.textWidth();
+        thread.draft.wrap(type, draftWidth);
+        thread.wrappedWidth = textWidth;
         thread.wrappedZoom = zoom;
         positionPosts();
     }
@@ -218,30 +171,17 @@ void Studio::resize(int width, int height) {
     else if (panel.kind != Pane::None) layoutPanel();
 }
 
-// Draft height can move the viewport. It never changes transcript line breaks.
 void Studio::arrange() {
     auto& thread = chat();
-    const int limit = std::clamp((layout.height - 300) / type.step, 1, 6);
-    const int visible = std::clamp(thread.draft.count(), 1, limit);
-    auto& field = layout.composer;
-    field.h = std::max(46, visible * type.step + 18);
-    const int controls = 39 + field.h + 31;
-    const int dockHeight = std::max(controls, Coaster::height * layout.trackScale() + 4);
-    layout.dock = {0, layout.height - dockHeight, layout.width, dockHeight};
-    field.y = layout.dock.y + (dockHeight - controls) / 2 + 39;
-    layout.input.h = visible * type.step;
-    layout.input.y = field.y + (field.h - layout.input.h) / 2;
-    int cursor = thread.draft.rowAt(thread.editing.cursor);
-    thread.draftRow = std::clamp(thread.draftRow, cursor - visible + 1, cursor);
-    thread.draftRow = std::min(thread.draftRow, std::max(0, thread.draft.count() - visible));
-    layout.feed = {0, 62, layout.width, layout.dock.y - 62};
+    const int cursor = thread.draft.rowAt(thread.editing.cursor);
+    thread.draftRow = phosphor_arrange(&layout, type.step, thread.draft.count(), cursor, thread.draftRow);
     const int maximum = maxScroll();
     thread.scroll = maximum;
     if (thread.bookmark) {
         const auto& mark = *thread.bookmark;
         const auto& post = thread.posts[mark.post];
-        int row = post.body.rowAt(mark.byte);
-        thread.scroll = std::clamp(post.top + post.textTop + post.displayRow(row) * type.step + mark.offset, 0, maximum);
+        const int row = post.displayRow(post.body.rowAt(mark.byte));
+        thread.scroll = phosphor_restore(post.top, post.textTop, row, type.step, mark.offset, maximum);
         if (thread.scroll == maximum) thread.bookmark.reset();
     }
     refresh();
@@ -283,8 +223,9 @@ void Studio::sync() {
         state.work[i] = {slot.running_agents(), slot.automatic_target() ? slot.automatic->token : 0,
                          slot.lost_work, slot.queued.size(), !slot.prompts.empty()};
     }
+    const bool requestsChanged = state.requests != seen.requests;
     const bool workChanged = state.work != seen.work || state.running != seen.running ||
-                             state.starting != seen.starting || state.requests != seen.requests;
+                             state.starting != seen.starting || requestsChanged;
     const bool libraryChangedSinceSync = libraryRevision != desk.library().revision;
     const bool libraryUpdate = workChanged || state.hold != seen.hold || state.offline != seen.offline ||
                                libraryChangedSinceSync || attaching != desk.resuming();
@@ -296,9 +237,17 @@ void Studio::sync() {
         seen.work = state.work;
         refresh();
     }
-    if (panel.kind == Pane::Exit && workChanged) show(Pane::Exit);
-    if (state.slot != seen.slot) {
-        if (panel.library()) dismiss();
+    const bool switched = state.slot != seen.slot;
+    const bool lost = state.auth == cooldex::Auth::Offline && seen.auth != state.auth;
+    if (switched || lost) suspendedPicker.reset();
+    const bool available = panel.kind == Pane::Reply && !state.offline && prompt(panel.key);
+    const int newCount = requestsChanged ? static_cast<int>(state.requests.size()) : -1;
+    switch (phosphor_panel_change(static_cast<int>(panel.kind), switched, lost, workChanged, available, newCount)) {
+    case CHOICE_DISMISS: dismiss(); break;
+    case CHOICE_INBOX: show(Pane::Inbox); break;
+    case CHOICE_EXIT: show(Pane::Exit); break;
+    }
+    if (switched) {
         cancelPointer();
         coaster = {};
         writing = true;
@@ -307,9 +256,9 @@ void Studio::sync() {
         resize(layout.width, layout.height);
     }
     if (state.auth != seen.auth) {
-        if (state.auth == "ready") {
+        if (state.auth == cooldex::Auth::Ready) {
             workspaceOpen = true;
-            show(Pane::Picker);
+            if (panel.kind != Pane::Exit) show(Pane::Picker);
         }
         loginNote.clear();
         loginError = false;
@@ -325,14 +274,6 @@ void Studio::sync() {
             cancelPointer();
         seen = std::move(state);
         focus = {};
-        if (panel.kind == Pane::Reply && !prompt(panel.key)) dismiss();
-        if (panel.kind == Pane::Inbox) {
-            if (c.prompts.empty()) dismiss();
-            else show(Pane::Inbox);
-        }
-        // A retired slot can still receive activity while another project attaches.
-        if (seen.offline && panel.kind != Pane::Exit && panel.kind != Pane::None && !(panel.library() && desk.resuming()))
-            dismiss();
         auto& view = chat();
         for (auto it = view.replies.begin(); it != view.replies.end();) {
             if (prompt(it->first) && !seen.offline) {
@@ -404,7 +345,7 @@ void Studio::sync() {
     }
     for (auto& restored : desk.take_restored()) {
         auto& target = chats.at(restored.slot - 1);
-        if (restored.source == Q_PROMPT && target.draft.bytes.empty() && restored.slot == desk.current())
+        if (cooldex::cooldex_use_composer(restored.source, restored.slot, desk.current(), target.draft.bytes.empty()))
             target.reset(type, layout.input.w - type.cell, std::move(restored.text));
         else target.saved.push_back(std::move(restored.text));
         arrange();
@@ -417,7 +358,7 @@ void Studio::tick(Uint64 now) {
         toast.clear();
         refresh();
     }
-    if (coaster.update(ride(desk.activity()), now) && workspaceOpen && !panel.library()) trainDirty = true;
+    if (coaster.update(seen.activity, now) && workspaceOpen && !panel.library()) trainDirty = true;
 }
 
 int Studio::wait(Uint64 now) const {

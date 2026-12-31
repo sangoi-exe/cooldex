@@ -81,11 +81,11 @@ void login() {
     bool stopped = false;
     Desk wrong("/mine", "/empty", [] { return ""; }, [&] { stopped = true; }, [] { return true; });
     respond(wrong, next(wrong, "initialize"), {{"codexHome", "/another"}});
-    check(stopped && wrong.auth() == "offline" && wrong.take_output().empty(), "wrong profile retires transport");
+    check(stopped && wrong.auth() == Auth::Offline && wrong.take_output().empty(), "wrong profile retires transport");
     auto occupied = connect(false, [] { return "port busy"; });
     check(!occupied.act("login", 1).accepted && occupied.take_output().empty(), "occupied callback port");
     auto desk = connect(false);
-    check(desk.auth() == "signedOut" && !desk.act("copyLink", 1).accepted && desk.take_output().empty(), "no automatic login");
+    check(desk.auth() == Auth::SignedOut && !desk.act("copyLink", 1).accepted && desk.take_output().empty(), "no automatic login");
     check(desk.act("login", 1).accepted && !desk.act("login", 1).accepted, "one explicit login");
     auto start = next(desk, "account/login/start");
     check(start.at("params") == Json{{"type", "chatgpt"}}, "managed ChatGPT");
@@ -95,14 +95,14 @@ void login() {
     check(desk.act("copyLink", 1).accepted && desk.take_login_copy() == url && desk.take_output().empty(), "copy the same link without an RPC");
     Json completed = {{"method", "account/login/completed"}, {"params", {{"loginId", "old"}, {"success", true}}}};
     desk.receive(completed);
-    check(desk.auth() == "waiting" && desk.take_login_copy().empty() && desk.take_output().empty(), "ignore stale login");
+    check(desk.auth() == Auth::Waiting && desk.take_login_copy().empty() && desk.take_output().empty(), "ignore stale login");
     desk.act("copyLink", 1);
     completed["params"]["loginId"] = "L";
     desk.receive(completed);
     check(!desk.can_copy_login() && desk.take_login_copy().empty() && !desk.act("copyLink", 1).accepted, "settlement retires pending copy");
     check(!desk.act("send", 1, "early").accepted, "confirmation still needed");
     respond(desk, next(desk, "account/read"), {{"account", {{"type", "chatgpt"}}}});
-    check(desk.auth() == "ready", "read-back confirms account");
+    check(desk.auth() == Auth::Ready, "read-back confirms account");
 }
 
 void cancel() {
@@ -131,7 +131,7 @@ void cancel() {
     desk.receive({{"method", "account/login/completed"}, {"params", {{"loginId", "second"}, {"success", false}}}});
     respond(desk, cancel, {{"status", "notFound"}});
     respond(desk, next(desk, "account/read"), {{"account", nullptr}});
-    check(desk.auth() == "signedOut" && desk.take_output().empty(), "racing cancellation settles once");
+    check(desk.auth() == Auth::SignedOut && desk.take_output().empty(), "racing cancellation settles once");
     check(desk.act("login", 1).accepted, "fresh login");
     respond(desk, next(desk, "account/login/start"),
             {{"type", "chatgpt"}, {"loginId", "third"}, {"authUrl", url + "b"}});
@@ -148,7 +148,7 @@ void isolation() {
         auto result = thread("alpha");
         result["thread"]["environments"] = environments;
         respond(desk, next(desk, "thread/start"), result);
-        check(desk.auth() == "offline" && desk.take_output().empty(), "no prompt before policy read-back");
+        check(desk.auth() == Auth::Offline && desk.take_output().empty(), "no prompt before policy read-back");
         auto restored = desk.take_restored();
         check(restored.size() == 1 && restored[0].text == "must stay local" &&
               desk.threads()[0].entries.front().status == "Returned", "scope failure returns the unsent prompt");
@@ -215,7 +215,7 @@ Desk project(bool extra_root = false, ProjectTools tools = {}) {
     if (extra_root) result["sandbox"]["writableRoots"].push_back("/extra");
     respond(desk, start, result);
     if (extra_root) {
-        check(desk.auth() == "offline" && desk.take_output().empty(), "extra write root blocks input");
+        check(desk.auth() == Auth::Offline && desk.take_output().empty(), "extra write root blocks input");
         return desk;
     }
     auto turn = next(desk, "turn/start");
@@ -455,7 +455,7 @@ void invalid_first_search() {
             child_turn(desk, "read", "inProgress");
             child_search(desk, malformed);
         } else item(desk, "run", malformed);
-        check(desk.auth() == "offline" && desk.take_output().empty() &&
+        check(desk.auth() == Auth::Offline && desk.take_output().empty() &&
               desk.threads()[1].entries.back().role == "system", "incompatible search must disconnect cleanly");
     }
 }
@@ -515,12 +515,12 @@ void wake_during_submission() {
             respond(desk, start, {{"turn", {{"id", "wake"}, {"rootTurnId", "run"}, {"status", "inProgress"}}}});
             check(c.automatic_target() && c.entries.at(2).status == "Recorded" && c.entries.size() == 5 &&
                   !desk.act("steer", 2, "draft", c.main_turn()).accepted &&
-                  !desk.act("respond", 2, "answer", c.prompts.at(0).key).accepted && desk.can_queue(),
+                  !desk.act("respond", 2, "answer", c.prompts.at(0).key).accepted && desk.targets().queue,
                   "a joined start shares one stream and receipt without granting intervention");
         } else if (reply == Reply::Separate) {
             terminal(desk, "wake", "completed");
             admit(desk, start, "new");
-            check(desk.can_steer() && !c.automatic && c.entries.back().text == "Resumed", "a separate start is user-owned");
+            check(desk.targets().steer && !c.automatic && c.entries.back().text == "Resumed", "a separate start is user-owned");
         } else {
             reject(desk, start, reply == Reply::Rejected ? -32602 : -32603);
             check(c.automatic && !c.running && c.offline == (reply == Reply::Unknown) &&
@@ -560,7 +560,7 @@ void joined_after_earlier_wake() {
         if (timing == Timing::AfterBoth) reply();
         item(desk, "joined", {{"type", "userMessage"}, {"clientId", rpc.at("params").at("clientUserMessageId")}});
         item(desk, "joined", {{"type", "agentMessage"}, {"id", "message"}, {"text", "Later"}});
-        check(c.automatic_target() && !desk.can_steer() && desk.can_queue() &&
+        check(c.automatic_target() && !desk.targets().steer && desk.targets().queue &&
               c.entries.back().text == "Later" && std::ranges::any_of(c.entries, [](const auto& e) { return e.text == "Earlier"; }),
               "late result and joined turn keep separate streams");
         check(desk.act("stop", 2, {}, c.main_turn()).accepted &&
@@ -577,7 +577,7 @@ void queued_wake() {
     item(desk, "run", {{"type", "userMessage"}, {"clientId", "cooldex-1"}});
     terminal(desk, "run", "completed");
     wake(desk);
-    check(desk.can_queue() && !desk.can_steer() && desk.act("queue", 2, "later", c.main_turn()).accepted,
+    check(desk.targets().queue && !desk.targets().steer && desk.act("queue", 2, "later", c.main_turn()).accepted,
           "automatic turn queues only");
     check(desk.act("stop", 2, {}, c.main_turn()).accepted, "stop automatic turn");
     reject(desk, next(desk, "turn/interrupt"), -32600);
@@ -600,7 +600,7 @@ void draining_wake() {
     wake(desk);
     admit(desk, start, "new");
     item(desk, "new", {{"type", "userMessage"}, {"clientId", start.at("params").at("clientUserMessageId")}});
-    check(c.draining && desk.can_steer() && desk.act("queue", 2, "after", c.running).accepted,
+    check(c.draining && desk.targets().steer && desk.act("queue", 2, "after", c.running).accepted,
           "earlier wake does not own current input");
     terminal(desk, "wake", "interrupted");
     desk.dispatch_queued();
@@ -772,12 +772,12 @@ void questions() {
 }
 
 void grouped_answers() {
-    enum class End { Disconnect, Resolution, Terminal, Submitted };
+    enum class End { Disconnect, Resolution, Terminal, Unwritten, Submitted };
     const std::string written = "  Rota cênica\nvia mirante";
     const Json questions = Json::array({{{"id", "route"}, {"header", "Route"}, {"question", "Which route?"}, {"isOther", true},
                                          {"options", Json::array({{{"label", "Tunnel"}, {"description", "Take the tunnel"}}})}},
                                         {{"id", "stop"}, {"header", "Stop"}, {"question", "Where to stop?"}}});
-    for (auto end : {End::Disconnect, End::Resolution, End::Terminal, End::Submitted}) {
+    for (auto end : {End::Disconnect, End::Resolution, End::Terminal, End::Unwritten, End::Submitted}) {
         auto desk = project();
         const auto& pending = desk.threads()[1].prompts;
         desk.receive({{"method", "item/tool/requestUserInput"}, {"id", 72},
@@ -785,8 +785,16 @@ void grouped_answers() {
                                   {"isBlocking", true}, {"questions", questions}}}});
         check(desk.act("respond", 2, written, pending.at(0).key).accepted && desk.take_output().empty() &&
               pending.at(0).question_id == "stop", "first answer stays local");
-        if (end == End::Submitted) {
+        if (end == End::Unwritten || end == End::Submitted) {
             check(desk.act("respond", 2, "Estação", pending[0].key).accepted, "submit both answers");
+        }
+        if (end == End::Unwritten) {
+            check(!desk.flush_output([](const Json&) { return false; }), "no part of the group was written");
+            terminal(desk, "run", "completed");
+            check(desk.act("focus", 1).accepted, "leave the original question slot");
+            desk.disconnect("EOF");
+        }
+        if (end == End::Submitted) {
             auto frames = desk.take_output();
             check(frames.size() == 1 && frames[0]["id"] == 72 &&
                   frames[0]["result"]["answers"] == Json{{"route", {{"answers", {written}}}}, {"stop", {{"answers", {"Estação"}}}}},
@@ -799,8 +807,12 @@ void grouped_answers() {
         auto drafts = desk.take_restored();
         check(pending.empty() && desk.take_output().empty(), "group retired without replay");
         if (end == End::Submitted) check(drafts.empty(), "submitted answer must not return");
-        else check(drafts.size() == 1 && drafts[0].slot == 2 && drafts[0].source == Q_ANSWER &&
-                   drafts[0].text == written, "lost a staged group answer");
+        else {
+            check(drafts.size() == (end == End::Unwritten ? 2u : 1u) && drafts[0].slot == 2 && drafts[0].source == Q_ANSWER &&
+                  drafts[0].text == written, "lost a staged group answer");
+            if (end == End::Unwritten)
+                check(drafts[1].slot == 2 && drafts[1].source == Q_ANSWER && drafts[1].text == "Estação", "lost the final answer");
+        }
         desk.disconnect("EOF");
         check(desk.take_restored().empty(), "staged answer recovered twice");
     }
@@ -947,7 +959,7 @@ void recovery() {
     desk.disconnect("EOF");
     check(stops == 1, "global disconnect retires the transport");
     admit(desk, rpc, "late");
-    check(desk.auth() == "offline" && desk.threads()[1].entries[0].text == text &&
+    check(desk.auth() == Auth::Offline && desk.threads()[1].entries[0].text == text &&
           desk.threads()[1].entries[0].status == "Unconfirmed" && desk.act("focus", 1).accepted &&
           !desk.act("send", 1, text).accepted && desk.take_output().empty(), "inspect after loss, never replay");
 }

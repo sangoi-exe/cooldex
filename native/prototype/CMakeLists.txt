@@ -11,7 +11,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>")
 
-add_library(desk STATIC desk.cpp turn.cpp activity.cpp prompts.cpp projects.cpp)
+add_library(desk STATIC desk.cpp turn.cpp policy.S activity.cpp activity.S prompts.cpp projects.cpp)
 target_link_libraries(desk PUBLIC cooldex_queue)
 target_include_directories(desk PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(desk SYSTEM PUBLIC "${NLOHMANN_JSON_INCLUDE_DIR}")

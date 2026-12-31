@@ -1,93 +1,54 @@
-#include "studio.h"
+#include "controls.h"
+
+#include <stdexcept>
 
 namespace phosphor {
+namespace {
 
-std::vector<std::pair<Control, Rect>> Studio::controls() const {
-    if (panel.kind == Pane::None) return windowControls();
-    std::vector<std::pair<Control, Rect>> result;
-    const auto& box = panel.box;
-    if (panel.library() && desk.resuming()) return result;
-    result.push_back({{Action::Back, 0, panelSerial}, {box.x + box.w - 114, box.y + 12, 94, 32}});
-    if (panel.library() && !panel.settings)
-        result.push_back({{Action::Settings, 0, panelSerial}, {box.x + box.w - 246, box.y + 12, 124, 32}});
-    for (int i = panel.first; i < panel.first + panel.rows; ++i)
-        result.push_back({{Action::Option, i, panelSerial}, panel.optionBox(i)});
-    return result;
+void append(std::vector<Button>& result, const Button* buttons, int count) {
+    if (count < 0) throw std::logic_error("Control span exceeded");
+    result.insert(result.end(), buttons, buttons + count);
 }
 
-std::vector<std::pair<Control, Rect>> Studio::windowControls() const {
-    std::vector<std::pair<Control, Rect>> result;
+} // namespace
+
+std::vector<Button> Studio::controls() const {
+    if (panel.kind == Pane::None) return windowControls();
+    auto menu = menuFacts(panel);
+    std::vector<Button> buttons(static_cast<size_t>(menu.rows) + 2);
+    int count = phosphor_menu_buttons(&menu, buttons.data(), static_cast<int>(buttons.size()), panelSerial, desk.resuming());
+    if (count < 0) throw std::logic_error("Menu span exceeded");
+    buttons.resize(count);
+    return buttons;
+}
+
+std::vector<Button> Studio::windowControls() const {
+    std::vector<Button> result;
     const auto& area = layout.composer;
-    int right = area.x + area.w;
-    const int mid = layout.width / 2;
-    if (!workspaceOpen) {
-        int y = layout.height / 2 + 19;
-        if (desk.auth() == "signedOut") result.push_back({{Action::Login}, {mid - 124, y, 248, 46}});
-        if (desk.auth() == "waiting") {
-            if (desk.can_copy_login()) result.push_back({{Action::Link}, {mid - 103, y, 206, 42}});
-            result.push_back({{Action::Cancel}, {mid - 103, y + 52, 206, 38}});
-        }
-        return result;
-    }
     const auto& c = session();
-    const int buttonY = area.y + (area.h - 32) / 2;
-    if (desk.can_send())
-        result.push_back({{Action::Submit, 0, desk.current()}, {right - 98, buttonY, 90, 32}});
-    else if (c.hold && !c.main_turn() && !c.offline)
-        result.push_back({{Action::Release, 0, c.hold}, {right - 108, buttonY, 100, 32}});
-    if (desk.can_steer())
-        result.push_back({{Action::Steer, 0, c.running}, {right - 176, buttonY, 80, 32}});
-    if (desk.can_queue())
-        result.push_back({{Action::Queue, 0, c.starting ? c.starting : c.main_turn()}, {right - 88, buttonY, 80, 32}});
-
-    int edge = right;
-    const int bar = area.y - 35;
-    if (c.main_turn() && !c.stopping) {
-        edge -= 94;
-        result.push_back({{Action::Stop, 0, c.main_turn()}, {edge, bar, 94, 30}});
-    }
-    if (!c.prompts.empty()) {
-        edge -= 120;
-        result.push_back({{Action::Pending, 0, c.prompts.front().key}, {edge, bar, 116, 30}});
-    }
-    if (chat().bookmark)
-        result.push_back({{Action::Latest}, {edge - 100, bar, 96, 30}});
-    if (!chat().saved.empty())
-        result.push_back({{Action::Saved}, {right - 120, area.y + area.h + 2, 120, 26}});
-
-    int x = layout.toolEdge();
-    auto tool = [&](Action action, int width) {
-        x -= width;
-        result.push_back({{action}, {x, 7, width - 4, 30}});
+    const auto keys = desk.targets();
+    const WindowFacts facts{
+        .width = layout.width, .height = layout.height, .edge = layout.toolEdge(),
+        .right = area.x + area.w, .top = area.y, .tall = area.h,
+        .open = workspaceOpen, .signedOut = desk.auth() == cooldex::Auth::SignedOut,
+        .waiting = desk.auth() == cooldex::Auth::Waiting, .link = desk.can_copy_login(),
+        .bookmark = chat().bookmark.has_value(), .saved = !chat().saved.empty(),
+        .send = keys.send, .release = keys.release, .steer = keys.steer, .queue = keys.queue,
+        .stop = keys.stop, .pending = c.prompts.empty() ? 0 : c.prompts.front().key, .hasPending = !c.prompts.empty()
     };
-    tool(Action::Help, 44);
-    tool(Action::Project, 102);
-    tool(Action::Sessions, 116);
-    if (layout.width >= 860) {
-        tool(Action::Find, 36);
-        tool(Action::Plus, 32);
-        tool(Action::Scale, 60);
-        tool(Action::Minus, 32);
-    }
-    if (layout.width >= 1040) tool(Action::New, 90);
+    Button buttons[WINDOW_LIMIT];
+    append(result, buttons, phosphor_window_buttons(&facts, buttons, WINDOW_LIMIT));
+    if (!workspaceOpen) return result;
     const auto& posts = chat().posts;
+    const int bottom = layout.feed.y + layout.feed.h;
     for (int i = 0; i < static_cast<int>(posts.size()); ++i) {
         const auto& post = posts[i];
-        int y = topOf(post);
-        const int bottom = layout.feed.y + layout.feed.h;
+        const int y = topOf(post);
         if (y >= bottom) break;
-        if (auto box = copyBox(post); box.w)
-            result.push_back({{Action::Copy, i, desk.current()}, box});
-        if (!post.foldRows) continue;
-        const int top = std::max(y, layout.feed.y);
-        if (top + 20 <= std::min(bottomOf(post), bottom))
-            result.push_back({{Action::Fold, i, desk.current()}, {layout.inset, top, 24, 20}});
-        if (post.hidden()) {
-            const Rect more{layout.messageX(), y + post.textTop + post.foldAt * type.step, layout.textWidth(), type.step};
-            Rect clipped;
-            if (SDL_GetRectIntersection(&layout.feed, &more, &clipped))
-                result.push_back({{Action::More, i, desk.current()}, clipped});
-        }
+        const PostFacts item{desk.current(), i, y, bottomOf(post), layout.feed.y, bottom, layout.inset,
+                             layout.messageX(), layout.textWidth(), type.step, post.textTop, post.foldAt,
+                             post.foldRows, post.hidden(), copyBox(post)};
+        append(result, buttons, phosphor_post_buttons(&item, buttons, POST_LIMIT));
     }
     return result;
 }
@@ -112,7 +73,7 @@ void Studio::activate(Control control) {
     case Action::Help: return show(Pane::Help);
     case Action::Saved: return show(Pane::Drafts);
     case Action::Project:
-        if (c.running || c.starting || desk.auth() != "ready") return flash("Finish the turn before opening another project.");
+        if (!desk.targets().navigate || desk.auth() != cooldex::Auth::Ready) return flash("Finish the turn before opening another project.");
         return show(Pane::Project);
     case Action::Find: return show(Pane::Find);
     case Action::Pending:

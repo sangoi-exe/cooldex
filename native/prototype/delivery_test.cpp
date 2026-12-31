@@ -96,7 +96,7 @@ void interrupted() {
     check(desk.act("queue", 1, "second", c.running).accepted && desk.act("steer", 1, "once", c.running).accepted,
           "more input");
     auto steer = chat.next("turn/steer");
-    check(desk.act("stop", 1, {}, c.running).accepted && !desk.can_queue() && !desk.can_steer(), "stop freezes input");
+    check(desk.act("stop", 1, {}, c.running).accepted && !desk.targets().queue && !desk.targets().steer, "stop freezes input");
     chat.next("turn/interrupt");
     chat.finish("interrupted");
     chat.quiet();
@@ -132,6 +132,24 @@ void failed_start() {
     }
 }
 
+void interrupted_write() {
+    Chat chat;
+    chat.admit();
+    const auto& slot = chat.desk.threads().front();
+    for (int i = 0; i < 2; ++i)
+        check(chat.desk.act("steer", 1, "same", slot.running).accepted, "prepare two distinct interventions");
+    int writes = 0;
+    check(!chat.desk.flush_output([&](const Json&) { return ++writes == 1; }), "only the first intervention left the outbox");
+    chat.finish("completed");
+    check(chat.desk.act("new", 1).accepted, "park the old turn before loss");
+    chat.desk.disconnect("EOF");
+    auto edits = chat.desk.take_restored();
+    const auto& old = chat.desk.threads().front();
+    check(edits.size() == 1 && edits[0].slot == 1 && edits[0].source == Q_PROMPT && edits[0].text == "same" &&
+          old.entries[1].status == "Unconfirmed" && old.entries[2].status == "Returned", "recover only the unwritten occurrence");
+    chat.quiet();
+}
+
 void early_receipt() {
     for (const auto& [thread, client] : {std::pair{"chat", "cooldex-1"}, std::pair{"other", "cooldex-1"},
                                         std::pair{"chat", "cooldex-2"}}) {
@@ -140,7 +158,7 @@ void early_receipt() {
         const auto& c = desk.threads()[0];
         desk.receive({{"method", "item/started"}, {"params", {{"threadId", thread}, {"turnId", "live"},
                       {"item", {{"type", "userMessage"}, {"clientId", client}}}}}});
-        check(!c.main_turn() && c.starting && !desk.can_steer(), "a receipt is not an admission");
+        check(!c.main_turn() && c.starting && !desk.targets().steer, "a receipt is not an admission");
         desk.disconnect("EOF");
         const bool recorded = std::string_view(thread) == "chat" && std::string_view(client) == "cooldex-1";
         check(c.entries.front().status == (recorded ? "Recorded" : "Unconfirmed") &&
@@ -153,5 +171,6 @@ int main() {
     exact_delivery();
     interrupted();
     failed_start();
+    interrupted_write();
     early_receipt();
 }

@@ -2,7 +2,7 @@
 
 [Product decisions and exact references](native-workstation-prd.md#reference-frame) · [Commands](native-workstation-commands.md) · [Interactions](native-workstation-interactions.md) · [Settings](native-workstation-settings.md)
 
-**Recommendation:** keep execution and policy in an authoritative runtime. The native client owns the operator's view and intent. The [assembly reducer](native-queue.md) owns local queue choices. These are distinct jobs. A method in a protocol enum, a feature flag, an installed extension and an action that this caller can use are four different observations.
+**Recommendation:** keep execution and policy in an authoritative runtime. The native client owns the operator's view and intent. The [assembly engine](native-workstation-prd.md#phosphor-engine-boundary) owns local queue choices, action targets, interaction and display decisions. C++20 validates the external data and applies those decisions through the system interfaces. These are distinct jobs. A method in a protocol enum, a feature flag, an installed extension and an action that this caller can use are four different observations.
 
 ## Evaluate the connection first
 

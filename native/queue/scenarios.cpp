@@ -555,6 +555,34 @@ void intervention() {
     t.step({Q_INTERVENE, 1, 2 * QUEUE_ROWS + 3}, {Q_STEER, 10, 2 * QUEUE_ROWS + 3, 2 * QUEUE_ROWS + 3});
 }
 
+void unwritten() {
+    Trace t{{"first", "answer", "once", "later"}};
+    t.step({Q_FOCUS, 1, 1});
+    t.step({Q_ENTER, 1, 1}, {Q_START, 0, 1, 1});
+    t.step({Q_UNWRITTEN, 1, 1}, {Q_RESTORE, 0, 1, 1});
+    t.step({Q_UNWRITTEN, 1, 1});
+    t.step({Q_ENTER, 1, 2, Q_ANSWER}, {Q_START, 0, 2, 2, Q_ANSWER});
+    t.step({Q_RECEIPT, 1, 2});
+    t.step({Q_UNWRITTEN, 1, 2});
+    t.step({Q_JOINED, 1, 2, 10});
+    t.step({Q_INTERVENE, 1, 3}, {}, Q_NOT_WRITABLE);
+    t.step({Q_COMPLETED, 1, 10});
+    t.step({Q_ENTER, 1, 1}, {Q_START, 0, 3, 1});
+    t.recorded_start(3, 11);
+    t.step({Q_INTERVENE, 1, 3, Q_ANSWER}, {Q_STEER, 11, 4, 3, Q_ANSWER});
+    t.step({Q_TAB, 1, 4});
+    t.step({Q_COMPLETED, 1, 11});
+    t.step({Q_FOCUS, 2, 1});
+    t.step({Q_UNWRITTEN, 1, 4}, {Q_RESTORE, 0, 4, 3, Q_ANSWER});
+    t.step({Q_RETIRE, 1}, {Q_RESTORE, 0, 0, 4});
+    t.step({Q_RETIRE, 1});
+    t.step({Q_OBSERVED, 1, 12});
+    t.step({Q_FOCUS, 1, 0});
+    t.step({Q_ESC, 1}, {Q_INTERRUPT, 12, 1});
+    t.step({Q_RETIRE, 1, 1});
+    t.step({Q_RECONNECT, 1, 0}, {}, Q_INVALID);
+}
+
 void full_start() {
     Trace t{std::vector<std::string>(QUEUE_ROWS + 1, "same")};
     t.step({Q_FOCUS, 1, 1});
@@ -587,7 +615,7 @@ int main(int argc, char** argv) {
                      {"refused-start", refused_start}, {"late-start", late_start},
                      {"retry-start", retry_start}, {"interrupt", interrupt},
                      {"disconnect", disconnect}, {"full-start", full_start},
-                     {"intervention", intervention}};
+                     {"intervention", intervention}, {"unwritten", unwritten}};
     for (const auto& scenario : scenarios) {
         if (argc == 1 || (argc == 2 && scenario.name == argv[1])) {
             std::cout << "== " << scenario.name << " ==\n";

@@ -477,7 +477,9 @@ Codex supports running connected app-server and exec-server on different operati
 
 ## Cooldex Root Atlas
 
-- [Phosphor](native/prototype/TRY.md) — `native/prototype/` builds the WSLg client. `main.cpp` drives SDL3 and the private stdio app-server in `transport.cpp`. `desk.cpp` owns account and conversation state. `projects.cpp` reads private defaults, lists and resumes saved projects and checks effective scope. `turn.cpp` binds local sends, one-shot steers and queued text to the assembly reducer and distinguishes automatic main turns from submissions. `activity.cpp` projects commands, edits, per-turn web results and subagent activity across parked conversations. `prompts.cpp` handles decisions. `native/phosphor/` owns rendering, input, the session and folder browser in `library.cpp`, clipboard and the event-driven cart. CTest covers the protocol, history, queue, raster, text, cart and window interactions without a real account.
+- [Phosphor](native/prototype/TRY.md) — `native/prototype/` builds the native WSLg client. `policy.S` derives the available target keys, activity, sign-in transitions and reply actions; `activity.S` settles child and tool events. The C++20 hosts in `desk.cpp`, `turn.cpp`, `activity.cpp`, `prompts.cpp` and `projects.cpp` bind those decisions to payloads, private projects and the effective service scope. `main.cpp` and `transport.cpp` run SDL3 and the private stdio connection.
+
+- [Phosphor engine](docs/native-workstation-prd.md#phosphor-engine-boundary) — `native/phosphor/` contains the paired assembly and C++20 owners for gestures, controls, panel navigation, measured text, selection, scrolling, drawing and the coaster. Shared headers define each System V boundary. CTest exercises the linked client without a real account.
 
 - [Native input queue](docs/native-queue.md) — independent Linux x86-64 CMake target in `native/queue/`. `queue.S` owns delivery decisions; `queue.h` defines the shared layout and `scenarios.cpp` drives and checks the observable effects. This module is not linked to the Rust application.
 

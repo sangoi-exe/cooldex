@@ -1,6 +1,6 @@
 #pragma once
 
-#include "queue.h"
+#include "policy.h"
 
 #include <nlohmann/json.hpp>
 
@@ -29,9 +29,6 @@ struct Entry {
 };
 
 Entry search_entry(const Json& item, bool done, const std::string& origin);
-
-enum class Activity { Idle, Waiting, Streaming, Tool, Decision, Compact, Complete, Stopped };
-enum class PromptKind { Approval, Question, Async };
 
 struct Choice {
     std::string label, value;
@@ -120,12 +117,10 @@ struct AutomaticTurn {
 // conversation until its view is selected, including late child activity.
 using Changes = std::map<size_t, bool>;
 
-struct Conversation {
+struct Conversation : QueueView {
     std::string title = "New conversation";
     std::string thread_id, project;
     ProjectTools project_tools;
-    Word running = 0, starting = 0, stopping = 0, hold = 0;
-    bool offline = false;
     std::vector<Entry> entries;
     Changes changes;
     // More than one occurrence can target a turn. Late recording evidence
@@ -145,7 +140,7 @@ struct Conversation {
     std::map<std::string, Subagent> agents;
 
     bool automatic_target() const { return automatic.has_value(); }
-    Word main_turn() const { return automatic ? automatic->token : running; }
+    Word main_turn() const { return target; }
     size_t add(Entry entry);
     void touch(size_t index, bool replaced = false);
     size_t running_agents() const;
@@ -167,7 +162,7 @@ public:
          std::function<void()> stop_transport, std::function<bool()> transport_ready);
     const std::vector<Conversation>& threads() const { return conversations; }
     Word current() const { return selected; }
-    const std::string& auth() const { return account; }
+    Auth auth() const { return account; }
     const std::string& message() const { return notice; }
     Activity activity() const;
 
@@ -177,9 +172,7 @@ public:
     void refresh_projects();
     Result resume_project(const std::string& id, ProjectTools tools);
     Result open_project(const std::string& path, ProjectTools tools);
-    bool can_steer() const;
-    bool can_queue() const;
-    bool can_send() const;
+    Targets targets() const;
     void dispatch_queued();
     Result act(const std::string& action, Word slot, const std::string& value = {}, Word token = 0);
     void receive(const Json& frame);
@@ -197,18 +190,26 @@ private:
         Word token, slot;
     };
 
+    // Only user text has a recovery slot. A nonzero attempt names a queue
+    // occurrence; a grouped RPC reply carries its answers in the frame itself.
+    struct Outgoing {
+        Json frame;
+        Word slot = 0, attempt = 0;
+    };
+
     std::string profile, work;
     std::function<std::string()> login_blocker;
     std::function<void()> stop_transport;
     std::function<bool()> transport_ready;
-    std::string account = "connecting", notice;
+    Auth account = Auth::Connecting;
+    std::string notice;
     struct PendingLogin {
         std::string id, url;
         bool copy_requested = false;
     } pending_login;
     Word request_id = 0;
     std::map<Word, Request> requests;
-    std::vector<Json> output;
+    std::vector<Outgoing> output;
 
     Book book{};
     Word selected = 1, sequence = 0;
@@ -230,8 +231,7 @@ private:
     bool ready_to_submit() const { return output.empty() && transport_ready(); }
     Result open(Conversation next);
     void request(const std::string& method, Json params, Word token = 0);
-    void read_account();
-    void cancel_login(std::string reason);
+    void login_event(unsigned event);
     void reply(const Request& pending, const Json& frame);
     void project_reply(const Request& pending, const Json& frame);
     Json thread_options(const Conversation& c) const;
@@ -240,10 +240,13 @@ private:
     void request_projects(const std::string& cursor);
     void read_history_page(const Json& page);
     void notify(const Json& frame);
+    unsigned apply(Event event, Effect& effect);
     Effect fact(Event event);
     Result submit(const std::string& text, bool intervene, const Prompt* answer = nullptr);
     void begin_start(Effect effect, std::string text, const Prompt* answer = nullptr);
-    void retire_delivery(Word slot);
+    void retire_delivery(Word slot, bool disconnected);
+    void recover_input(Word slot, Word attempt);
+    void recover_answers(Word slot, const Json& answers);
     void start_turn();
     void observe_wake(Conversation& c, const std::string& id, Word token);
     void replay_early();

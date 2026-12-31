@@ -1,4 +1,4 @@
-#include "studio.h"
+#include "controls.h"
 
 #include <ctime>
 #include <filesystem>
@@ -54,8 +54,9 @@ bool* Panel::projectOption(int index) {
 }
 
 void Studio::settings() {
-    if (desk.library().loading) return flash("Wait for project settings to load.");
-    panel.settings = !panel.settings;
+    const int next = phosphor_settings(desk.library().loading, panel.settings);
+    if (next < 0) return flash("Wait for project settings to load.");
+    panel.settings = next;
     panel.field = !panel.settings;
     panel.scroll = 0;
     composition.clear();
@@ -196,18 +197,14 @@ void Studio::filter() {
 }
 
 void Studio::libraryChoice(int index) {
-    if (desk.resuming()) return;
-    if (index < 0) {
-        if (panel.draft.bytes.empty()) return;
-        for (int i = 0; i < static_cast<int>(panel.actions.size()); ++i) {
-            if (panel.projectOption(i)) continue;
-            if (index >= 0) return flash("Choose a match with ↑ or ↓.");
-            index = i;
-        }
-    }
-    if (index < 0 || index >= static_cast<int>(panel.actions.size())) return;
-    if (auto* option = panel.projectOption(index)) {
-        *option = !*option;
+    auto* option = panel.projectOption(index);
+    auto match = phosphor_match(index, static_cast<int>(panel.actions.size()), panel.settings,
+                                panel.draft.bytes.empty(), desk.resuming(), option ? *option : -1);
+    index = match.index;
+    if (index == MATCH_AMBIGUOUS) return flash("Choose a match with ↑ or ↓.");
+    if (index < 0) return;
+    if (option) {
+        *option = match.toggle;
         panel.toolsEdited = true;
         panel.focus = index;
         return libraryChanged();

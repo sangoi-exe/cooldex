@@ -250,6 +250,17 @@ struct Image {
     }
 };
 
+void empty_review() {
+    Window w;
+    Image idle, opened, synced;
+    idle.full(w.studio);
+    w.key(SDLK_F8);
+    opened.full(w.studio);
+    w.studio.sync();
+    synced.full(w.studio);
+    expect(!(opened == idle) && synced == opened, "an unchanged empty inbox must stay visible");
+}
+
 Json pending_history(Window& w) {
     w.key(SDLK_F2);
     w.reply({{"layers", Json::array()}});
@@ -312,8 +323,7 @@ void resume_exit() {
     }
 }
 
-void resume_quarantined() {
-    Window w;
+int quarantine(Window& w) {
     w.project_turn({.subagents = true});
     w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
     w.studio.sync();
@@ -331,7 +341,14 @@ void resume_quarantined() {
     w.desk.receive({{"id", start.front().at("id")}, {"error", {{"code", -32603}}}});
     w.studio.sync();
     const auto& old = w.desk.threads()[1];
-    expect(old.offline && old.automatic && old.queued.empty() && w.desk.auth() == "ready", "slot-only quarantine");
+    expect(old.offline && old.automatic && old.queued.empty() && w.desk.auth() == cooldex::Auth::Ready, "slot-only quarantine");
+    return savedCaret;
+}
+
+void resume_quarantined() {
+    Window w;
+    const int savedCaret = quarantine(w);
+    const auto& old = w.desk.threads()[1];
     const auto page = pending_history(w);
     const int pickerY = w.studio.caretArea().y;
     w.receive("turn/completed", {{"turn", {{"id", "wake"}, {"status", "completed"}}}});
@@ -348,6 +365,59 @@ void resume_quarantined() {
     w.key(SDLK_RETURN);
     expect(w.desk.current() == 2 && w.studio.caretArea().x == savedCaret && w.desk.take_output().empty(),
            "second edit must be recoverable in the retired slot");
+}
+
+void refused_history() {
+    for (bool covered : {false, true}) {
+        Window w;
+        quarantine(w);
+        const auto editor = w.studio.caretArea();
+        const auto page = pending_history(w);
+        const int filterX = w.studio.caretArea().x;
+        if (covered) w.key(SDLK_Q, SDL_KMOD_CTRL);
+        w.desk.receive({{"id", page.at("id")}, {"error", {{"code", -32603}}}});
+        w.studio.sync();
+        if (covered) {
+            expect(w.studio.quitting(), "the refusal replaced Exit");
+            w.key(SDLK_ESCAPE);
+        }
+        const auto filter = w.studio.caretArea();
+        expect(filter.y != editor.y && filter.x == filterX && w.desk.current() == 2 &&
+               !w.desk.library().error.empty() && w.desk.take_output().empty(), "the failed picker or its filter disappeared");
+        w.key(SDLK_ESCAPE);
+        w.key(SDLK_F, SDL_KMOD_CTRL);
+        w.type("needle");
+        const auto find = w.studio.caretArea();
+        w.receive("turn/completed", {{"turn", {{"id", "wake"}, {"status", "completed"}}}});
+        w.studio.sync();
+        expect(w.studio.caretArea().y == find.y && w.studio.caretArea().x == find.x, "a wake dismissed Find");
+        w.desk.disconnect("EOF");
+        w.studio.sync();
+        expect(w.studio.caretArea().y == editor.y, "real connection loss left the panel open");
+    }
+}
+
+void unwritten_answer() {
+    for (bool idle : {false, true}) {
+        Window w;
+        w.project_question();
+        if (idle) w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "completed"}}}});
+        w.studio.sync();
+        const auto empty = w.studio.caretArea();
+        w.key(SDLK_F8);
+        w.type("north");
+        w.key(SDLK_RETURN);
+        expect(!w.desk.flush_output([](const Json&) { return false; }), "answer never reached the outbox");
+        w.desk.disconnect("EOF");
+        w.studio.sync();
+        expect(w.studio.caretArea().x == empty.x, "a bare answer replaced the main prompt");
+        w.key(SDLK_F7);
+        for (int i = 0; i < 2; ++i) {
+            w.key(SDLK_DOWN);
+            w.key(SDLK_RETURN);
+        }
+        expect(w.studio.caretArea().x == empty.x + 5 * empty.w && w.desk.take_output().empty(), "answer not recoverable through F7");
+    }
 }
 
 void parked_refusal() {
@@ -723,7 +793,8 @@ int main() {
     }
     int failures = 0;
     for (auto test : {project_clicks, project_keys, delayed_defaults, approval_clicks, held_send, steer_and_queue,
-                      resume_exit, resume_quarantined, parked_refusal, session_status, late_session_title, copy_hover,
+                      empty_review, resume_exit, resume_quarantined, refused_history, unwritten_answer, parked_refusal,
+                      session_status, late_session_title, copy_hover,
                       folded_output, disappearing_fold, parked_search,
                       parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection}) {
         try {

@@ -46,6 +46,8 @@ cooldex_queue_step:
     je .Lfocus
     cmp rax, Q_DISCONNECT
     je .Ldisconnect
+    cmp rax, Q_RETIRE
+    je .Lretire
     cmp rax, Q_RECONNECT
     je .Lreconnect
     cmp rax, Q_INTERRUPT_REFUSED
@@ -54,6 +56,10 @@ cooldex_queue_step:
     je .Lobserved
     cmp rax, Q_STARTED
     je .Lstarted
+    cmp rax, Q_JOINED
+    je .Lstarted
+    cmp rax, Q_UNWRITTEN
+    je .Lsettle
     cmp rax, Q_RECEIPT
     je .Lsettle
     cmp rax, Q_REJECT
@@ -70,6 +76,12 @@ cooldex_queue_step:
     mov rcx, [rsi + EVENT_THREAD]
     cmp [rdi + BOOK_SELECTED], rcx
     jne .Lread_only
+    // A retired sender can still observe and stop an automatic turn.
+    cmp rax, Q_ESC
+    jne .Lcheck_writable
+    cmp qword ptr [r8 + THREAD_OFFLINE], 2
+    je .Lesc
+.Lcheck_writable:
     cmp qword ptr [rdi + BOOK_WRITABLE], 0
     je .Lread_only
     cmp qword ptr [r8 + THREAD_OFFLINE], 0
@@ -107,6 +119,8 @@ cooldex_queue_step:
     jmp .Lappend
 
 .Lintervene:
+    cmp qword ptr [r8 + THREAD_AUTOMATIC], 0
+    jne .Lread_only
     cmp qword ptr [r8 + THREAD_RUNNING], 0
     je .Lread_only
     cmp qword ptr [r8 + THREAD_INTERRUPT], 0
@@ -166,7 +180,30 @@ cooldex_queue_step:
     mov [rdi + BOOK_SELECTED], rcx
     jmp .Lok
 
+// Permanent retirement is not a reconnectable outage. Return one never-sent
+// occurrence per call, even on a parked thread with unsettled transmissions.
+.Lretire:
+    cmp rcx, 1
+    ja .Linvalid
+    mov qword ptr [r8 + THREAD_START], 0
+    mov qword ptr [r8 + THREAD_OFFLINE], 2
+    test rcx, rcx
+    jz .Ldrain
+    mov qword ptr [r8 + THREAD_RUNNING], 0
+    mov qword ptr [r8 + THREAD_AUTOMATIC], 0
+    mov qword ptr [r8 + THREAD_INTERRUPT], 0
+.Ldrain:
+    cmp r11, r10
+    je .Lok
+    cmp qword ptr [r11 + ROW_PHASE], QUEUED
+    je .Lreturn_edit
+    cmp qword ptr [r11 + ROW_PHASE], UNSENT
+    je .Lreturn_edit
+    add r11, ROW_SIZE
+    jmp .Ldrain
 .Ldisconnect:
+    cmp qword ptr [r8 + THREAD_OFFLINE], 2
+    je .Linvalid
     mov qword ptr [r8 + THREAD_OFFLINE], 1
 .Lmark_lost:
     cmp r11, r10
@@ -181,6 +218,8 @@ cooldex_queue_step:
     jmp .Lmark_lost
 .Lreconnect:
     // Replay the missing turn events first. A new socket cannot replace a turn.
+    cmp qword ptr [r8 + THREAD_OFFLINE], 2
+    je .Linvalid
     cmp [r8 + THREAD_RUNNING], rcx
     jne .Linvalid
     mov qword ptr [r8 + THREAD_OFFLINE], 0
@@ -202,6 +241,7 @@ cooldex_queue_step:
     cmp qword ptr [r8 + THREAD_RUNNING], 0
     jne .Lok
     mov [r8 + THREAD_RUNNING], rcx
+    mov [r8 + THREAD_AUTOMATIC], rcx
     jmp .Lok
 
 .Lstarted:
@@ -214,8 +254,12 @@ cooldex_queue_step:
     jmp .Lseek_attempt
 .Ladmit:
     mov qword ptr [r8 + THREAD_START], 0
+    cmp rax, Q_JOINED
     mov rax, [rsi + EVENT_DETAIL]
     mov [r8 + THREAD_RUNNING], rax
+    jne .Ladmitted_target
+    mov [r8 + THREAD_AUTOMATIC], rax
+.Ladmitted_target:
     // Only admission of the first retry ends protection. While it was in
     // flight, peer receipts could still compact the rows or cancel siblings.
     mov rcx, [r11 + ROW_COHORT]
@@ -293,6 +337,8 @@ cooldex_queue_step:
 .Lfound:
     cmp rax, Q_STARTED
     je .Ladmit
+    cmp rax, Q_JOINED
+    je .Ladmit
     cmp qword ptr [r11 + ROW_PHASE], RECORDED
     je .Lok
     cmp rax, Q_RECEIPT
@@ -304,11 +350,22 @@ cooldex_queue_step:
     mov qword ptr [r11 + ROW_UNCERTAIN], 0
     jmp .Lok
 .Lnot_recorded:
+    cmp rax, Q_UNWRITTEN
+    je .Lunwritten
     cmp rax, Q_REJECT
     je .Lrejected
     // Uncertainty blocks delivery without deciding which interruption owns the edit.
     mov qword ptr [r11 + ROW_UNCERTAIN], 1
     jmp .Lok
+.Lunwritten:
+    // Before byte one, a lost attempt is a draft, not a server rejection:
+    // no hold, retry or change to the target of an intervention.
+    cmp qword ptr [r11 + ROW_PHASE], ONE_SHOT
+    je .Lreturn_intervention
+    cmp qword ptr [r11 + ROW_PHASE], STARTING
+    jne .Lok
+    mov qword ptr [r8 + THREAD_START], 0
+    jmp .Lreturn_intervention
 .Lrejected:
     cmp qword ptr [r11 + ROW_PHASE], ONE_SHOT
     je .Lreturn_intervention
@@ -335,6 +392,7 @@ cooldex_queue_step:
     cmp [r8 + THREAD_RUNNING], rcx
     jne .Lok
     mov qword ptr [r8 + THREAD_RUNNING], 0
+    mov qword ptr [r8 + THREAD_AUTOMATIC], 0
     mov qword ptr [r8 + THREAD_INTERRUPT], 0
     cmp rax, Q_COMPLETED
     je .Lnormal
@@ -474,6 +532,10 @@ cooldex_queue_step:
     add r11, ROW_SIZE
     jmp .Lshift
 .Lremoved:
+    cmp qword ptr [rsi + EVENT_KIND], Q_UNWRITTEN
+    je .Lrestore
+    cmp qword ptr [rsi + EVENT_KIND], Q_RETIRE
+    je .Lrestore
     cmp qword ptr [rsi + EVENT_KIND], Q_REJECT
     je .Lrestore
     cmp qword ptr [rsi + EVENT_KIND], Q_POLL
@@ -538,5 +600,31 @@ cooldex_queue_step:
     ret
     .cfi_endproc
 .size cooldex_queue_step, .-cooldex_queue_step
+
+.globl cooldex_queue_view
+.type cooldex_queue_view, @function
+// Called with the same validated slot as the preceding event.
+cooldex_queue_view:
+    .cfi_startproc
+    dec rsi
+    imul rsi, rsi, THREAD_SIZE
+    lea rdi, [rdi + rsi + BOOK_THREADS]
+    mov rax, [rdi + THREAD_RUNNING]
+    mov [rdx + VIEW_TARGET], rax
+    xor ecx, ecx
+    cmp qword ptr [rdi + THREAD_AUTOMATIC], 0
+    cmovne rax, rcx
+    mov [rdx + VIEW_RUNNING], rax
+    mov rax, [rdi + THREAD_START]
+    mov [rdx + VIEW_STARTING], rax
+    mov rax, [rdi + THREAD_INTERRUPT]
+    mov [rdx + VIEW_STOPPING], rax
+    mov rax, [rdi + THREAD_HOLD]
+    mov [rdx + VIEW_HOLD], rax
+    cmp qword ptr [rdi + THREAD_OFFLINE], 0
+    setne [rdx + VIEW_OFFLINE]
+    ret
+    .cfi_endproc
+.size cooldex_queue_view, .-cooldex_queue_view
 
 .section .note.GNU-stack,"",@progbits

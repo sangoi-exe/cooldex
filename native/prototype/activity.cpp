@@ -1,10 +1,14 @@
-#include "desk.h"
+#include "activity.h"
 
 #include <algorithm>
 #include <utility>
 
 namespace cooldex {
 namespace {
+using Phase = AgentTurn::Phase;
+static_assert(sizeof(Phase) == 4 && static_cast<int>(Phase::Running) == CHILD_RUNNING &&
+              static_cast<int>(Phase::ReportedComplete) == CHILD_REPORTED && static_cast<int>(Phase::Closed) == CHILD_CLOSED);
+
 void describe_changes(Entry& entry, const Json& changes) {
     std::string text;
     std::vector<FileSpan> files;
@@ -81,9 +85,11 @@ std::string search_text(const Json& item, bool done) {
 std::optional<size_t> search_event(Conversation& c, Searches& calls, const Json& item, bool done, const std::string& origin) {
     const auto& id = item.at("id").get_ref<const std::string&>();
     auto pos = calls.find(id);
-    if (pos != calls.end() && (pos->second.finished || !done)) return {};
+    const bool known = pos != calls.end();
+    const auto effect = cooldex_stream_step(known, known && !pos->second.finished, done ? STREAM_END : STREAM_START);
+    if (effect == STREAM_IGNORE) return {};
     auto entry = search_entry(item, done, origin);
-    if (pos == calls.end()) {
+    if (effect == STREAM_CREATE) {
         const auto row = c.add(std::move(entry));
         calls.emplace(id, Search{row, done});
         return row;
@@ -108,14 +114,29 @@ std::string agent_label(const Subagent& agent) {
     return agent.model.empty() ? agent.path : agent.path + "  ·  " + agent.model;
 }
 
-void finish_child(Conversation& c, AgentTurn& run, std::optional<std::string> terminal_status) {
-    if (run.phase == AgentTurn::Phase::Closed) return;
-    settle_searches(c, run.searches);
-    // The parent's success notice identifies a child, not which run succeeded.
-    // Only a terminal for this run can supersede it, not a transport loss.
-    if (terminal_status || run.phase == AgentTurn::Phase::Running)
-        c.entries[run.entry].status = terminal_status.value_or("Unconfirmed");
-    run.phase = AgentTurn::Phase::Closed;
+unsigned child_terminal(const Json& status) {
+    if (status == "completed") return CHILD_SUCCESS;
+    if (status == "interrupted") return CHILD_INTERRUPT;
+    if (status == "failed") return CHILD_FAILURE;
+    return CHILD_UNKNOWN;
+}
+
+void update_child(Conversation& c, AgentTurn& run, unsigned event) {
+    const auto effect = cooldex_child_step(&run.phase, event);
+    if (effect == CHILD_IGNORE) return;
+    auto& label = c.entries[run.entry].status;
+    if (effect == CHILD_COMPLETED) {
+        label = "Completed";
+    } else if (effect == CHILD_STARTED) {
+        label = "Running";
+    } else if (effect == CHILD_INTERRUPTED) {
+        label = "Interrupted";
+    } else if (effect == CHILD_FAILED) {
+        label = "Failed";
+    } else if (effect == CHILD_UNCONFIRMED) {
+        label = "Unconfirmed";
+    }
+    if (run.phase == Phase::Closed) settle_searches(c, run.searches);
     c.touch(run.entry);
 }
 
@@ -123,7 +144,7 @@ void reject_launch(Conversation& c, Subagent& agent, const std::string& id) {
     auto& run = agent.turns[id];
     run = std::move(*agent.launch);
     agent.launch.reset();
-    finish_child(c, run, "Failed");
+    update_child(c, run, CHILD_FAILURE);
 }
 } // namespace
 
@@ -136,10 +157,7 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
         auto it = c.agents.find(thread);
         if (it != c.agents.end() && it->second.launch && it->second.launch->root == root) {
             // The child listener can still be draining its own turns and searches.
-            auto& launch = *it->second.launch;
-            launch.phase = AgentTurn::Phase::ReportedComplete;
-            c.entries[launch.entry].status = "Completed";
-            c.touch(launch.entry);
+            update_child(c, *it->second.launch, CHILD_PARENT_COMPLETE);
         }
         return;
     }
@@ -156,12 +174,16 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
     auto rejected = unlinked_rejections.extract(thread);
     if (!rejected.empty() && !agent.turns.contains(rejected.mapped())) {
         // A follow-up may already have its own row by the time the name arrives.
-        auto row = c.add({"subagent", agent_label(agent), "Failed"});
-        agent.turns.emplace(rejected.mapped(), AgentTurn{root, row, AgentTurn::Phase::Closed, {}});
+        auto row = c.add({"subagent", agent_label(agent), ""});
+        auto& run = agent.turns[rejected.mapped()];
+        run.root = root;
+        run.entry = row;
+        update_child(c, run, CHILD_FAILURE);
     }
-    if (agent.turns.empty()) {
+    Phase phase = Phase::Running;
+    if (cooldex_child_step(&phase, CHILD_LAUNCH, !agent.turns.empty()) == CHILD_STARTING) {
         size_t row = c.add({"subagent", agent_label(agent), "Starting"});
-        agent.launch = AgentTurn{root, row, AgentTurn::Phase::Running, {}};
+        agent.launch = AgentTurn{root, row, phase, {}};
     } else {
         // The child's stream and the parent's spawn notice have different listeners.
         for (const auto& [id, run] : agent.turns) {
@@ -196,8 +218,8 @@ void Desk::stop_observing(Conversation& c) {
         stream->reset();
     }
     for (auto& [thread, agent] : c.agents) {
-        if (agent.launch) finish_child(c, *agent.launch, std::nullopt);
-        for (auto& [id, run] : agent.turns) finish_child(c, run, std::nullopt);
+        if (agent.launch) update_child(c, *agent.launch, CHILD_LOST);
+        for (auto& [id, run] : agent.turns) update_child(c, run, CHILD_LOST);
     }
 }
 
@@ -246,18 +268,8 @@ void Desk::child_event(const Json& frame) {
                 }
                 run.root = root;
             }
-            if (run.root != root || run.phase == AgentTurn::Phase::Closed) return;
-            if (method == "turn/started") {
-                if (run.phase == AgentTurn::Phase::ReportedComplete) return;
-                c.entries[run.entry].status = "Running";
-                c.touch(run.entry);
-            } else {
-                const auto& status = turn.at("status");
-                if (status == "completed") finish_child(c, run, "Completed");
-                else if (status == "interrupted") finish_child(c, run, "Interrupted");
-                else if (status == "failed") finish_child(c, run, "Failed");
-                else finish_child(c, run, "Unconfirmed");
-            }
+            if (run.root != root) return;
+            update_child(c, run, method == "turn/started" ? CHILD_START : child_terminal(turn.at("status")));
             return;
         }
     } else if (method == "item/started" || method == "item/completed") {
@@ -305,8 +317,9 @@ void TurnActivity::tool_event(Conversation& c, const Json& frame) {
     const auto& params = frame.at("params");
     if (method == "item/commandExecution/outputDelta" || method == "item/fileChange/patchUpdated") {
         const auto& id = params.at("itemId").get_ref<const std::string&>();
-        if (!active_tools.contains(id)) return;
-        auto index = tools.at(id);
+        auto pos = tools.find(id);
+        if (cooldex_stream_step(pos != tools.end(), active_tools.contains(id), STREAM_DELTA) == STREAM_IGNORE) return;
+        auto index = pos->second;
         auto& entry = c.entries[index];
         if (method == "item/commandExecution/outputDelta" && entry.role == "command") {
             entry.text += params.at("delta").get_ref<const std::string&>();
@@ -333,9 +346,14 @@ void TurnActivity::tool_event(Conversation& c, const Json& frame) {
     }
     if (kind != "commandExecution" && kind != "fileChange") return;
     const auto& id = item.at("id").get_ref<const std::string&>();
-    auto [pos, inserted] = tools.emplace(id, c.entries.size());
-    if (!inserted && (!done || !active_tools.contains(id))) return;
-    if (inserted) c.add({kind == "fileChange" ? "file" : "command", "", "In progress"});
+    auto pos = tools.find(id);
+    const auto effect = cooldex_stream_step(pos != tools.end(), active_tools.contains(id), done ? STREAM_END : STREAM_START);
+    if (effect == STREAM_IGNORE) return;
+    const bool inserted = effect == STREAM_CREATE;
+    if (inserted) {
+        auto row = c.add({kind == "fileChange" ? "file" : "command", "", "In progress"});
+        pos = tools.emplace(id, row).first;
+    }
     auto& entry = c.entries[pos->second];
     if (kind == "fileChange") {
         describe_changes(entry, item.at("changes"));
