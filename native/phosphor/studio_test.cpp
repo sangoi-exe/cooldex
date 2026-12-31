@@ -103,6 +103,13 @@ void exit_during_account_check() {
     expect(w.desk.threads().at(1).project_tools.web && w.desk.take_output().empty(), "first project ignored the private default");
 }
 
+void compose(Window& w, const char* text) {
+    SDL_Event event{};
+    event.edit.type = SDL_EVENT_TEXT_EDITING;
+    event.edit.text = text;
+    w.studio.event(event);
+}
+
 void unavailable_folder() {
     const auto profile = (std::filesystem::current_path() / "profile").string();
     Window w(Launch::Sessions, profile), blank(Launch::Sessions, profile);
@@ -112,6 +119,11 @@ void unavailable_folder() {
     opened.full(w.studio);
     control.full(blank.studio);
     expect(opened == control, "the session filter hid the filesystem root after a failed browse");
+    Window composing(Launch::Sessions, profile);
+    compose(composing, "partial");
+    composing.library_row(1);
+    opened.full(composing.studio);
+    expect(opened == control, "the prior composition leaked into an unavailable folder");
     w.library_row(0);
     browsed.full(w.studio);
     expect(!(opened == browsed) && w.desk.current() == 1 && w.desk.take_output().empty(), "filesystem root is not selectable");
@@ -186,6 +198,45 @@ void answer_during_wake() {
            "fresh answer did not target the original question");
 }
 
+void answer_during_recovery() {
+    Window w;
+    w.project_question();
+    w.studio.sync();
+    w.type("later");
+    const int returned = w.studio.caretArea().x;
+    w.key(SDLK_TAB);
+    w.type("keep");
+    const int original = w.studio.caretArea().x;
+    w.key(SDLK_ESCAPE);
+    expect(w.desk.take_output().at(0).at("method") == "turn/interrupt", "interrupt before queue recovery");
+    w.key(SDLK_F8);
+    w.type("north");
+    w.ready = false;
+    w.receive("turn/completed", {{"turn", {{"id", "turn"}, {"status", "interrupted"}}}});
+    w.desk.dispatch_queued();
+    w.studio.sync();
+    expect(w.desk.targets().poll && !w.desk.targets().send, "the unpolled edit must block submission");
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 574, 1);
+    w.ready = true;
+    w.desk.dispatch_queued();
+    w.studio.sync();
+    expect(w.desk.targets().send, "recovery must reopen submission");
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 574, 1);
+    w.button(SDL_EVENT_MOUSE_BUTTON_DOWN, 540, 574, 2);
+    w.button(SDL_EVENT_MOUSE_BUTTON_UP, 540, 574, 2);
+    expect(w.desk.take_output().empty(), "a held answer became a new turn when the queue drained");
+    w.click(540, 574);
+    const auto calls = w.desk.take_output();
+    expect(calls.size() == 1 && calls[0].at("method") == "turn/start" && calls[0].at("params").at("inputSource") == "asyncQuestionAnswer" &&
+           w.desk.threads()[1].entries.back().text == "north" && w.studio.caretArea().x == original,
+           "a fresh answer must leave the composer alone");
+    w.key(SDLK_F7);
+    w.last_option(1);
+    w.key(SDLK_DOWN);
+    w.key(SDLK_RETURN);
+    expect(w.studio.caretArea().x == returned && w.desk.take_output().empty(), "the queued edit did not reach F7");
+}
+
 void steer_and_queue() {
     for (bool mouse : {false, true}) {
         Window w;
@@ -221,7 +272,7 @@ void empty_review() {
     expect(!(opened == idle) && synced == opened, "an unchanged empty inbox must stay visible");
 }
 
-Json pending_history(Window& w) {
+Json saved_session(Window& w) {
     w.key(SDLK_F2);
     w.reply({{"layers", Json::array()}});
     Json saved{{"id", "saved"}, {"name", "Saved session"}, {"cwd", w.folder}, {"updatedAt", 123},
@@ -230,6 +281,31 @@ Json pending_history(Window& w) {
     w.reply({{"data", Json::array({saved})}, {"nextCursor", nullptr}});
     w.studio.sync();
     w.type("Saved session");
+    return saved;
+}
+
+void composition_before_resume() {
+    Window w, blank;
+    for (auto* window : {&w, &blank}) {
+        saved_session(*window);
+        if (window == &w) compose(w, "partial");
+        window->library_row(0);
+        expect(window->desk.resuming(), "pointer did not select the saved session");
+    }
+    Image locked, control;
+    locked.full(w.studio);
+    control.full(blank.studio);
+    compose(w, "");
+    w.refuse(w.desk.take_output().at(0));
+    w.studio.sync();
+    const auto filter = w.studio.caretArea();
+    w.key(SDLK_ESCAPE);
+    expect(locked == control && !w.desk.library().error.empty() && w.studio.caretArea().y != filter.y,
+           "the previous composition survived the lock or blocked Escape after refusal");
+}
+
+Json pending_history(Window& w) {
+    auto saved = saved_session(w);
     w.key(SDLK_RETURN);
     saved["status"]["type"] = "idle";
     saved["canAcceptDirectInput"] = true;
@@ -339,10 +415,7 @@ void refused_history() {
         w.type("noise");
         w.key(SDLK_BACKSPACE);
         w.click(72, w.studio.caretArea().y + 5);
-        SDL_Event ime{};
-        ime.edit.type = SDL_EVENT_TEXT_EDITING;
-        ime.edit.text = "more";
-        w.studio.event(ime);
+        compose(w, "more");
         attempted.full(w.studio);
         expect(locked == attempted, "text, composition or a field click changed the locked browser");
         if (covered) w.key(SDLK_Q, SDL_KMOD_CTRL);
@@ -474,6 +547,35 @@ void open_draft_list() {
     expect(w.studio.caretArea().x == end && w.desk.take_output().empty(), "F7 missed a new draft until reopening");
 }
 
+void open_drafts_on_loss() {
+    for (bool latest : {false, true}) {
+        Window w;
+        w.project_question();
+        w.studio.sync();
+        const auto empty = w.studio.caretArea();
+        w.type("earlier");
+        w.key(SDLK_RETURN);
+        const auto sent = w.desk.take_output().at(0);
+        w.type("keep");
+        w.refuse(sent);
+        w.studio.sync();
+        w.key(SDLK_F8);
+        w.type("north");
+        w.key(SDLK_ESCAPE);
+        w.key(SDLK_F7);
+        w.key(SDLK_DOWN); // Select the earlier draft before the list grows.
+        w.desk.disconnect("EOF");
+        w.studio.sync();
+        if (latest) w.key(SDLK_DOWN);
+        w.key(SDLK_RETURN);
+        w.key(SDLK_DOWN);
+        w.key(SDLK_RETURN);
+        const int cells = latest ? 5 : 7;
+        expect(w.studio.caretArea().x == empty.x + cells * empty.w && w.desk.take_output().empty(),
+               "EOF lost the existing selection or the recovered answer in the open list");
+    }
+}
+
 void session_status() {
     Window w;
     w.project_turn();
@@ -538,6 +640,21 @@ void copy_hover() {
     w.studio.sync();
     partial.draw(w.studio);
     expect(copyArea(partial) == latest, "turn completion lost a stationary hover");
+    w.key(SDLK_F1);
+    partial.draw(w.studio);
+    event.motion.y = 50;
+    w.studio.event(event);
+    partial.draw(w.studio);
+    full.full(w.studio);
+    expect(partial == full && copyArea(partial) == quiet, "an older Copy stayed visible under Help");
+    event.motion.y = 100;
+    w.studio.event(event);
+    partial.draw(w.studio);
+    full.full(w.studio);
+    expect(partial == full && copyArea(partial) == quiet, "Help exposed an inactive Copy on motion");
+    w.key(SDLK_ESCAPE);
+    partial.draw(w.studio);
+    expect(copyArea(partial) == latest, "closing Help lost the current hover");
     event.motion.y = 200;
     w.studio.event(event);
     partial.draw(w.studio);
@@ -816,8 +933,9 @@ void boundary_selection() {
 int main() {
     return phosphor::test::runWindowTests({
         project_clicks, project_keys, delayed_defaults, exit_during_account_check, unavailable_folder, approval_clicks,
-        held_send, returned_during_press, answer_during_wake, steer_and_queue, empty_review, resume_exit,
-        resume_quarantined, refused_history, unwritten_answer, parked_refusal, refused_answer_loss, open_draft_list,
+        held_send, returned_during_press, answer_during_wake, answer_during_recovery, steer_and_queue, empty_review, resume_exit,
+        resume_quarantined, composition_before_resume, refused_history, unwritten_answer, parked_refusal, refused_answer_loss,
+        open_draft_list, open_drafts_on_loss,
         session_status, late_session_title, copy_hover, folded_output, disappearing_fold, parked_search,
         parked_wake, joined_wake, unsent_prompt, delayed_wake_terminal, concurrent_output, search_during_output, boundary_selection
     });

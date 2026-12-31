@@ -216,7 +216,7 @@ void Studio::sync() {
     while (chats.size() < desk.threads().size()) chats.emplace_back();
     const auto& c = session();
     auto& view = chat();
-    State state{desk.current(), c.starting, c.running, c.stopping, c.hold,
+    State state{desk.current(), c.starting, c.running, c.stopping, c.hold, desk.targets(),
                 c.offline, desk.activity(), desk.auth(), desk.message(), {}};
     for (const auto& pending : c.prompts) state.requests.push_back(pending.key);
     for (size_t i = 0; i < desk.threads().size(); ++i) {
@@ -234,10 +234,6 @@ void Studio::sync() {
     libraryRevision = desk.library().revision;
     attaching = desk.resuming();
     if (state.work != seen.work) {
-        if (state.work[state.slot - 1].automatic != seen.work[state.slot - 1].automatic) {
-            cancelPointer();
-            focus = {};
-        }
         seen.work = state.work;
         refresh();
     }
@@ -295,8 +291,8 @@ void Studio::sync() {
         refresh();
     }
     if (seen != state) {
-        if (seen.running != state.running || seen.starting != state.starting || seen.stopping != state.stopping)
-            cancelPointer();
+        // Draining an interrupted queue can enable an answer without changing the turn.
+        if (seen.targets != state.targets) cancelPointer();
         seen = std::move(state);
         focus = {};
         refresh();

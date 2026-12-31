@@ -185,6 +185,7 @@ private:
     };
     struct State {
         Word slot, starting, running, stopping, hold;
+        cooldex::Targets targets;
         bool offline;
         cooldex::Activity activity;
         cooldex::Auth auth;

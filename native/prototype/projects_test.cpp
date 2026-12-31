@@ -147,6 +147,32 @@ void browse_and_resume() {
     check(desk.act("send", 2, "continue").accepted && next(desk, "turn/start").at("params").at("threadId") == "b", "continue exact thread");
 }
 
+void resumed_child_rejection() {
+    for (bool errorFirst : {false, true}) {
+        auto desk = connected();
+        reply(desk, list(desk, Json::array()), {{"data", Json::array({record("b")})}, {"nextCursor", nullptr}});
+        check(desk.resume_project("b", {.subagents = true}).accepted, "resume with subagents");
+        Json child{{"type", "subAgentActivity"}, {"kind", "started"}, {"id", "old"},
+                   {"agentThreadId", "child"}, {"agentPath", "/root/reader"}};
+        reply(desk, next(desk, "thread/resume"), resumed(page("old", Json::array({child}))));
+        const auto& c = desk.threads().at(1);
+        check(c.agents.empty() && c.entries.size() == 1, "history must not create a live child");
+        check(desk.act("send", 2, "follow up").accepted, "contact the restored child");
+        reply(desk, next(desk, "turn/start"), {{"turn", {{"id", "new"}, {"rootTurnId", "new"}, {"status", "inProgress"}}}});
+        child.update({{"kind", "interacted"}, {"id", "note"}});
+        Json failure{{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "rejected"}, {"willRetry", false}}}};
+        if (errorFirst) desk.receive(failure);
+        desk.receive({{"method", "item/completed"}, {"params", {{"threadId", "b"}, {"turnId", "new"}, {"item", child}}}});
+        if (!errorFirst) {
+            check(c.entries.size() == 2 && !c.running_agents(), "a message alone cannot start a child");
+            desk.receive(failure);
+        }
+        check(c.entries.size() == 3 && c.entries[0].status == "Reported: started" &&
+              c.entries[2].text == "/root/reader" && c.entries[2].status == "Failed" && !c.running_agents(),
+              "first rejected follow-up was lost after cold resume");
+    }
+}
+
 void refreshed_titles() {
     auto desk = connected();
     reply(desk, list(desk, Json::array()), {{"data", Json::array({record("b")})}, {"nextCursor", nullptr}});
@@ -195,6 +221,7 @@ void failure_isolation() {
 int main() {
     defaults();
     browse_and_resume();
+    resumed_child_rejection();
     refreshed_titles();
     failure_isolation();
 }

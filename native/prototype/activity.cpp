@@ -178,10 +178,15 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
         }
         return;
     }
-    if (kind != "started") return;
+    // A live message can identify a restored child without a new spawn.
+    // Messages addressed back to the project do not name a child.
+    const bool started = kind == "started";
+    if (!started && (kind != "interacted" || thread == c.thread_id)) return;
     auto& agent = c.agents[thread];
-    agent.path = item.at("agentPath").get<std::string>();
-    agent.model = text_field(item, "model");
+    const auto& path = item.at("agentPath").get_ref<const std::string&>();
+    if (!started && agent.path == path) return;
+    agent.path = path;
+    if (started) agent.model = text_field(item, "model");
     for (auto row : agent.unnamed_searches) {
         c.entries[row].text.replace(0, thread.size(), agent.path);
         c.touch(row, true);
@@ -189,10 +194,9 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
     agent.unnamed_searches.clear();
     if (agent.launch) return;
     Phase phase = Phase::Running;
-    if (cooldex_child_step(&phase, CHILD_LAUNCH, !agent.turns.empty()) == CHILD_STARTING) {
+    if (started && cooldex_child_step(&phase, CHILD_LAUNCH, !agent.turns.empty()) == CHILD_STARTING) {
         size_t row = c.add({"subagent", agent_label(agent), "Starting"});
         agent.launch = AgentTurn{root, row, phase, {}};
-        bind_rejections(c, agent, thread, unlinked_rejections);
     } else {
         // The child's stream and the parent's spawn notice have different listeners.
         for (const auto& [id, run] : agent.turns) {
@@ -200,6 +204,7 @@ void Desk::agent_activity(Conversation& c, const Json& item, const std::string& 
             c.touch(run.entry, true);
         }
     }
+    bind_rejections(c, agent, thread, unlinked_rejections);
 }
 
 Entry search_entry(const Json& item, bool done, const std::string& origin) {
@@ -239,13 +244,21 @@ void Desk::child_event(const Json& frame) {
     if (method == "error") {
         const auto& id = params.at("turnId").get_ref<const std::string&>();
         if (thread.empty() || id.empty() || params.at("willRetry").get<bool>()) return;
-        // Even a known child may have a new run awaiting the parent's admission.
-        if (std::ranges::any_of(early, [&](const Json& event) {
-            const auto& method = event.at("method");
-            if (method != "turn/started" && method != "turn/completed") return false;
+        // A buffered run owns its terminal and precedes later rejections on
+        // that child's listener. Other projects need not wait for admission.
+        bool buffered = false;
+        for (const auto& event : early) {
+            const auto& kind = event.at("method");
+            if (kind != "turn/started" && kind != "turn/completed") continue;
             const auto& p = event.at("params");
-            return p.at("threadId") == thread && p.at("turn").at("id") == id;
-        })) return;
+            if (p.at("threadId") != thread) continue;
+            if (p.at("turn").at("id") == id) return;
+            buffered = true;
+        }
+        if (buffered) {
+            early.push_back(frame);
+            return;
+        }
         for (auto& c : conversations) {
             auto agent = c.agents.find(thread);
             if (agent != c.agents.end()) return reject_child(c, agent->second, id);

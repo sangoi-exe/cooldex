@@ -66,6 +66,7 @@ void Studio::settings() {
 
 void Studio::newProject() {
     static_cast<Editor&>(panel) = {};
+    composition.clear();
     panel.settings = false;
     panel.field = true;
     panel.kind = Pane::Project;
@@ -123,6 +124,7 @@ void Studio::filter() {
     ++panelSerial;
     auto& info = panel.info.bytes;
     if (desk.resuming()) {
+        composition.clear();
         info = "Opening saved project and checking its permissions…";
         panel.scroll = 0;
         return;

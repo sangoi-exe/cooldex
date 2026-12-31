@@ -359,7 +359,7 @@ int Studio::paint(SDL_Surface* target, Rect dirty) {
         }
         case Action::Copy:
             state.last = control.index + 1 == static_cast<int>(thread.posts.size());
-            state.over = overMessage(control.index, pointerY);
+            state.over = panel.kind == Pane::None && overMessage(control.index, pointerY);
             break;
         case Action::Submit: text = "Send"; break;
         case Action::Stop: text = state.subagents ? "Stop turn" : "Stop"; break;

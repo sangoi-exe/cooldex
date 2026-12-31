@@ -91,6 +91,7 @@ enum class Activity : unsigned {
 struct Targets {
     Word send, steer, queue, stop, release;
     bool poll, navigate;
+    bool operator==(const Targets&) const = default;
 };
 struct Signals {
     bool blocking, question, compact, command, search, stream;

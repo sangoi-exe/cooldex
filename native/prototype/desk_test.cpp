@@ -394,11 +394,16 @@ void buffered_child_start(bool known) {
                        {"agentPath", "/root/reader"}, {"id", "spawn"}});
     child_turn(desk, "first", "inProgress", "new");
     desk.receive({{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "first"}, {"willRetry", false}}}});
+    desk.receive({{"method", "error"}, {"params", {{"threadId", "child"}, {"turnId", "later"}, {"willRetry", false}}}});
     admit(desk, pending, "new");
     const auto& c = desk.threads()[1];
-    check(c.running_agents() == 1 && c.entries.back().status == "Running", "a buffered start still requires a terminal");
+    const auto& turns = c.agents.at("child").turns;
+    const auto first = turns.at("first").entry;
+    const auto later = turns.at("later").entry;
+    check(c.running_agents() == 1 && c.entries[first].status == "Running", "a buffered start still requires a terminal");
+    check(first < later && c.entries[later].status == "Failed", "a later rejection overtook a buffered start");
     child_turn(desk, "first", "failed", "new");
-    check(!c.running_agents() && c.entries.back().status == "Failed", "failed run after a buffered start");
+    check(!c.running_agents() && c.entries[first].status == "Failed", "failed run after a buffered start");
 }
 
 void parked_child_rejection() {
@@ -603,6 +608,11 @@ void wake_during_submission() {
             check(c.prompts.empty() == c.offline, "retire questions only on a permanent delivery block");
         }
         check(c.entries.back().text == "Resumed" && desk.take_output().empty(), "reconcile without retry");
+        if (reply == Reply::Unknown) {
+            item(desk, "wake", {{"type", "agentMessage"}, {"id", "late"}, {"text", "Question"},
+                                {"questions", Json::array({{{"title", "Which route?"}}})}});
+            check(c.entries.back().text == "Question" && c.prompts.empty(), "a retired sender advertised a new question");
+        }
         if (reply == Reply::Rejected) {
             check(!desk.act("release", 2, {}, c.hold).accepted && desk.act("queue", 2, "later", c.main_turn()).accepted,
                   "queue during a held wake without releasing the refusal");

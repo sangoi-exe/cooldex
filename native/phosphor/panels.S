@@ -233,29 +233,31 @@ start phosphor_menu_buttons
     ret
 finish phosphor_menu_buttons
 
-// A blocked sender is still a live view. Only an actual switch or service
-// loss retires local panes. Server-owned choices follow their own lifetime.
+// A slot switch retires its panes. Loss can deliver new drafts to the
+// current list even as it invalidates the server-owned choices.
 start phosphor_panel_change
     mov eax, CHOICE_IGNORE
     cmp edi, PANE_NONE
     je .Lsync_done
     cmp edi, PANE_EXIT
     je .Lsync_exit
-    or sil, dl
+    test sil, sil
+    jnz .Lsync_close
+    cmp edi, PANE_DRAFTS
+    jne .Lsync_service
+    test r9d, r9d
+    js .Lsync_service
+    mov eax, CHOICE_DRAFTS
+    ret
+.Lsync_service:
+    test dl, dl
     jnz .Lsync_close
     cmp edi, PANE_REPLY
-    jne .Lsync_inbox
+    jne .Lsync_requests
     test r8b, r8b
     jnz .Lsync_done
 .Lsync_close:
     mov eax, CHOICE_DISMISS
-    ret
-.Lsync_inbox:
-    cmp edi, PANE_DRAFTS
-    jne .Lsync_requests
-    test r9d, r9d
-    js .Lsync_done
-    mov eax, CHOICE_DRAFTS
     ret
 .Lsync_requests:
     cmp edi, PANE_INBOX
