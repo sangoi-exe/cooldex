@@ -261,8 +261,8 @@ impl App {
                 primary = in(reg_byte) (self.primary_thread_id == Some(created.source_thread_id)) as u8,
                 moved = in(reg_byte) moved as u8,
                 writable = in(reg_byte) self.chat_widget.can_change_working_directory(created.source_thread_id) as u8,
-                decline = label { return false },
-                enter = label { return true },
+                decline = label { return false; },
+                enter = label { return true; },
                 options(noreturn, nomem, nostack)
             )
         }

@@ -283,11 +283,11 @@ impl CallOccurrences {
                 found = in(reg_byte) u8::from(exact.is_some()),
                 open = in(reg_byte) u8::from(exact_open),
                 pending = in(reg_byte) u8::from(oldest.is_some()),
-                absent = label { return None },
-                first_exact = label { return exact.map(Ownership::First) },
-                repeat_exact = label { return exact.map(Ownership::Repeat) },
-                first_provider = label { return oldest.map(Ownership::First) },
-                repeat_provider = label { return Some(Ownership::Repeat(self.latest)) },
+                absent = label { return None; },
+                first_exact = label { return exact.map(Ownership::First); },
+                repeat_exact = label { return exact.map(Ownership::Repeat); },
+                first_provider = label { return oldest.map(Ownership::First); },
+                repeat_provider = label { return Some(Ownership::Repeat(self.latest)); },
                 options(nomem, nostack, noreturn),
             )
         }
@@ -353,8 +353,8 @@ pub(crate) fn orphaned_results(
                 "jmp {orphan}",
                 call = in(reg_byte) u8::from(removed(call)),
                 output = in(reg_byte) u8::from(removed(output)),
-                skip = label { return None },
-                orphan = label { return Some(output) },
+                skip = label { return None; },
+                orphan = label { return Some(output); },
                 options(nomem, nostack, noreturn),
             )
         }

@@ -66,8 +66,8 @@ impl MessageDelivery {
                 kind = in(reg_byte) self.kind() as u8,
                 retry = const Kind::Retry as u8,
                 released = in(reg_byte) u8::from(released),
-                none = label { return None },
-                cut = label { return self.interruption() },
+                none = label { return None; },
+                cut = label { return self.interruption(); },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -152,14 +152,14 @@ impl QueuedUserMessage {
                 uncertain = const Kind::Unconfirmed as u8,
                 retry = const Kind::Retry as u8,
                 deferred = const Kind::Deferred as u8,
-                keep = label { return Change::Keep },
-                forget = label { return Change::ForgetAndHold },
-                unsend = label { return Change::Unsend },
-                release = label { return Change::Release },
-                protect = label { return Change::Defer },
-                held = label { return Change::Hold },
-                requested_change = label { return Change::Request },
-                editing = label { return Change::Interrupt },
+                keep = label { return Change::Keep; },
+                forget = label { return Change::ForgetAndHold; },
+                unsend = label { return Change::Unsend; },
+                release = label { return Change::Release; },
+                protect = label { return Change::Defer; },
+                held = label { return Change::Hold; },
+                requested_change = label { return Change::Request; },
+                editing = label { return Change::Interrupt; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -240,12 +240,12 @@ impl PendingSteer {
                 restore = const PendingRecovery::Restore as u8,
                 reject = const PendingRecovery::Reject as u8,
                 interrupt = const PendingRecovery::Interrupt as u8,
-                keep = label { return PendingChange::Keep },
-                retry = label { return PendingChange::Retry },
-                hold = label { return PendingChange::Hold },
-                protect = label { return PendingChange::Uncertain },
-                edit = label { return PendingChange::Edit },
-                unsent = label { return PendingChange::Unsend },
+                keep = label { return PendingChange::Keep; },
+                retry = label { return PendingChange::Retry; },
+                hold = label { return PendingChange::Hold; },
+                protect = label { return PendingChange::Uncertain; },
+                edit = label { return PendingChange::Edit; },
+                unsent = label { return PendingChange::Unsend; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -266,8 +266,8 @@ impl PendingSteer {
                 "jmp {yes}",
                 selected = in(reg_byte) u8::from(selected),
                 held = in(reg_byte) u8::from(self.manual_hold),
-                yes = label { return true },
-                no = label { return false },
+                yes = label { return true; },
+                no = label { return false; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -300,11 +300,11 @@ impl PendingRecovery {
                 disconnect = in(reg_byte) u8::from(input.reconnect_pending),
                 uncertain = in(reg_byte) u8::from(input.has_unconfirmed_messages()),
                 running = in(reg_byte) u8::from(input.running_input_owner().is_some()),
-                keep = label { return Self::Preserve },
-                observe = label { return Self::Observe },
-                protect = label { return Self::Disconnected },
-                restore = label { return Self::Restore },
-                continued = label { return Self::Continued },
+                keep = label { return Self::Preserve; },
+                observe = label { return Self::Observe; },
+                protect = label { return Self::Disconnected; },
+                restore = label { return Self::Restore; },
+                continued = label { return Self::Continued; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -425,7 +425,7 @@ impl QueueRecovery<'_> {
                 event = in(reg_byte) event as u8,
                 interrupt = const PendingRecovery::Interrupt as u8,
                 count = in(reg) retry.len(),
-                done = label { return false },
+                done = label { return false; },
                 restore = label {
                     self.mark(Event::Interrupt, 0);
                     return false;

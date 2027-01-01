@@ -101,14 +101,14 @@ pub(super) fn classify(event: &AppEvent, offline: bool, displayed: bool) -> Acti
             close = const Trigger::CloseSide as u8,
             checkout = const Trigger::DashboardCheckout as u8,
             last_fork = const Trigger::ForkReady as u8,
-            pass = label { return Action::None },
-            picker = label { return Action::Release },
-            safety = label { return Action::Retry },
-            inline = label { return Action::SubmitSide },
-            dispose = label { return Action::CloseSide },
-            dashboard = label { return Action::DashboardCheckout },
-            fork = label { return Action::Fork },
-            depart = label { return Action::Depart },
+            pass = label { return Action::None; },
+            picker = label { return Action::Release; },
+            safety = label { return Action::Retry; },
+            inline = label { return Action::SubmitSide; },
+            dispose = label { return Action::CloseSide; },
+            dashboard = label { return Action::DashboardCheckout; },
+            fork = label { return Action::Fork; },
+            depart = label { return Action::Depart; },
             options(noreturn, nomem, nostack)
         )
     }
@@ -185,13 +185,13 @@ impl App {
                 close = const Action::CloseSide as u8,
                 retry = const Action::Retry as u8,
                 dashboard = const Action::DashboardCheckout as u8,
-                dispatch = label { return Admission::Dispatch },
-                defer = label { return Admission::DeferRelease },
-                checkout = label { return Admission::ParkCheckout },
-                park = label { return Admission::Park },
-                refuse = label { return Admission::Refuse },
-                keep = label { return Admission::KeepInline },
-                prefer = label { return Admission::PreferInline },
+                dispatch = label { return Admission::Dispatch; },
+                defer = label { return Admission::DeferRelease; },
+                checkout = label { return Admission::ParkCheckout; },
+                park = label { return Admission::Park; },
+                refuse = label { return Admission::Refuse; },
+                keep = label { return Admission::KeepInline; },
+                prefer = label { return Admission::PreferInline; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -228,11 +228,11 @@ impl App {
                 none = const Action::None as u8,
                 close = const Action::CloseSide as u8,
                 retry = const Action::Retry as u8,
-                wait = label { return Ready::Wait },
-                cancel = label { return Ready::Cancel },
-                run = label { return Ready::Switch },
-                dashboard = label { return Ready::Checkout },
-                reissue = label { return Ready::Reissue },
+                wait = label { return Ready::Wait; },
+                cancel = label { return Ready::Cancel; },
+                run = label { return Ready::Switch; },
+                dashboard = label { return Ready::Checkout; },
+                reissue = label { return Ready::Reissue; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -248,9 +248,9 @@ impl App {
                 pending = in(reg_byte) self.navigation.switch_pending() as u8,
                 initial = in(reg_byte) self.navigation.initial_release.is_some() as u8,
                 queued = in(reg_byte) self.navigation.queued_release.is_some() as u8,
-                wait = label { return None },
-                first = label { return Some(PickerInputKind::Initial) },
-                next = label { return Some(PickerInputKind::Queued) },
+                wait = label { return None; },
+                first = label { return Some(PickerInputKind::Initial); },
+                next = label { return Some(PickerInputKind::Queued); },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -270,9 +270,9 @@ impl App {
                 allowed = in(reg_byte) self.active_keymap_contexts().allows_view_navigation() as u8,
                 posted = in(reg_byte) posted as u8,
                 active = in(reg_byte) self.active_buffered() as u8,
-                wait = label { return VisitStep::Wait },
-                cancel = label { return VisitStep::Cancel },
-                visit = label { return VisitStep::Visit },
+                wait = label { return VisitStep::Wait; },
+                cancel = label { return VisitStep::Cancel; },
+                visit = label { return VisitStep::Visit; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -307,15 +307,15 @@ impl App {
                 visit = in(reg_byte) self.navigation.pending.is_some() as u8,
                 resets = in(reg_byte) (self.pending_thread_switch_resets != 0) as u8,
                 posted = in(reg_byte) posted as u8,
-                picker = label { return Step::Resume },
-                change = label { return Step::Directory },
-                create = label { return Step::Start },
-                open = label { return Step::Attach },
-                commit = label { return Step::Transition },
-                finish = label { return Step::Created },
-                present = label { return Step::Present },
-                navigate = label { return Step::Visit },
-                arbitrate = label { return Step::Arbitrate },
+                picker = label { return Step::Resume; },
+                change = label { return Step::Directory; },
+                create = label { return Step::Start; },
+                open = label { return Step::Attach; },
+                commit = label { return Step::Transition; },
+                finish = label { return Step::Created; },
+                present = label { return Step::Present; },
+                navigate = label { return Step::Visit; },
+                arbitrate = label { return Step::Arbitrate; },
                 options(noreturn, nomem, nostack)
             )
         }

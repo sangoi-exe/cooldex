@@ -35,7 +35,7 @@ impl InputQueueState {
                     unsent = const Kind::Unsent as u8,
                     rejected = in(reg_byte) u8::from(entry.rejected),
                     priority = in(reg_byte) priority,
-                    first = label { return Some(index) },
+                    first = label { return Some(index); },
                     skip = label {},
                     ordinary = label {
                         priority = 1;
@@ -87,9 +87,9 @@ impl crate::chatwidget::ChatWidget {
                 recourse = in(reg_byte) u8::from(self.safety_recourse.is_some()),
                 blocked = in(reg_byte) u8::from(self.blocks_direct_input),
                 running = in(reg_byte) u8::from(self.is_user_turn_pending_or_running()),
-                wait = label { return Writable::Wait },
-                edit = label { return Writable::Restore },
-                send = label { return Writable::Submit },
+                wait = label { return Writable::Wait; },
+                edit = label { return Writable::Restore; },
+                send = label { return Writable::Submit; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -115,8 +115,8 @@ impl InputQueueState {
                 "jnz {exact}",
                 "jmp {legacy}",
                 identified = in(reg_byte) u8::from(id.is_some()),
-                exact = label { return exact },
-                legacy = label { return self.pending_steers.front().filter(|steer| legacy(steer)).map(|_| 0) },
+                exact = label { return exact; },
+                legacy = label { return self.pending_steers.front().filter(|steer| legacy(steer)).map(|_| 0); },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -148,7 +148,7 @@ impl InputQueueState {
                 running = in(reg_byte) u8::from(running),
                 clear = in(reg_byte) u8::from(unobstructed),
                 vim = in(reg_byte) u8::from(vim),
-                skip = label { return false },
+                skip = label { return false; },
                 elect = label {
                     self.retry_steer_ids = self.pending_steers.iter()
                         .filter(|pending| pending.eligible_for_retry())
@@ -182,9 +182,9 @@ impl QueuedUserMessage {
                 kind = in(reg_byte) self.delivery.kind() as u8,
                 interrupted = const Kind::Interrupted as u8,
                 rejected = in(reg_byte) u8::from(self.rejected),
-                skip = label { return None },
-                first = label { return Some(0) },
-                second = label { return Some(1) },
+                skip = label { return None; },
+                first = label { return Some(0); },
+                second = label { return Some(1); },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -202,8 +202,8 @@ impl QueuedUserMessage {
                 kind = in(reg_byte) self.delivery.kind() as u8,
                 uncertain = const Kind::Unconfirmed as u8,
                 held = in(reg_byte) u8::from(self.picker_held),
-                yes = label { return true },
-                no = label { return false },
+                yes = label { return true; },
+                no = label { return false; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -224,8 +224,8 @@ impl QueuedUserMessage {
                 unsent = const Kind::Unsent as u8,
                 deferred = const Kind::Deferred as u8,
                 retry = const Kind::Retry as u8,
-                yes = label { return true },
-                no = label { return false },
+                yes = label { return true; },
+                no = label { return false; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -246,8 +246,8 @@ impl QueuedUserMessage {
                 kind = in(reg_byte) self.delivery.kind() as u8,
                 unsent = const Kind::Unsent as u8,
                 deferred = const Kind::Deferred as u8,
-                yes = label { return true },
-                no = label { return false },
+                yes = label { return true; },
+                no = label { return false; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -281,8 +281,8 @@ impl QueuedUserMessage {
                 other_rejected = in(reg_byte) u8::from(next.rejected),
                 retry = const Kind::Retry as u8,
                 unsent = const Kind::Unsent as u8,
-                no = label { return false },
-                literal = label { return [self, next].iter().all(|entry| entry.literal_prompt()) },
+                no = label { return false; },
+                literal = label { return [self, next].iter().all(|entry| entry.literal_prompt()); },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -300,8 +300,8 @@ impl QueuedUserMessage {
                 literal = in(reg_byte) u8::from(self.action == QueuedInputAction::Literal),
                 prompt = in(reg_byte) u8::from(self.source == UserMessageSource::Prompt),
                 envelope = in(reg_byte) u8::from(crate::async_question_reply::parse(&self.text).is_some()),
-                yes = label { return true },
-                no = label { return false },
+                yes = label { return true; },
+                no = label { return false; },
                 options(noreturn, nomem, nostack)
             )
         }
