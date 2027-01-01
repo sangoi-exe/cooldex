@@ -47,11 +47,12 @@ async fn automatic_reconnect_restores_draft_and_routes_new_notifications() -> Re
         let mut restore_rx = Some(restore_rx);
         let mut recovered_completed = false;
         let mut submitted_tx = Some(submitted_tx);
+        let running = json!({"id": "running", "items": [], "status": "inProgress", "error": null});
         let thread = json!({
             "id": id, "sessionId": id, "preview": "", "ephemeral": false,
-            "modelProvider": "openai", "createdAt": 1, "updatedAt": 2,
+            "historyMode": "paginated", "modelProvider": "openai", "createdAt": 1, "updatedAt": 2,
             "status": {"type": "active", "activeFlags": []}, "cwd": server_cwd,
-            "cliVersion": "0.0.0", "source": "cli", "turns": [{"id": "running", "items": [], "status": "inProgress", "error": null}]
+            "cliVersion": "0.0.0", "source": "cli", "turns": []
         });
         // Startup probes the running daemon and checks compatibility before opening the session.
         for connection in -2..7 {
@@ -136,7 +137,10 @@ async fn automatic_reconnect_restores_draft_and_routes_new_notifications() -> Re
                     "configRequirements/read" => json!({"requirements": null}),
                     "thread/start" | "thread/resume" => {
                         let starting = request.method == "thread/start";
-                        if !starting {
+                        let mut thread = thread.clone();
+                        if starting {
+                            thread["turns"] = json!([running]);
+                        } else {
                             let params = request.params.as_ref().unwrap();
                             assert_eq!(
                                 json!([
@@ -165,6 +169,15 @@ async fn automatic_reconnect_restores_draft_and_routes_new_notifications() -> Re
                         json!({"turn": {"id": "fresh", "items": [], "status": "inProgress", "error": null}})
                     }
                     "thread/read" => json!({"thread": thread}),
+                    // Merge-safety anchor: reattachment requests turn headers and items separately, not inline resume history.
+                    "thread/turns/list" => {
+                        let mut header = running.clone();
+                        header["itemsView"] = json!("notLoaded");
+                        json!({"data": [header], "nextCursor": null, "backwardsCursor": null})
+                    }
+                    "thread/items/list" => {
+                        json!({"data": [], "nextCursor": null, "backwardsCursor": null})
+                    }
                     "thread/goal/get" => json!({"goal": null}),
                     "skills/list" => json!({"data": []}),
                     _ => {
