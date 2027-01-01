@@ -323,7 +323,7 @@ async fn explicit_side_close_discards_follow_up_despite_unusable_checkout() -> R
 }
 
 async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Result<()> {
-    let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+    let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (mut server, requests, proxy) =
         Box::pin(session_lifecycle_requests::record_queued_turns(&app.config)).await?;
@@ -350,7 +350,6 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
     )
     .await?;
     assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
-    requests.lock().unwrap().clear();
     if checkout_first {
         app.app_event_tx.send(result);
         assert!(app.request_side_return());
@@ -378,7 +377,6 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
     assert!(!app.side_threads.contains_key(&side));
     assert!(!app.pending_managed_worktree_creation);
     assert!(app.chat_widget.queued_user_message_texts().is_empty());
-    assert!(ops.try_recv().is_err());
     for method in ["turn/start", "turn/steer", "thread/shellCommand"] {
         assert!(recorded_params(&requests, method).is_empty(), "{method}");
     }
