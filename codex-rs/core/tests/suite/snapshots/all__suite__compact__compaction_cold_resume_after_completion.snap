@@ -1,5 +1,6 @@
 ---
 source: core/tests/suite/compact.rs
+assertion_line: 5962
 expression: "format_history_snapshot(\"Real paginated mid-turn compaction and cold resume from the bounded suffix.\",\n&requests,)"
 ---
 Scenario: Real paginated mid-turn compaction and cold resume from the bounded suffix.
@@ -31,9 +32,7 @@ Scenario: Real paginated mid-turn compaction and cold resume from the bounded su
     <MULTI_AGENT_MODE>
 04:message/user:
     function call limit push
-05:function_call/request_user_input:{"questions":[{"header":"Next","id":"next","options":[{"description":"Continue.","label":"Yes"},{"description":"Stop.","label":"No"}],"question":"Continue?"}]}
-06:function_call_output:{"answers":{"next":{"answers":["Yes"]}}}
-07:message/user:
+05:message/user:
     <SUMMARIZATION_PROMPT>
 
 ## Window 3 (after request 2: input diverged at item 04, settings changed (parallel_tool_calls, tools))
@@ -54,6 +53,8 @@ Scenario: Real paginated mid-turn compaction and cold resume from the bounded su
     <POST_COMPACT_RECOVERY>
 06:message/user:
     <CONTINUATION_NOTE>
+07:function_call/request_user_input:{"questions":[{"header":"Next","id":"next","options":[{"description":"Continue.","label":"Yes"},{"description":"Stop.","label":"No"}],"question":"Continue?"}]}
+08:function_call_output:{"answers":{"next":{"answers":["Yes"]}}}
 
 ## Window 4 (after request 3: input diverged at item 05, settings changed (reasoning))
 -- request 4 (turn) --
@@ -71,7 +72,9 @@ Scenario: Real paginated mid-turn compaction and cold resume from the bounded su
     AUTO_SUMMARY
 05:message/user:
     <CONTINUATION_NOTE>
-06:message/assistant:
+06:function_call/request_user_input:{"questions":[{"header":"Next","id":"next","options":[{"description":"Continue.","label":"Yes"},{"description":"Stop.","label":"No"}],"question":"Continue?"}]}
+07:function_call_output:{"answers":{"next":{"answers":["Yes"]}}}
+08:message/assistant:
     continued
-07:message/user:
+09:message/user:
     continue after cold resume

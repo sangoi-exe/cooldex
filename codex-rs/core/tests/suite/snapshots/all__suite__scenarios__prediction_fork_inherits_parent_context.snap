@@ -1,6 +1,6 @@
 ---
 source: core/tests/suite/scenarios.rs
-assertion_line: 3094
+assertion_line: 3382
 expression: "context_snapshot::format_request_history_snapshot(\"A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium matches the child's context, settings, and effort behavior, except that the durable parent exposes recall and its ephemeral child does not.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
 ---
 Scenario: A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium matches the child's context, settings, and effort behavior, except that the durable parent exposes recall and its ephemeral child does not.
@@ -17,8 +17,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=76e16bc3b03164a1):
-        - namespace/functions; hash=fcd44fb8d51d7e9f
+00:additional_tools/developer (2; hash=cebb809f87b120b8):
+        - namespace/functions; hash=aa24ad95b296c27a
           - function/exec_command
           - function/write_stdin
           - function/recall
@@ -98,8 +98,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 12)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=76e16bc3b03164a1):
-        - namespace/functions; hash=fcd44fb8d51d7e9f
+00:additional_tools/developer (2; hash=cebb809f87b120b8):
+        - namespace/functions; hash=aa24ad95b296c27a
           - function/exec_command
           - function/write_stdin
           - function/recall
