@@ -1636,16 +1636,14 @@ computer_use = false
     if scenario == SafetyRetryScenario::PickerHeld {
         assert_eq!(user_message_count(&source, PICKER_PROMPT), 0);
         assert_eq!(user_message_count(&retry, PICKER_PROMPT), 0);
-        // Goal inheritance is verified above. On resume, the still-active source
-        // goal would race Enter for the response reserved for the picker prompt.
-        app_server
-            .thread_goal_set(
-                source_thread_id,
-                /*objective*/ None,
-                Some(codex_app_server_protocol::ThreadGoalStatus::Paused),
-                /*token_budget*/ None,
-            )
-            .await?;
+        // Inheritance is verified above. An active goal would start another turn
+        // on return; a paused goal would take Enter in the resume prompt.
+        assert!(
+            app_server
+                .thread_goal_clear(source_thread_id)
+                .await?
+                .cleared
+        );
         app.select_agents_overview_thread(&mut tui, &mut app_server, source_thread_id)
             .await?;
         assert_eq!(app.active_thread_id, Some(source_thread_id));
@@ -1665,6 +1663,7 @@ computer_use = false
         }
         assert_eq!(app.chat_widget.composer_text_with_pending(), PICKER_PROMPT);
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert!(!app.chat_widget.has_active_view());
         assert_eq!(server.requests().await.len(), follow_up_index + 1);
         app.chat_widget.handle_key_event(KeyCode::Enter.into());
         drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
