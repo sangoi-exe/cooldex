@@ -787,6 +787,14 @@ async fn run_cloud_plugin_projection_scenarios() -> anyhow::Result<()> {
         install_plugin_providers(&mut extensions, providers);
         let mut builder = test_codex()
             .with_extensions(Arc::new(extensions.build()))
+            // Merge-safety anchor: the executor root controls installation, not the fork's separate plugin opt-in.
+            .with_pre_build_hook(|home| {
+                fs::write(
+                    home.join("config-extensions.toml"),
+                    "[plugins.\"notes@marketplace\"]\nenabled = true\n",
+                )
+                .expect("enable the Notes fixture plugin");
+            })
             .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
             .with_model_info_override("gpt-5.5", |model| model.supports_search_tool = false)
             .with_config(move |config| {

@@ -124,9 +124,10 @@ async fn connected_trust_cancellation_and_acceptance_control_task_creation() -> 
                     };
                     let other_cwd = cwd.join("other-folder");
                     let id = "00000000-0000-0000-0000-000000000001";
+                    // Merge-safety anchor: both the task list and the selected task must identify paginated history.
                     let thread = json!({
                         "id": id, "sessionId": id, "preview": "Untrusted saved task", "ephemeral": false,
-                        "modelProvider": "openai", "createdAt": 1, "updatedAt": 2,
+                        "historyMode": "paginated", "modelProvider": "openai", "createdAt": 1, "updatedAt": 2,
                         "status": if trust_level.is_some() { json!({"type": "active", "activeFlags": []}) } else { json!({"type": "notLoaded"}) }, "cwd": other_cwd,
                         "cliVersion": "0.0.0", "source": "cli", "turns": []
                     });

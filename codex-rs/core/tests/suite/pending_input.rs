@@ -4007,35 +4007,35 @@ async fn terminal_compaction_error_does_not_retry_pending_input(
 
     codex.flush_rollout().await?;
     let history = codex.load_history(/*include_archived*/ false).await?;
-    let saved_pending_messages = history
-        .items
-        .iter()
-        .filter_map(|item| {
-            let RolloutItem::ResponseItem(envelope) = item else {
-                return None;
-            };
-            match &envelope.item {
-                ResponseItem::Message { role, content, .. } if role == "user" => {
-                    content.iter().find_map(|item| match item {
-                        ContentItem::InputText { text } if text == PENDING_MESSAGE => {
-                            Some(text.as_str())
-                        }
-                        _ => None,
-                    })
+    let saved_pending_count = |items: &[RolloutItem]| {
+        items
+            .iter()
+            .filter(|item| {
+                let RolloutItem::ResponseItem(envelope) = item else {
+                    return false;
+                };
+                match &envelope.item {
+                    ResponseItem::Message { role, content, .. } if role == "user" => {
+                        pending_input == PendingInputAfterFailure::Steer
+                            && content.iter().any(|item| matches!(item, ContentItem::InputText { text } if text == PENDING_MESSAGE))
+                    }
+                    ResponseItem::AgentMessage { content, .. } => {
+                        pending_input != PendingInputAfterFailure::Steer
+                            && content.iter().any(|item| matches!(item, AgentMessageInputContent::InputText { text } if text == PENDING_MESSAGE))
+                    }
+                    _ => false,
                 }
-                ResponseItem::AgentMessage { content, .. } => {
-                    content.iter().find_map(|item| match item {
-                        AgentMessageInputContent::InputText { text } if text == PENDING_MESSAGE => {
-                            Some(text.as_str())
-                        }
-                        _ => None,
-                    })
-                }
-                _ => None,
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(saved_pending_messages, vec![PENDING_MESSAGE]);
+            })
+            .count()
+    };
+    // Merge-safety anchor: a failed pre-turn compact never dispatched the opener.
+    // Its queued mail is still reserved in the session, not in the failed turn.
+    let reserved_mail = failure_point == CompactionFailurePoint::PreTurn
+        && pending_input == PendingInputAfterFailure::QueuedMail;
+    assert_eq!(
+        saved_pending_count(&history.items),
+        usize::from(!reserved_mail)
+    );
 
     // The failed turn must not poison a later explicit retry once compaction can succeed.
     submit_user_input(codex, "retry after quota resets").await;
@@ -4045,7 +4045,26 @@ async fn terminal_compaction_error_does_not_retry_pending_input(
         unreachable!("expected turn completion");
     };
     assert_eq!(completed.error, None);
-    assert_eq!(server.requests().await.len(), 4 + 2 * failed_turns);
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 4 + 2 * failed_turns);
+    if reserved_mail {
+        let retry: Value = from_slice(requests.last().expect("ordinary retry"))?;
+        assert!(
+            message_input_texts(&retry, "user")
+                .iter()
+                .any(|text| text == "retry after quota resets")
+        );
+        assert!(
+            !retry["input"]
+                .as_array()
+                .expect("retry input")
+                .iter()
+                .any(|item| item["type"] == "agent_message")
+        );
+        codex.flush_rollout().await?;
+        let history = codex.load_history(/*include_archived*/ false).await?;
+        assert_eq!(saved_pending_count(&history.items), 1);
+    }
     server.shutdown().await;
     Ok(())
 }

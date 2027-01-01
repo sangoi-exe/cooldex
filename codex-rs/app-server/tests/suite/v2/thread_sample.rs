@@ -128,23 +128,32 @@ fn comparable_request(body: Value) -> Value {
     body
 }
 
+fn harness_message(role: &str, kind: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": role,
+        "content": [{"type": "input_text", "text": text}],
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": [kind],
+            "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}}],
+        },
+    })
+}
+
+fn recall_removal_notice() -> Value {
+    harness_message(
+        "developer",
+        "tools.removed_definition",
+        "The following tools are no longer available. Do not call them:\n- functions.recall",
+    )
+}
+
 fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact_parent: bool) {
     let parent_items = parent["input"].as_array_mut().expect("parent input");
     let has_kind = |item: &Value, kind: &str| {
         item.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
             .and_then(Value::as_array)
             .is_some_and(|kinds| kinds.iter().any(|value| value.as_str() == Some(kind)))
-    };
-    let harness_message = |role: &str, kind: &str, text: &str| {
-        json!({
-            "type": "message",
-            "role": role,
-            "content": [{"type": "input_text", "text": text}],
-            "internal_chat_message_metadata_passthrough": {
-                "content_item_kinds": [kind],
-                "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}}],
-            },
-        })
     };
 
     // Merge-safety anchor: both prediction paths inherit the directive and the window note. Only the ephemeral Recall notice differs.
@@ -172,11 +181,7 @@ fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact
         }));
     }
 
-    let recall_notice = harness_message(
-        "developer",
-        "tools.removed_definition",
-        "The following tools are no longer available. Do not call them:\n- functions.recall",
-    );
+    let recall_notice = recall_removal_notice();
     assert!(!parent_items.contains(&recall_notice));
     let continuation_index = parent_items
         .iter()
@@ -849,14 +854,39 @@ async fn sample_blocks_mcp_execution_without_changing_parent_tools(
         .await?;
     let requests = mock.requests();
     assert_eq!(requests.len(), 4);
-    let parent = comparable_request(requests[1].body_json());
+    let mut parent = comparable_request(requests[1].body_json());
     let sample = comparable_request(requests[2].body_json());
-    let prefix = parent["input"].as_array().expect("parent input");
+    let prefix = parent["input"].as_array_mut().expect("parent input");
+    // Merge-safety anchor: the ephemeral sample keeps the parent's MCP tools.
+    // Regenerated declarations omit Recall; incremental inheritance withdraws it by notice.
+    let declaration = prefix
+        .iter_mut()
+        .find(|item| item["type"] == "additional_tools")
+        .expect("parent tools");
+    assert!(responses::namespace_child_tool(declaration, "mcp__sample_test", "probe").is_some());
+    if !incremental_tools {
+        let functions = declaration["tools"]
+            .as_array_mut()
+            .expect("tool declarations")
+            .iter_mut()
+            .find(|tool| tool["name"] == "functions")
+            .expect("functions namespace");
+        let tools = functions["tools"].as_array_mut().expect("functions");
+        let count = tools.len();
+        tools.retain(|tool| tool["name"] != "recall");
+        assert_eq!(tools.len() + 1, count);
+    }
     let sample_input = sample["input"].as_array().expect("sample input");
-    assert_eq!(&sample_input[..prefix.len()], prefix);
-    assert!(!sample_input[prefix.len()..].iter().any(|item| {
-        item["type"] == "additional_tools" || item.to_string().contains("no longer available")
-    }));
+    assert_eq!(&sample_input[..prefix.len()], prefix.as_slice());
+    let changes = sample_input[prefix.len()..]
+        .iter()
+        .filter(|item| {
+            item["type"] == "additional_tools" || item.to_string().contains("no longer available")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let expected = (incremental_tools && !disable_mcp).then(recall_removal_notice);
+    assert_eq!(changes, expected.as_slice());
     assert_eq!(sample, comparable_request(requests[3].body_json()));
     assert_eq!(
         requests[2].body_json()["tools"],

@@ -46,6 +46,11 @@ async fn spawned_agent_inherits_selected_executor_skill(
             "[features.multi_agent_v2]\nenabled = true\n\n[skills]\ninclude_instructions = true\n",
         )
         .write(codex_home.path())?;
+    // Merge-safety anchor: opt in both resources so the turn-level denial is the only variable.
+    std::fs::write(
+        codex_home.path().join("config-extensions.toml"),
+        "[plugins.\"spawn-plugin@1\"]\nenabled = true\n\n[[skills.config]]\nname = \"spawn-plugin:deploy\"\nenabled = true\n",
+    )?;
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized()

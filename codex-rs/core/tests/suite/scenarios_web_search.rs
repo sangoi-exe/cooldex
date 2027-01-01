@@ -409,12 +409,6 @@ async fn native_fallback_reference_survives_discovery_recovery_and_resume() -> R
                 .restart_with_auto_env(&server, &test)
                 .await?;
         }
-        let native = Mock::given(method("POST"))
-            .and(path("/v1/alpha/search"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":output})))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
         let responses = mount_sse_sequence(
             &server,
             vec![
@@ -429,6 +423,14 @@ async fn native_fallback_reference_survives_discovery_recovery_and_resume() -> R
             ],
         )
         .await;
+        // Merge-safety anchor: mount the high-priority handoff in the SSE helper first.
+        // Wiremock 0.6.5 sorts on request but keeps the scoped guard's original slot.
+        let native = Mock::given(method("POST"))
+            .and(path("/v1/alpha/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"output":output})))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
         test.submit_turn(if first_turn {
             "Find the paper."
         } else {

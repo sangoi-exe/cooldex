@@ -994,7 +994,19 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         }))?]).await?;
         app.agents_overview.blank_sessions.remove(&id);
     }
-    for profile_id in [":read-only", ":workspace"] {
+    // Merge-safety anchor: a no-op preview need not emit a settings update. Exercise two real profile changes.
+    let profiles = if app
+        .chat_widget
+        .config_ref()
+        .permissions
+        .active_permission_profile()
+        .is_some_and(|profile| profile.id == ":read-only")
+    {
+        [":workspace", ":read-only"]
+    } else {
+        [":read-only", ":workspace"]
+    };
+    for profile_id in profiles {
         app.select_agents_overview_thread(&mut tui, &mut server, first)
             .await?;
         assert_eq!(app.chat_widget.thread_id(), Some(first));
@@ -1017,6 +1029,10 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
                 Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
             }
         }
+        assert_eq!(
+            app.agents_overview.requested_permission_profiles[&first].profile_id,
+            profile_id
+        );
         confirm_permission_selection(&mut app, &mut server, first).await?;
         // Test both immediate creation and creation after A -> B -> A.
         for switch in [false, true] {

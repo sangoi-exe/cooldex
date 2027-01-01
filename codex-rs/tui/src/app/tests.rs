@@ -2235,9 +2235,17 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     app.chat_widget.handle_thread_session(session.clone());
-    app.chat_widget.set_model("gpt-restored");
+    // Merge-safety anchor: distinguish the saved Default settings from the replacement widget's built-in instructions.
+    let saved_mode = CollaborationMode {
+        mode: ModeKind::Default,
+        settings: Settings {
+            model: "gpt-restored".to_string(),
+            reasoning_effort: Some(ReasoningEffortConfig::High),
+            developer_instructions: Some("Use the saved draft instructions.".to_string()),
+        },
+    };
     app.chat_widget
-        .set_reasoning_effort(Some(ReasoningEffortConfig::High));
+        .set_effective_collaboration_mode(saved_mode.clone());
     app.chat_widget
         .apply_external_edit("draft prompt".to_string());
     let input_state = app
@@ -2285,17 +2293,7 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
             );
             assert_eq!(model, "gpt-restored".to_string());
             assert_eq!(effort, Some(ReasoningEffortConfig::High));
-            assert_eq!(
-                collaboration_mode,
-                Some(CollaborationMode {
-                    mode: ModeKind::Default,
-                    settings: Settings {
-                        model: "gpt-restored".to_string(),
-                        reasoning_effort: Some(ReasoningEffortConfig::High),
-                        developer_instructions: None,
-                    },
-                })
-            );
+            assert_eq!(collaboration_mode, Some(saved_mode));
         }
         other => panic!("expected restored draft submission, got {other:?}"),
     }
@@ -4130,8 +4128,13 @@ async fn server_only_profile_selection_keeps_turns_on_the_selected_profile() -> 
         next_history_message(&mut events),
         @"■ Changing directories with a named profile is not supported."
     );
+    // Merge-safety anchor: only a terminal for the acknowledged server turn can release its pending start.
+    let first = server
+        .thread_read(thread_id, /*include_turns*/ true)
+        .await?;
+    assert_eq!(first.turns.len(), 1);
     app.handle_thread_event_now(ThreadBufferedEvent::Notification(Box::new(
-        turn_completed_notification(thread_id, "first", TurnStatus::Interrupted),
+        turn_completed_notification(thread_id, &first.turns[0].id, TurnStatus::Interrupted),
     )));
     while events.try_recv().is_ok() {}
     app.chat_widget
@@ -4171,11 +4174,19 @@ async fn server_only_profile_selection_keeps_turns_on_the_selected_profile() -> 
     );
     app.handle_event(&mut tui, &mut server, AppEvent::SettingsSelectionSettled)
         .await?;
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        ["queued follow-up"]
+    );
     app.handle_thread_event_now(ThreadBufferedEvent::Notification(Box::new(
-        turn_completed_notification(thread_id, "second", TurnStatus::Completed),
+        turn_completed_notification(thread_id, &thread.turns[1].id, TurnStatus::Completed),
     )));
     assert!(!app.chat_widget.has_queued_follow_up_messages());
-    let _ = next_user_turn_op(&mut ops);
+    assert_matches!(next_user_turn_op(&mut ops), Op::UserTurn { items, .. }
+        if items == vec![UserInput::Text { text: "queued follow-up".into(), text_elements: vec![] }]);
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
     server.shutdown().await?;
     Ok(())
 }
