@@ -280,6 +280,15 @@ async fn human_steer_before_failure(finished: bool, tail: CallTail) -> anyhow::R
 #[test_case(true; "finished_item_preserves_stop")]
 #[tokio::test(flavor = "current_thread")]
 async fn refused_human_steer_during_retry_wait(finished: bool) -> anyhow::Result<()> {
+    retry_wait(finished, /*steer*/ true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unsignalled_retry_after_finished_item_preserves_stop() -> anyhow::Result<()> {
+    retry_wait(/*finished*/ true, /*steer*/ false).await
+}
+
+async fn retry_wait(finished: bool, steer: bool) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
     let mut opening = opening_events("original answer");
     if finished {
@@ -301,7 +310,7 @@ async fn refused_human_steer_during_retry_wait(finished: bool) -> anyhow::Result
     assert_eq!(retry.operation, "sampling");
     assert!(retry.delay > Duration::from_secs(20));
     tokio::time::pause();
-    let routed = {
+    let routed = if steer {
         let steer = route_blocked_document(&test);
         tokio::pin!(steer);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -311,16 +320,20 @@ async fn refused_human_steer_during_retry_wait(finished: bool) -> anyhow::Result
                 "steer was not routed during retry"
             );
             tokio::select! {
-                result = &mut steer => break result?,
+                result = &mut steer => break Some(result?),
                 // Keep paused time from advancing while routing performs I/O.
                 () = tokio::task::yield_now() => {}
             }
         }
+    } else {
+        None
     };
     assert_eq!(server.single_connection().len(), 2);
     tokio::time::advance(Duration::from_secs(30)).await;
     tokio::time::resume();
-    assert_hook_refusal(routed).await?;
+    if let Some(routed) = routed {
+        assert_hook_refusal(routed).await?;
+    }
     assert_boundary_stop(
         &test,
         Some(if finished {

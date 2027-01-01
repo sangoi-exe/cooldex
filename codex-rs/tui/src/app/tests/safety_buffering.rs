@@ -37,6 +37,8 @@ const MODEL_PROVIDER_ID: &str = "safety-retry-test";
 const PREVIOUS_PROMPT: &str = "Establish context";
 const RETRY_PROMPT: &str = "Handle the safety-buffered request";
 const COMMITTED_STEER: &str = "Keep the accepted steer";
+const PICKER_PROMPT: &str = "Send only on the source";
+const INDEPENDENT_PROMPT: &str = "independent follow-up";
 const UNSENT_DRAFT: &str = "Keep this unsent draft";
 const RETRY_GOAL: &str = "Preserve this goal across the retry";
 const SAFETY_RETRY_THREAD_NAME: &str = "Safety retry source";
@@ -46,6 +48,8 @@ enum SafetyRetryScenario {
     Once,
     BeforeRelease,
     AfterRelease,
+    DelayedReceipt,
+    PickerHeld,
     Automatic,
     RetryTwice,
     PendingPermissions,
@@ -781,6 +785,27 @@ async fn run_safety_retry(
             ev_completed_with_tokens("goal-continuation-response", /*total_tokens*/ 1_000),
         ]),
     }]);
+    let follow_up_index = response_sequences.len();
+    let expected_follow_up = match scenario {
+        SafetyRetryScenario::BeforeRelease | SafetyRetryScenario::PickerHeld => {
+            Some(INDEPENDENT_PROMPT)
+        }
+        SafetyRetryScenario::AfterRelease => Some("covered edit"),
+        _ => None,
+    };
+    if expected_follow_up.is_some() {
+        response_sequences.push(response_chunks("follow-up"));
+    }
+    if scenario == SafetyRetryScenario::PickerHeld {
+        response_sequences.push(vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                ev_response_created("source-picker"),
+                ev_assistant_message("source-picker-message", "done"),
+                ev_completed_with_tokens("source-picker", /*total_tokens*/ 1_000),
+            ]),
+        }]);
+    }
     let expected_request_count = response_sequences.len();
     let (server, _completions) = start_streaming_sse_server(response_sequences).await;
 
@@ -1019,17 +1044,71 @@ computer_use = false
             ["held retry", "covered edit"]
         );
         app.chat_widget
-            .apply_external_edit("independent follow-up".into());
+            .apply_external_edit(INDEPENDENT_PROMPT.into());
         app.chat_widget.handle_key_event(KeyCode::Tab.into());
+    }
+
+    if scenario == SafetyRetryScenario::PickerHeld {
+        app.chat_widget.apply_external_edit(PICKER_PROMPT.into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        let origin = crate::chatwidget::PickerInputOrigin {
+            backend_id: app_server.backend_id(),
+            thread_id: source_thread_id,
+            model: CURRENT_MODEL.into(),
+            effort: app
+                .chat_widget
+                .effective_collaboration_mode()
+                .reasoning_effort(),
+        };
+        // Confirm the current choice synchronously, while the source is still running.
+        app.apply_default_model_selection(
+            &mut app_server,
+            origin.model.clone(),
+            origin.effort.clone(),
+            /*offer_sparkle*/ false,
+        )
+        .await;
+        assert!(app.chat_widget.picker_input_matches(&origin));
+        app.chat_widget
+            .apply_external_edit(INDEPENDENT_PROMPT.into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            [PICKER_PROMPT, INDEPENDENT_PROMPT]
+        );
     }
 
     if let Some(committed_steer) = committed_steer {
         submit_prompt(&mut app, committed_steer);
         let steer = next_user_turn_event(&mut app_event_rx);
+        let AppCommand::UserTurn {
+            client_user_message_id,
+            ..
+        } = &steer
+        else {
+            unreachable!()
+        };
+        let steer_id = client_user_message_id.clone();
         app.submit_thread_op(&mut app_server, source_thread_id, steer)
             .await?;
-        drive_until_request_count(&mut app, &mut app_server, &server, active_request_count + 1)
-            .await;
+        if scenario == SafetyRetryScenario::DelayedReceipt {
+            // The model has the steer, but its receipt is still on the backend stream.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                server.wait_for_request_count(active_request_count + 1),
+            )
+            .await?;
+            let input = app.chat_widget.capture_thread_input_state().unwrap();
+            assert!(
+                input
+                    .pending_steers
+                    .iter()
+                    .any(|pending| pending.client_id == steer_id)
+            );
+        } else {
+            drive_until_request_count(&mut app, &mut app_server, &server, active_request_count + 1)
+                .await;
+        }
         let source = app_server
             .thread_read(source_thread_id, /*include_turns*/ true)
             .await?;
@@ -1393,6 +1472,7 @@ computer_use = false
     }
     let mut replayed_history = String::new();
     let mut follow_ups = Vec::new();
+    let mut submissions = Vec::new();
     while let Ok(event) = app_event_rx.try_recv() {
         if let AppEvent::CodexOp(AppCommand::UserTurn { items, .. })
         | AppEvent::SubmitThreadOp {
@@ -1401,6 +1481,12 @@ computer_use = false
         } = &event
         {
             follow_ups.push(items.clone());
+            submissions.push(event);
+            continue;
+        }
+        if matches!(event, AppEvent::ReleasePickerInput { .. }) {
+            submissions.push(event);
+            continue;
         }
         if let AppEvent::InsertHistoryCell(cell) = event {
             let rendered = lines_to_single_string(&cell.transcript_lines(/*width*/ 80));
@@ -1415,28 +1501,7 @@ computer_use = false
             }
         }
     }
-    if matches!(
-        scenario,
-        SafetyRetryScenario::BeforeRelease | SafetyRetryScenario::AfterRelease
-    ) {
-        let expected = if scenario == SafetyRetryScenario::BeforeRelease {
-            assert_eq!(
-                app.chat_widget.queued_user_message_texts(),
-                ["held retry", "covered edit"]
-            );
-            "independent follow-up"
-        } else {
-            assert!(app.chat_widget.queued_user_message_texts().is_empty());
-            "covered edit"
-        };
-        assert_eq!(
-            follow_ups,
-            [vec![UserInput::Text {
-                text: expected.into(),
-                text_elements: Vec::new()
-            }]]
-        );
-    }
+    let queued_after_retry = app.chat_widget.queued_user_message_texts();
     assert_eq!(
         replayed_history.contains("Conversation interrupted"),
         scenario == SafetyRetryScenario::InterruptedPrevious
@@ -1450,7 +1515,7 @@ computer_use = false
         1,
         "the fork should render the retried prompt once: {forked_history}"
     );
-    if committed_steer.is_some() {
+    if committed_steer.is_some() && scenario != SafetyRetryScenario::DelayedReceipt {
         let rendered_retry = forked_history
             .lines()
             .skip_while(|line| !line.contains(RETRY_PROMPT))
@@ -1459,7 +1524,46 @@ computer_use = false
         insta::assert_snapshot!("safety_retry_committed_steer_history", rendered_retry);
     }
 
-    drive_until_request_count(&mut app, &mut app_server, &server, expected_request_count).await;
+    // Let the inherited goal finish before sending the posted command as a separate turn.
+    wait_for_turn_completed(&mut app, &mut app_server, retry_thread_id).await;
+    for event in submissions {
+        Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
+    }
+    if let Some(expected) = expected_follow_up {
+        if scenario == SafetyRetryScenario::BeforeRelease {
+            assert_eq!(queued_after_retry, ["held retry", "covered edit"]);
+        } else {
+            assert!(queued_after_retry.is_empty(), "{queued_after_retry:?}");
+        }
+        assert_eq!(
+            follow_ups,
+            [vec![UserInput::Text {
+                text: expected.into(),
+                text_elements: Vec::new()
+            }]]
+        );
+        wait_for_turn_completed(&mut app, &mut app_server, retry_thread_id).await;
+    } else {
+        assert!(
+            follow_ups.is_empty(),
+            "unexpected retry follow-up: {follow_ups:?}"
+        );
+    }
+    assert_eq!(
+        server.requests().await.len(),
+        follow_up_index + usize::from(expected_follow_up.is_some())
+    );
+    while let Ok(event) = app_event_rx.try_recv() {
+        assert!(!matches!(
+            event,
+            AppEvent::CodexOp(AppCommand::UserTurn { .. })
+                | AppEvent::SubmitThreadOp {
+                    op: AppCommand::UserTurn { .. },
+                    ..
+                }
+                | AppEvent::ReleasePickerInput { .. }
+        ));
+    }
     let source = app_server
         .thread_read(source_thread_id, /*include_turns*/ true)
         .await?;
@@ -1500,6 +1604,11 @@ computer_use = false
     assert_eq!(user_message_count(&retry, &expected_retry_prompt), 1);
     if let Some(committed_steer) = committed_steer {
         assert_eq!(user_message_count(&source, committed_steer), 1);
+        assert_eq!(user_message_count(&retry, committed_steer), 0);
+    }
+    if let Some(expected) = expected_follow_up {
+        assert_eq!(user_message_count(&source, expected), 0);
+        assert_eq!(user_message_count(&retry, expected), 1);
     }
     if let Some(previous_prompt) = previous_prompt {
         assert_eq!(user_message_count(&source, previous_prompt), 1);
@@ -1524,12 +1633,51 @@ computer_use = false
     assert!(retry_goal.tokens_used >= expected_source_tokens);
     assert!(retry_goal.time_used_seconds >= source_goal.time_used_seconds);
 
+    if scenario == SafetyRetryScenario::PickerHeld {
+        assert_eq!(user_message_count(&source, PICKER_PROMPT), 0);
+        assert_eq!(user_message_count(&retry, PICKER_PROMPT), 0);
+        app.select_agents_overview_thread(&mut tui, &mut app_server, source_thread_id)
+            .await?;
+        assert_eq!(app.active_thread_id, Some(source_thread_id));
+        drain_active_thread_events(&mut app);
+        let mut releases = 0;
+        while let Ok(event) = app_event_rx.try_recv() {
+            if let AppEvent::ReleasePickerInput { origin, .. } = &event {
+                assert_eq!(origin.thread_id, source_thread_id);
+                assert_eq!(origin.backend_id, app_server.backend_id());
+                releases += 1;
+                Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
+            }
+        }
+        assert!(releases > 0);
+        wait_for_turn_completed(&mut app, &mut app_server, source_thread_id).await;
+        let returned = app_server
+            .thread_read(source_thread_id, /*include_turns*/ true)
+            .await?;
+        assert_eq!(user_message_count(&returned, PICKER_PROMPT), 1);
+        assert_eq!(user_message_count(&returned, INDEPENDENT_PROMPT), 0);
+    }
+
     let request_bodies = server
         .requests()
         .await
         .iter()
         .map(|request| serde_json::from_slice::<Value>(request))
         .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(request_bodies.len(), expected_request_count);
+    if let Some(expected) = expected_follow_up {
+        let texts = user_input_texts(&request_bodies[follow_up_index]);
+        assert_eq!(texts.iter().filter(|text| *text == expected).count(), 1);
+        assert!(!texts.iter().any(|text| text == PICKER_PROMPT));
+    }
+    if scenario == SafetyRetryScenario::PickerHeld {
+        let texts = user_input_texts(&request_bodies[follow_up_index + 1]);
+        assert_eq!(
+            texts.iter().filter(|text| *text == PICKER_PROMPT).count(),
+            1
+        );
+        assert!(!texts.iter().any(|text| text == INDEPENDENT_PROMPT));
+    }
     let retry_request = request_bodies
         .get(retry_request_index)
         .expect("retry should issue a Responses API request");
@@ -1625,6 +1773,22 @@ async fn safety_retry_respects_the_first_writable_dequeue() -> Result<()> {
         run_safety_retry(None, None, None, scenario).await?;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safety_retry_reconciles_a_committed_steer_before_its_receipt_arrives() -> Result<()> {
+    run_safety_retry(
+        Some(PREVIOUS_PROMPT),
+        None,
+        Some(COMMITTED_STEER),
+        SafetyRetryScenario::DelayedReceipt,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safety_retry_leaves_picker_input_on_the_source_until_return() -> Result<()> {
+    run_safety_retry(None, None, None, SafetyRetryScenario::PickerHeld).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

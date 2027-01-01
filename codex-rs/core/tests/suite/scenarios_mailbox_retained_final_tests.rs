@@ -26,11 +26,13 @@ const DELIVERED: &str = "Worker updates received.";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Exit {
     RefusedSteer,
+    RefusedSteerAfterStart,
     RefusedHeartbeat,
     AcceptedSteer,
     Close,
     CloseAfterStart,
     CloseAfterDone,
+    CloseAfterIgnoredPair,
     InterruptedAfterStart,
     Retry,
     RetryAfterStart,
@@ -83,7 +85,11 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
     final_item["item"]["phase"] = json!("final_answer");
     let failed_interrupt = matches!(
         exit,
-        Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::CloseAfterStart | Exit::CloseAfterDone
+        Exit::RetryAfterStart
+            | Exit::RetryAfterDone
+            | Exit::CloseAfterStart
+            | Exit::CloseAfterDone
+            | Exit::CloseAfterIgnoredPair
     );
     let ack = if failed_interrupt {
         "response.interrupt.failed"
@@ -91,7 +97,14 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
         "response.interrupt.accepted"
     };
     let mut drain = vec![json!({"type": ack, "response_id": "first"}), final_item];
-    if failed_interrupt || exit == Exit::InterruptedAfterStart {
+    if exit == Exit::CloseAfterIgnoredPair {
+        let item = json!({"type": "unknown_output_item"});
+        drain.push(json!({"type": "response.output_item.added", "item": item}));
+        drain.push(json!({"type": "response.output_item.done", "item": item}));
+    } else if exit == Exit::RefusedSteerAfterStart {
+        // The distinct after-final completion gates the steer without finishing this item.
+        drain.push(responses::ev_reasoning_item_added("partial", &["Pending"]));
+    } else if failed_interrupt || exit == Exit::InterruptedAfterStart {
         drain.push(responses::ev_reasoning_item_added("after-final", &["Done"]));
     }
     if matches!(exit, Exit::RetryAfterDone | Exit::CloseAfterDone) {
@@ -99,6 +112,7 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
     }
     match exit {
         Exit::RefusedSteer
+        | Exit::RefusedSteerAfterStart
         | Exit::RefusedHeartbeat
         | Exit::AcceptedSteer
         | Exit::InterruptedAfterStart => {
@@ -111,7 +125,10 @@ fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
             }
             drain.push(terminal);
         }
-        Exit::Close | Exit::CloseAfterStart | Exit::CloseAfterDone => {}
+        Exit::Close
+        | Exit::CloseAfterStart
+        | Exit::CloseAfterDone
+        | Exit::CloseAfterIgnoredPair => {}
         Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone => {
             drain.push(json!({
                 "type": "response.failed",
@@ -219,12 +236,14 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
 }
 
 #[test_case(Exit::RefusedSteer, ORIGINAL; "refused_joined_steer")]
+#[test_case(Exit::RefusedSteerAfterStart, ORIGINAL; "refused_joined_steer_after_unfinished_reasoning")]
 #[test_case(Exit::RefusedHeartbeat, ORIGINAL; "refused_joined_heartbeat")]
 #[test_case(Exit::AcceptedSteer, ORIGINAL; "accepted_joined_steer")]
 #[test_case(Exit::Close, ORIGINAL; "close_visible_final")]
 #[test_case(Exit::Close, ""; "close_empty_final")]
 #[test_case(Exit::CloseAfterStart, ORIGINAL; "close_after_unfinished_reasoning")]
 #[test_case(Exit::CloseAfterDone, ORIGINAL; "close_after_finished_reasoning")]
+#[test_case(Exit::CloseAfterIgnoredPair, ORIGINAL; "close_after_ignored_pair")]
 #[test_case(Exit::InterruptedAfterStart, ORIGINAL; "interrupted_after_unfinished_reasoning")]
 #[test_case(Exit::Retry, ORIGINAL; "retry_visible_final")]
 #[test_case(Exit::Retry, ""; "retry_empty_final")]
@@ -244,16 +263,21 @@ async fn retained_final_requires_real_work_to_reopen(
     let drain = drain_after_final(exit, answer);
     let terminal = matches!(
         exit,
-        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::AcceptedSteer
+        Exit::RefusedSteer
+            | Exit::RefusedSteerAfterStart
+            | Exit::RefusedHeartbeat
+            | Exit::AcceptedSteer
     )
     .then(|| drain.last().expect("interrupted completion").clone());
     first.push(drain);
     let deferred = matches!(
         exit,
         Exit::RefusedSteer
+            | Exit::RefusedSteerAfterStart
             | Exit::RefusedHeartbeat
             | Exit::Close
             | Exit::CloseAfterDone
+            | Exit::CloseAfterIgnoredPair
             | Exit::InterruptedAfterStart
             | Exit::Retry
             | Exit::RetryAfterDone
@@ -324,7 +348,7 @@ async fn retained_final_requires_real_work_to_reopen(
     assert_eq!(std::fs::read_to_string(home.join("stops"))?, stops);
     let attempts = std::fs::read_to_string(home.join("attempts"))?;
     let initial = match exit {
-        Exit::Close | Exit::CloseAfterDone => "cancelled",
+        Exit::Close | Exit::CloseAfterDone | Exit::CloseAfterIgnoredPair => "cancelled",
         Exit::Retry
         | Exit::RetryAfterStart
         | Exit::RetryAfterDone
@@ -366,7 +390,10 @@ fn assert_delivery(connections: &[Vec<responses::WebSocketRequest>], exit: Exit,
         connections[1].as_slice()
     };
     assert_eq!(next.len(), 1 + usize::from(deferred));
-    if matches!(exit, Exit::CloseAfterStart | Exit::CloseAfterDone) {
+    if matches!(
+        exit,
+        Exit::CloseAfterStart | Exit::CloseAfterDone | Exit::CloseAfterIgnoredPair
+    ) {
         assert_eq!(next[0].body_json()["previous_response_id"], Value::Null);
     }
     for request in next {

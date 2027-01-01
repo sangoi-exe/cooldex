@@ -34,7 +34,7 @@ async fn confirm_permission_selection(
     color_eyre::eyre::bail!("permission update was not confirmed");
 }
 
-fn trust_launch_folder(app: &mut App) {
+pub(super) fn trust_launch_folder(app: &mut App) {
     for cwd in [
         app.config.cwd.to_path_buf(),
         app.chat_widget.config_ref().cwd.to_path_buf(),
@@ -1129,6 +1129,32 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
     Ok(())
 }
 
+pub(super) fn init_dashboard_project(source: &Path) -> Result<impl Fn(&[&str]) + '_> {
+    std::fs::create_dir_all(source.join("subdir"))?;
+    let git = move |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(["-c", "commit.gpgSign=false"])
+            .args(args)
+            .current_dir(source)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(source.join("subdir/file"), "default branch")?;
+    git(&["add", "."]);
+    git(&["commit", "-m", "default"]);
+    Ok(git)
+}
+
 #[tokio::test]
 async fn command_center_new_checkout_and_worktree_preserve_source_and_default_branch() -> Result<()>
 {
@@ -1138,28 +1164,7 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
     for (remote_only, stale_local) in [(false, false), (true, false), (false, true)] {
         let directory = tempdir()?;
         let source = directory.path().join("project");
-        std::fs::create_dir_all(source.join("subdir"))?;
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(["-c", "commit.gpgSign=false"])
-                .args(args)
-                .current_dir(&source)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        git(&["init", "-b", "main"]);
-        std::fs::write(source.join("subdir/file"), "default branch")?;
-        git(&["add", "."]);
-        git(&["commit", "-m", "default"]);
+        let git = init_dashboard_project(&source)?;
         if remote_only {
             git(&["update-ref", "refs/remotes/origin/release/default", "HEAD"]);
             git(&[

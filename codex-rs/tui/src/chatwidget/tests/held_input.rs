@@ -48,14 +48,14 @@ fn assert_rejected_input_held(chat: &mut ChatWidget) {
     assert!(!chat.maybe_send_next_queued_input());
 }
 
-fn start_explicit_turn(chat: &mut ChatWidget, ops: &mut UnboundedReceiver<Op>) {
+fn start_explicit_turn(chat: &mut ChatWidget, ops: &mut UnboundedReceiver<Op>, turn: &str) {
     chat.apply_external_edit("new work".into());
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
     let Op::UserTurn { items, .. } = next_submit_op(ops) else {
         unreachable!()
     };
     assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "new work");
-    handle_turn_started(chat, "B");
+    handle_turn_started(chat, turn);
 }
 
 fn submit_answer(
@@ -128,7 +128,7 @@ async fn interrupted_answer_receipt_releases_only_its_own_hold() {
         );
         assert_no_submit_op(&mut ops);
 
-        start_explicit_turn(&mut chat, &mut ops);
+        start_explicit_turn(&mut chat, &mut ops, "B");
         chat.apply_external_edit("new follow-up".into());
         chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
         chat.apply_external_edit("draft".into());
@@ -168,28 +168,59 @@ async fn interrupted_answer_receipt_releases_only_its_own_hold() {
     }
 }
 
+enum Receipts {
+    BeforeCompletion,
+    AfterCompletion,
+    SurvivingSecond,
+    FirstThenSecond,
+    SecondThenFirst,
+    Grouped,
+}
+
+enum Release {
+    AfterReceipts,
+    Settings,
+    Running,
+}
+
 #[tokio::test]
 async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
-    enum Receipts {
-        BeforeCompletion,
-        AfterCompletion,
-        SurvivingSecond,
-        FirstThenSecond,
-        SecondThenFirst,
-        Grouped,
-    }
     use Receipts::*;
-    for (order, settings) in [
-        (BeforeCompletion, false),
-        (AfterCompletion, false),
-        (SurvivingSecond, false),
-        (FirstThenSecond, false),
-        (SecondThenFirst, false),
-        (Grouped, false),
-        (FirstThenSecond, true),
-        (SecondThenFirst, true),
-        (Grouped, true),
-    ] {
+    use Release::*;
+    check_retry_recovery([
+        (BeforeCompletion, AfterReceipts),
+        (AfterCompletion, AfterReceipts),
+        (SurvivingSecond, AfterReceipts),
+        (FirstThenSecond, AfterReceipts),
+        (SecondThenFirst, AfterReceipts),
+        (Grouped, AfterReceipts),
+        (FirstThenSecond, Settings),
+        (SecondThenFirst, Settings),
+        (Grouped, Settings),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn running_turn_recovers_first_then_second_in_queue_order() {
+    check_retry_recovery([(Receipts::FirstThenSecond, Release::Running)]).await;
+}
+
+#[tokio::test]
+async fn running_turn_recovers_second_then_first_in_queue_order() {
+    check_retry_recovery([(Receipts::SecondThenFirst, Release::Running)]).await;
+}
+
+#[tokio::test]
+async fn running_turn_recovers_grouped_receipts_in_queue_order() {
+    check_retry_recovery([(Receipts::Grouped, Release::Running)]).await;
+}
+
+async fn check_retry_recovery(cases: impl IntoIterator<Item = (Receipts, Release)>) {
+    use Receipts::*;
+    for (order, release) in cases {
+        let settings = matches!(release, Release::Settings);
+        let running = matches!(release, Release::Running);
         let cancel_both = matches!(order, FirstThenSecond | SecondThenFirst | Grouped);
         let second_interrupt = !matches!(order, BeforeCompletion | AfterCompletion);
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(None).await;
@@ -239,7 +270,7 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
         assert_no_submit_op(&mut ops);
 
         // An uncertain opener blocks automatic release, not an explicit new turn.
-        start_explicit_turn(&mut chat, &mut ops);
+        start_explicit_turn(&mut chat, &mut ops, "B");
         chat.apply_external_edit("later queued".into());
         chat.handle_key_event(KeyCode::Tab.into());
         let confirm_first = |chat: &mut ChatWidget| {
@@ -282,7 +313,10 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
                 assert!(chat.bottom_pane.has_active_view());
             }
             handle_turn_interrupted(&mut chat, "B");
-            if settings {
+            if running {
+                start_explicit_turn(&mut chat, &mut ops, "C");
+            }
+            if settings || running {
                 chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
             }
             let confirm_second = |chat: &mut ChatWidget| {
@@ -295,6 +329,9 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
                 );
             };
             match order {
+                Grouped if running => {
+                    chat.reconcile_recovered_messages(&[selected.clone(), second.clone()]);
+                }
                 Grouped => {
                     let mut parked = chat.capture_thread_input_state().unwrap();
                     parked.settle_input_terminals(
@@ -305,10 +342,18 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
                 }
                 FirstThenSecond => {
                     confirm_first(&mut chat);
+                    if running {
+                        assert_eq!(chat.composer_text_with_pending(), "");
+                        assert_no_submit_op(&mut ops);
+                    }
                     confirm_second(&mut chat);
                 }
                 SecondThenFirst => {
                     confirm_second(&mut chat);
+                    if running {
+                        assert_eq!(chat.composer_text_with_pending(), "");
+                        assert_no_submit_op(&mut ops);
+                    }
                     confirm_first(&mut chat);
                 }
                 SurvivingSecond => confirm_first(&mut chat),
@@ -325,7 +370,9 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
         }
         assert_no_submit_op(&mut ops);
         let draft = if settings { "existing draft" } else { "" };
-        assert_eq!(chat.composer_text_with_pending(), draft);
+        if !running {
+            assert_eq!(chat.composer_text_with_pending(), draft);
+        }
         if settings {
             assert!(chat.bottom_pane.has_active_view());
             chat.handle_key_event(KeyCode::Esc.into());
@@ -335,7 +382,7 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
             );
             assert_eq!(chat.composer_text_with_pending(), draft);
             chat.set_queue_autosend_suppressed(false);
-        } else {
+        } else if !running {
             chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
         }
         if cancel_both {
@@ -351,6 +398,23 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
             assert!(chat.input_queue.has_manual_hold());
             assert!(!chat.maybe_send_next_queued_input());
             assert_no_submit_op(&mut ops);
+            if running {
+                handle_turn_completed(&mut chat, "C", None);
+                assert_no_submit_op(&mut ops);
+                chat.handle_key_event(KeyCode::Enter.into());
+                let Op::UserTurn {
+                    items,
+                    input_source,
+                    ..
+                } = next_submit_op(&mut ops)
+                else {
+                    unreachable!()
+                };
+                assert_eq!(input_source, None);
+                assert_matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "original rejected edit\nlater rejected edit\nfirst queued\nlater queued");
+                assert_eq!(chat.queued_user_message_texts(), ["separate answer"]);
+                assert_no_submit_op(&mut ops);
+            }
             continue;
         }
         assert_eq!(
@@ -517,7 +581,7 @@ async fn esc_retries_only_the_elected_answer_not_a_held_rejection() {
         let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
         chat.thread_id = Some(ThreadId::new());
         restore_rejected_input(&mut chat).await;
-        start_explicit_turn(&mut chat, &mut ops);
+        start_explicit_turn(&mut chat, &mut ops, "B");
         if earlier_prompt {
             chat.apply_external_edit("ordinary steer".into());
             chat.handle_key_event(KeyEvent::from(KeyCode::Enter));

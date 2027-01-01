@@ -371,6 +371,8 @@ enum LegacyProjection {
     Superseded,
     HiddenMalformed,
     Rebound,
+    AssistantRebound,
+    ZeroResidual,
 }
 
 fn legacy_summary() -> RolloutItem {
@@ -400,6 +402,11 @@ fn mark_legacy_base(
     terminal: &ResponseItemId,
 ) {
     let predecessor = uuid::Uuid::now_v7().to_string();
+    let rebound = matches!(
+        case,
+        LegacyProjection::Rebound | LegacyProjection::AssistantRebound
+    );
+    let saved_note = rebound || case == LegacyProjection::ZeroResidual;
     base.window_number = Some(1);
     base.first_window_id = Some(predecessor.clone());
     base.previous_window_id = Some(predecessor);
@@ -412,18 +419,22 @@ fn mark_legacy_base(
         },
         first_live_item_id: None,
         after_replacement: false,
-        handoff_preparation: if case == LegacyProjection::Rebound {
+        handoff_preparation: if saved_note {
             codex_history::HandoffPreparation::Available
         } else {
             codex_history::HandoffPreparation::RequestFailed
         },
-        handoff_text: (case == LegacyProjection::Rebound)
-            .then(|| "inherited legacy reminder".into()),
+        handoff_text: saved_note.then(|| "inherited legacy reminder".into()),
     });
     let mut z = user_message("z");
     z.set_id(Some(z_id.clone()));
     let mut replacement = vec![z.into()];
-    if case == LegacyProjection::Rebound {
+    if case == LegacyProjection::AssistantRebound {
+        let mut answer = assistant_message("historical answer", Some(MessagePhase::FinalAnswer));
+        answer.set_id(Some(ResponseItemId::new("msg")));
+        replacement.push(answer.into());
+    }
+    if rebound {
         let mut mail = private_mail("z");
         mail.set_id(Some(terminal.clone()));
         replacement.push(mail.into());
@@ -443,24 +454,33 @@ fn mark_legacy_base(
 #[test_case::test_case(LegacyProjection::Superseded; "residual debit cannot reactivate superseded marker")]
 #[test_case::test_case(LegacyProjection::HiddenMalformed; "residual debit exposes malformed marker")]
 #[test_case::test_case(LegacyProjection::Rebound; "mixed debtor keeps consumed rebound marker")]
+#[test_case::test_case(LegacyProjection::AssistantRebound; "legacy rebuild loses rebound assistant boundary")]
+#[test_case::test_case(LegacyProjection::ZeroResidual; "zero residual summary cannot deactivate pending recovery")]
 #[tokio::test]
 async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     use LegacyProjection::*;
-    let mixed = matches!(case, Mixed | MixedWithBase | Rebound);
-    let marked = matches!(
-        case,
-        Applied | DuplicateApplied | Superseded | HiddenMalformed | Rebound
-    );
+    let rebound = matches!(case, Rebound | AssistantRebound);
+    let mixed = rebound || matches!(case, Mixed | MixedWithBase);
+    let marked = rebound
+        || matches!(
+            case,
+            Applied | DuplicateApplied | Superseded | HiddenMalformed | ZeroResidual
+        );
     let newer = marked || matches!(case, Masked | OlderBase | MixedWithBase | SameBase);
     let window = uuid::Uuid::now_v7().to_string();
     let z_id = ResponseItemId::new("msg");
-    let terminal = if case == Rebound {
+    let terminal = if rebound {
         ResponseItemId::new("am")
     } else {
         z_id.clone()
     };
     let mut records = Vec::new();
-    for id in ["z", "a", "b", "t"] {
+    let turns: &[&str] = if case == ZeroResidual {
+        &["z", "b"]
+    } else {
+        &["z", "a", "b", "t"]
+    };
+    for &id in turns {
         if id == "t" {
             records.push(legacy_summary());
         }
@@ -487,7 +507,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
             }
             records.push(RolloutItem::Compacted(Box::new(base)));
         }
-        if (id == "a" && matches!(case, Applied | Rebound))
+        if (id == "a" && (case == Applied || rebound))
             || (matches!(id, "z" | "a") && case == DuplicateApplied)
         {
             records.push(RolloutItem::PostCompactRecoveryApplied(
@@ -495,7 +515,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                     compaction_window_id: window.clone(),
                     boundary_item_id: terminal.to_string(),
                     turn_id: id.into(),
-                    payload_kind: if case == Rebound {
+                    payload_kind: if rebound {
                         codex_history::PostCompactRecoveryPayloadKind::HandoffAndRecovery
                     } else {
                         codex_history::PostCompactRecoveryPayloadKind::RecoveryOnly
@@ -503,7 +523,9 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                 },
             ));
         }
-        if id == "a" && matches!(case, Superseded | HiddenMalformed) {
+        if (id == "a" && matches!(case, Superseded | HiddenMalformed))
+            || (id == "b" && case == ZeroResidual)
+        {
             records.push(legacy_summary());
         }
         if matches!(id, "b" | "t") {
@@ -514,7 +536,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         }
         records.push(complete);
     }
-    records.push(fork_rollback(2));
+    records.push(fork_rollback(if case == ZeroResidual { 1 } else { 2 }));
     if newer {
         records.push(attributed_turn("u").0);
     }
@@ -524,7 +546,10 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     config.token_budget = None;
     config.prepare_token_budget_for_startup().unwrap();
     let prepared = fork.prepare(&config).await;
-    if mixed || matches!(case, SameBase | DuplicateApplied) {
+    if matches!(
+        case,
+        Mixed | MixedWithBase | Rebound | SameBase | DuplicateApplied
+    ) {
         let history = prepared.expect("unchanged legacy selection");
         assert!(!history.get_rollout_items().iter().any(|item| matches!(
             item,
