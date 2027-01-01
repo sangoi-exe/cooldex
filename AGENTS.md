@@ -162,6 +162,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 
 ## Cooldex Root Atlas
 
+- [Native runtime decisions](docs/cooldex-runtime.md#native-runtime-decisions) — x86-64 only. The TUI owns foreground arbitration and queued delivery. Core owns sampling continuation, inherited recovery and tool dependencies.
 - [Upstream assessment](#upstream-assessment-and-selective-adoption) — `tools/upstream-triage.py`, `.sangoi/reference/areas/upstream-families.toml` and `tools/test-upstream-triage.py` (guarded `upstream-triage-tests`).
 - [Model requests, retry and remembered choice](docs/cooldex-runtime.md#model-requests-retry-and-remembered-choice) — model metadata, per-turn HTTP reuse, capacity retries and client-owned safety choices.
 - [Tool catalogs and terminal sessions](docs/cooldex-runtime.md#tool-catalogs-and-terminal-sessions) — Code Mode gRPC host ownership, catalog revisions, signatures and incremental declarations, MCP binding and startup, terminal ID ownership and input cancellation.
