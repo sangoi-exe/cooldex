@@ -25,105 +25,191 @@ impl<'a> PostCompactRecoveryReplayItem<'a> {
     }
 }
 
-pub(super) fn reconstruct_post_compact_recovery(
-    mut replay: Vec<PostCompactRecoveryReplayItem<'_>>,
-) -> PostCompactRecoveryRuntimeState {
-    replay.reverse();
-    let Some((compaction_index, compacted)) =
-        replay
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, replay_item)| match replay_item.item {
-                RolloutItem::Compacted(compacted) => Some((index, compacted)),
-                _ => None,
-            })
-    else {
-        return if replay.iter().any(|replay_item| {
-            matches!(replay_item.item, RolloutItem::PostCompactRecoveryApplied(_))
-        }) {
-            PostCompactRecoveryRuntimeState::Blocked(
-                PostCompactRecoveryFailureClass::MalformedApplicationProof,
-            )
-        } else {
-            PostCompactRecoveryRuntimeState::Absent
-        };
-    };
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(super) enum RecoveryDisposition {
+    Inactive,
+    Pending,
+    Consumed,
+}
 
-    if compacted.post_compact_recovery.is_none() {
-        return if replay[compaction_index + 1..].iter().any(|replay_item| {
-            matches!(replay_item.item, RolloutItem::PostCompactRecoveryApplied(_))
-        }) {
-            PostCompactRecoveryRuntimeState::Blocked(
-                PostCompactRecoveryFailureClass::MalformedApplicationProof,
-            )
-        } else {
-            PostCompactRecoveryRuntimeState::Absent
-        };
+pub(super) struct RecoverySelection {
+    pub(super) checkpoint_index: Option<usize>,
+    pub(super) replacement_index: Option<usize>,
+    pub(super) application_indices: Vec<usize>,
+    pub(super) effective: Result<
+        (RecoveryDisposition, PostCompactRecoveryRuntimeState),
+        PostCompactRecoveryFailureClass,
+    >,
+}
+
+impl RecoverySelection {
+    pub(super) fn runtime(self) -> PostCompactRecoveryRuntimeState {
+        match self.effective {
+            Ok((_, state)) => state,
+            Err(failure) => PostCompactRecoveryRuntimeState::Blocked(failure),
+        }
     }
+}
 
-    let identity = match identity_from_compaction(compacted) {
-        Ok(identity) => identity,
-        Err(failure) => return PostCompactRecoveryRuntimeState::Blocked(failure),
-    };
+// Merge-safety anchor: select the newest surviving checkpoint once, including an
+// unmarked supersession. An applied marker without a note is consumed, not inactive.
+pub(super) fn select_recovery(replay: &[PostCompactRecoveryReplayItem<'_>]) -> RecoverySelection {
+    let mut checkpoint = None;
+    let mut replacement_index = None;
+    let mut applications = Vec::new();
+    'replay: for (position, entry) in replay.iter().enumerate() {
+        let record = match entry.item {
+            RolloutItem::Compacted(record) => Some(record.as_ref()),
+            _ => None,
+        };
+        let application = matches!(entry.item, RolloutItem::PostCompactRecoveryApplied(_));
+        // SAFETY: input-only branches. A legacy checkpoint owns recovery but
+        // does not bound model history; keep looking for a physical replacement.
+        unsafe {
+            core::arch::asm!(
+                "test {selected}, {selected}",
+                "jnz 2f",
+                "test {application}, {application}",
+                "jnz {remember}",
+                "test {checkpoint}, {checkpoint}",
+                "jz 3f",
+                "test {physical}, {physical}",
+                "jnz {both}",
+                "jmp {legacy}",
+                "2:",
+                "test {physical}, {physical}",
+                "jnz {base}",
+                "3:",
+                selected = in(reg_byte) u8::from(checkpoint.is_some()),
+                application = in(reg_byte) u8::from(application),
+                checkpoint = in(reg_byte) u8::from(record.is_some()),
+                physical = in(reg_byte) u8::from(record.and_then(|r| r.replacement_history.as_ref()).is_some()),
+                remember = label { applications.push(entry); },
+                legacy = label { checkpoint = Some((position, record.expect("legacy checkpoint"))); },
+                both = label {
+                    checkpoint = Some((position, record.expect("physical checkpoint")));
+                    replacement_index = Some(entry.index);
+                    break 'replay;
+                },
+                base = label {
+                    replacement_index = Some(entry.index);
+                    break 'replay;
+                },
+                options(nomem, nostack),
+            );
+        }
+    }
+    applications.reverse();
+    RecoverySelection {
+        checkpoint_index: checkpoint.map(|(position, _)| replay[position].index),
+        replacement_index,
+        application_indices: applications.iter().map(|entry| entry.index).collect(),
+        effective: resolve(
+            checkpoint.map(|(_, record)| record),
+            &applications,
+            checkpoint.map_or(&[][..], |(position, _)| &replay[position + 1..]),
+        ),
+    }
+}
 
-    if replay[..compaction_index].iter().any(|replay_item| {
-        matches!(
-            replay_item.item,
-            RolloutItem::PostCompactRecoveryApplied(applied)
-                if applied.compaction_window_id == identity.compaction_window_id
-                    && applied.boundary_item_id == identity.boundary_item_id
-        )
-    }) {
-        return PostCompactRecoveryRuntimeState::Blocked(
-            PostCompactRecoveryFailureClass::MalformedApplicationProof,
+fn resolve(
+    checkpoint: Option<&CompactedItem>,
+    applications: &[&PostCompactRecoveryReplayItem<'_>],
+    older: &[PostCompactRecoveryReplayItem<'_>],
+) -> Result<(RecoveryDisposition, PostCompactRecoveryRuntimeState), PostCompactRecoveryFailureClass>
+{
+    use PostCompactRecoveryFailureClass::MalformedApplicationProof;
+    use PostCompactRecoveryRuntimeState::Absent;
+    let marker = checkpoint.and_then(|record| record.post_compact_recovery.as_ref());
+    let has_application = !applications.is_empty();
+    // SAFETY: no memory access; the fallthrough requires a marked checkpoint.
+    unsafe {
+        core::arch::asm!(
+            "test {marked}, {marked}",
+            "jnz 2f",
+            "test {applied}, {applied}",
+            "jnz {malformed}",
+            "jmp {inactive}",
+            "2:",
+            marked = in(reg_byte) u8::from(marker.is_some()),
+            applied = in(reg_byte) u8::from(has_application),
+            malformed = label { return Err(MalformedApplicationProof); },
+            inactive = label { return Ok((RecoveryDisposition::Inactive, Absent)); },
+            options(nomem, nostack),
         );
     }
-
-    let applications = replay[compaction_index + 1..]
-        .iter()
-        .filter_map(|replay_item| match replay_item.item {
-            RolloutItem::PostCompactRecoveryApplied(applied) => {
-                Some((applied, replay_item.turn_id.as_deref()))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let handoff_text = compacted
-        .post_compact_recovery
-        .as_ref()
-        .and_then(|marker| marker.handoff_text.as_deref());
-    if applications.is_empty() {
-        return PostCompactRecoveryRuntimeState::pending(identity, handoff_text.map(str::to_owned));
-    }
-    for (applied, containing_turn_id) in applications {
-        if applied.compaction_window_id.is_empty()
-            || applied.boundary_item_id.is_empty()
-            || applied.turn_id.is_empty()
-            || containing_turn_id.is_none()
-            || containing_turn_id != Some(applied.turn_id.as_str())
-        {
-            return PostCompactRecoveryRuntimeState::Blocked(
-                PostCompactRecoveryFailureClass::MalformedApplicationProof,
-            );
-        }
-        if applied.compaction_window_id != identity.compaction_window_id
-            || applied.boundary_item_id != identity.boundary_item_id
-        {
-            return PostCompactRecoveryRuntimeState::Blocked(
-                PostCompactRecoveryFailureClass::BoundaryMismatch,
+    let identity = identity_from_compaction(checkpoint.expect("marked checkpoint"))?;
+    for entry in older {
+        let RolloutItem::PostCompactRecoveryApplied(proof) = entry.item else {
+            continue;
+        };
+        // SAFETY: compare the two exact ID observations without accessing their storage.
+        unsafe {
+            core::arch::asm!(
+                "test {window}, {boundary}",
+                "jnz {malformed}",
+                window = in(reg_byte) u8::from(proof.compaction_window_id == identity.compaction_window_id),
+                boundary = in(reg_byte) u8::from(proof.boundary_item_id == identity.boundary_item_id),
+                malformed = label { return Err(MalformedApplicationProof); },
+                options(nomem, nostack),
             );
         }
     }
-    let Some(text) = handoff_text else {
-        return PostCompactRecoveryRuntimeState::Absent;
-    };
-    match bounded_reminder(text) {
-        Ok(note) => PostCompactRecoveryRuntimeState::ReminderOnly { identity, note },
-        Err(_) => {
-            PostCompactRecoveryRuntimeState::Blocked(PostCompactRecoveryFailureClass::PacketCap)
+    for entry in applications {
+        let RolloutItem::PostCompactRecoveryApplied(proof) = entry.item else {
+            unreachable!("selected application");
+        };
+        let turn = entry.turn_id.as_deref();
+        // SAFETY: only scalar lengths and equality observations are read. Check
+        // structural errors before identity mismatch, in persisted proof order.
+        unsafe {
+            core::arch::asm!(
+                "test {window_len}, {window_len}",
+                "jz {malformed}",
+                "test {boundary_len}, {boundary_len}",
+                "jz {malformed}",
+                "test {turn_len}, {turn_len}",
+                "jz {malformed}",
+                "test {turn}, {turn}",
+                "jz {malformed}",
+                "test {window}, {boundary}",
+                "jz {mismatch}",
+                window_len = in(reg) proof.compaction_window_id.len(),
+                boundary_len = in(reg) proof.boundary_item_id.len(),
+                turn_len = in(reg) proof.turn_id.len(),
+                turn = in(reg_byte) u8::from(turn == Some(proof.turn_id.as_str())),
+                window = in(reg_byte) u8::from(proof.compaction_window_id == identity.compaction_window_id),
+                boundary = in(reg_byte) u8::from(proof.boundary_item_id == identity.boundary_item_id),
+                malformed = label { return Err(MalformedApplicationProof); },
+                mismatch = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
+                options(nomem, nostack),
+            );
         }
     }
+    let text = marker.expect("marked checkpoint").handoff_text.as_deref();
+    // SAFETY: input-only branches; Rust owns the note and identity on every exit.
+    unsafe {
+        core::arch::asm!(
+            "test {applied}, {applied}",
+            "jz {pending}",
+            "test {note}, {note}",
+            "jz {consumed}",
+            applied = in(reg_byte) u8::from(has_application),
+            note = in(reg_byte) u8::from(text.is_some()),
+            pending = label {
+                return Ok((RecoveryDisposition::Pending, PostCompactRecoveryRuntimeState::pending(identity, text.map(str::to_owned))));
+            },
+            consumed = label { return Ok((RecoveryDisposition::Consumed, Absent)); },
+            options(nomem, nostack),
+        );
+    }
+    let note = bounded_reminder(text.expect("consumed handoff"))
+        .map_err(|_| PostCompactRecoveryFailureClass::PacketCap)?;
+    Ok((
+        RecoveryDisposition::Consumed,
+        PostCompactRecoveryRuntimeState::ReminderOnly { identity, note },
+    ))
 }
 
 pub(crate) fn identity_from_compaction(

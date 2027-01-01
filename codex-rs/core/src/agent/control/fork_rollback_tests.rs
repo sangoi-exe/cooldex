@@ -366,6 +366,69 @@ enum LegacyProjection {
     OlderBase,
     MixedWithBase,
     SameBase,
+    Applied,
+    DuplicateApplied,
+    Superseded,
+    HiddenMalformed,
+    Rebound,
+}
+
+fn legacy_summary() -> RolloutItem {
+    let legacy = serde_json::from_value(serde_json::json!({
+        "message": format!("{}\nlegacy summary", crate::compact::SUMMARY_PREFIX),
+    }))
+    .unwrap();
+    RolloutItem::Compacted(Box::new(legacy))
+}
+
+fn private_mail(id: &str) -> ResponseItem {
+    InterAgentCommunication::new(
+        AgentPath::root().join("worker").unwrap(),
+        AgentPath::root(),
+        Vec::new(),
+        format!("private mail {id}"),
+        /*trigger_turn*/ true,
+    )
+    .to_model_input_item()
+}
+
+fn mark_legacy_base(
+    base: &mut CompactedItem,
+    case: LegacyProjection,
+    window: &str,
+    z_id: &ResponseItemId,
+    terminal: &ResponseItemId,
+) {
+    let predecessor = uuid::Uuid::now_v7().to_string();
+    base.window_number = Some(1);
+    base.first_window_id = Some(predecessor.clone());
+    base.previous_window_id = Some(predecessor);
+    base.window_id = Some(window.into());
+    base.post_compact_recovery = Some(codex_history::PostCompactRecoveryMarker {
+        boundary_item_id: if case == LegacyProjection::HiddenMalformed {
+            String::new()
+        } else {
+            terminal.to_string()
+        },
+        first_live_item_id: None,
+        after_replacement: false,
+        handoff_preparation: if case == LegacyProjection::Rebound {
+            codex_history::HandoffPreparation::Available
+        } else {
+            codex_history::HandoffPreparation::RequestFailed
+        },
+        handoff_text: (case == LegacyProjection::Rebound)
+            .then(|| "inherited legacy reminder".into()),
+    });
+    let mut z = user_message("z");
+    z.set_id(Some(z_id.clone()));
+    let mut replacement = vec![z.into()];
+    if case == LegacyProjection::Rebound {
+        let mut mail = private_mail("z");
+        mail.set_id(Some(terminal.clone()));
+        replacement.push(mail.into());
+    }
+    base.replacement_history = Some(replacement);
 }
 
 #[test_case::test_case(LegacyProjection::Attribution; "mail only debtor cannot transfer debt")]
@@ -375,19 +438,31 @@ enum LegacyProjection {
 #[test_case::test_case(LegacyProjection::OlderBase; "older physical base cannot replace selected base")]
 #[test_case::test_case(LegacyProjection::MixedWithBase; "mixed debtor preserves selected base")]
 #[test_case::test_case(LegacyProjection::SameBase; "mail only debtor leaves effective base unchanged")]
+#[test_case::test_case(LegacyProjection::Applied; "residual debit cannot undo consumed boundary")]
+#[test_case::test_case(LegacyProjection::DuplicateApplied; "one surviving application still consumes without a note")]
+#[test_case::test_case(LegacyProjection::Superseded; "residual debit cannot reactivate superseded marker")]
+#[test_case::test_case(LegacyProjection::HiddenMalformed; "residual debit exposes malformed marker")]
+#[test_case::test_case(LegacyProjection::Rebound; "mixed debtor keeps consumed rebound marker")]
 #[tokio::test]
 async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     use LegacyProjection::*;
-    let mixed = matches!(case, Mixed | MixedWithBase);
-    let newer = matches!(case, Masked | OlderBase | MixedWithBase | SameBase);
+    let mixed = matches!(case, Mixed | MixedWithBase | Rebound);
+    let marked = matches!(
+        case,
+        Applied | DuplicateApplied | Superseded | HiddenMalformed | Rebound
+    );
+    let newer = marked || matches!(case, Masked | OlderBase | MixedWithBase | SameBase);
+    let window = uuid::Uuid::now_v7().to_string();
+    let z_id = ResponseItemId::new("msg");
+    let terminal = if case == Rebound {
+        ResponseItemId::new("am")
+    } else {
+        z_id.clone()
+    };
     let mut records = Vec::new();
     for id in ["z", "a", "b", "t"] {
         if id == "t" {
-            let legacy = serde_json::from_value(serde_json::json!({
-                "message": format!("{}\nlegacy summary", crate::compact::SUMMARY_PREFIX),
-            }))
-            .unwrap();
-            records.push(RolloutItem::Compacted(Box::new(legacy)));
+            records.push(legacy_summary());
         }
         let (mut start, complete) = attributed_turn(id);
         if case == Unattributed {
@@ -397,28 +472,44 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         if matches!(id, "z" | "a") || (id == "b" && mixed) {
             records.push(rollout_response_item(user_message(id)));
         }
-        if (id == "z" && matches!(case, OlderBase | MixedWithBase | SameBase))
+        if (id == "z" && (marked || matches!(case, OlderBase | MixedWithBase | SameBase)))
             || (id == "a" && matches!(case, Masked | Unattributed | OlderBase | MixedWithBase))
         {
-            // Both markerless replacements lack window IDs. A's preimage omits Z.
+            // Markerless replacements lack window IDs. A's preimage omits Z.
             let mut base: CompactedItem = serde_json::from_value(serde_json::json!({
                 "message": "physical",
             }))
             .unwrap();
-            base.replacement_history = Some(vec![user_message(id).into()]);
+            if marked {
+                mark_legacy_base(&mut base, case, &window, &z_id, &terminal);
+            } else {
+                base.replacement_history = Some(vec![user_message(id).into()]);
+            }
             records.push(RolloutItem::Compacted(Box::new(base)));
         }
+        if (id == "a" && matches!(case, Applied | Rebound))
+            || (matches!(id, "z" | "a") && case == DuplicateApplied)
+        {
+            records.push(RolloutItem::PostCompactRecoveryApplied(
+                codex_history::PostCompactRecoveryAppliedItem {
+                    compaction_window_id: window.clone(),
+                    boundary_item_id: terminal.to_string(),
+                    turn_id: id.into(),
+                    payload_kind: if case == Rebound {
+                        codex_history::PostCompactRecoveryPayloadKind::HandoffAndRecovery
+                    } else {
+                        codex_history::PostCompactRecoveryPayloadKind::RecoveryOnly
+                    },
+                },
+            ));
+        }
+        if id == "a" && matches!(case, Superseded | HiddenMalformed) {
+            records.push(legacy_summary());
+        }
         if matches!(id, "b" | "t") {
-            let mail = InterAgentCommunication::new(
-                AgentPath::root().join("worker").unwrap(),
-                AgentPath::root(),
-                Vec::new(),
-                format!("private mail {id}"),
-                /*trigger_turn*/ true,
-            );
             records.extend([
                 RolloutItem::InterAgentCommunicationMetadata { trigger_turn: true },
-                rollout_response_item(mail.to_model_input_item()),
+                rollout_response_item(private_mail(id)),
             ]);
         }
         records.push(complete);
@@ -433,7 +524,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     config.token_budget = None;
     config.prepare_token_budget_for_startup().unwrap();
     let prepared = fork.prepare(&config).await;
-    if mixed || case == SameBase {
+    if mixed || matches!(case, SameBase | DuplicateApplied) {
         let history = prepared.expect("unchanged legacy selection");
         assert!(!history.get_rollout_items().iter().any(|item| matches!(
             item,
@@ -443,6 +534,11 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                     ..
                 })
         )));
+        if case == Rebound {
+            assert!(history.get_rollout_items().iter().any(|item| matches!(item,
+                RolloutItem::PostCompactRecoveryApplied(proof) if proof.boundary_item_id == z_id.as_str() && proof.turn_id == "a"
+            )));
+        }
         let child = fork.start(config, history).await;
         let latest = if newer { "u" } else { "a" };
         assert_eq!(
@@ -455,7 +551,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         );
         if newer {
             let turn = child.session.new_default_turn().await;
-            let input = child
+            let mut input = child
                 .session
                 .clone_history()
                 .await
@@ -465,12 +561,43 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                 )
                 .await;
             let users = input.iter().filter_map(user_text).collect::<Vec<_>>();
-            assert_eq!(users, [if case == SameBase { "z" } else { "a" }]);
+            if case == Rebound {
+                assert_eq!(users, ["z", "a"]);
+                crate::session::rollout_reconstruction::prepare_consumed_recovery_for_test(
+                    &child.session,
+                    &mut input,
+                )
+                .await;
+                assert!(history_contains_text(&input, "inherited legacy reminder"));
+                assert!(!history_contains_text(&input, "<post_compact_recovery>"));
+            } else {
+                assert_eq!(
+                    users,
+                    [if matches!(case, SameBase | DuplicateApplied) {
+                        "z"
+                    } else {
+                        "a"
+                    }]
+                );
+                if case == DuplicateApplied {
+                    crate::session::rollout_reconstruction::prepare_consumed_recovery_for_test(
+                        &child.session,
+                        &mut input,
+                    )
+                    .await;
+                    assert!(!history_contains_text(&input, "<post_compact_recovery>"));
+                }
+            }
         }
         child.shutdown_and_wait().await.unwrap();
     } else {
         let error = prepared.expect_err("accepted a changed legacy selection");
-        assert!(error.to_string().contains("boundary_mismatch"), "{error}");
+        let failure = if case == HiddenMalformed {
+            "malformed_marker"
+        } else {
+            "boundary_mismatch"
+        };
+        assert!(error.to_string().contains(failure), "{error}");
     }
     fork.finish().await;
 }
@@ -483,11 +610,7 @@ async fn fork_legacy_rollback_restores_counted_turn_attribution(cuts: &[u32]) {
     let mut records = Vec::new();
     for id in ["zero", "first", "nc", "second", "two"] {
         if id == "two" {
-            let legacy: CompactedItem = serde_json::from_value(serde_json::json!({
-                "message": format!("{}\nlegacy summary", crate::compact::SUMMARY_PREFIX),
-            }))
-            .unwrap();
-            records.push(RolloutItem::Compacted(Box::new(legacy)));
+            records.push(legacy_summary());
         }
         let (start, complete) = attributed_turn(id);
         records.push(start);

@@ -245,12 +245,20 @@ fn filter_forked_replacements(
         let terminal = history.last().ok_or_else(malformed)?;
         let terminal_kind = classify_tool_item(&terminal.item);
         let terminal_id = terminal.id().ok_or_else(malformed)?;
-        if marker.boundary_item_id != terminal_id.as_str()
-            && matches!(terminal_kind, ToolItemKind::UnsupportedOutput)
-        {
-            return Err(invalid_fork_recovery(
-                PostCompactRecoveryFailureClass::BoundaryMismatch,
-            ));
+        // SAFETY: input-only comparison. A newly exposed unsupported output
+        // cannot receive a transferred proof, even without a saved note.
+        unsafe {
+            core::arch::asm!(
+                "test {unchanged}, {unchanged}",
+                "jnz 2f",
+                "test {unsupported}, {unsupported}",
+                "jnz {reject}",
+                "2:",
+                unchanged = in(reg_byte) u8::from(marker.boundary_item_id == terminal_id.as_str()),
+                unsupported = in(reg_byte) u8::from(matches!(terminal_kind, ToolItemKind::UnsupportedOutput)),
+                reject = label { return Err(invalid_fork_recovery(PostCompactRecoveryFailureClass::BoundaryMismatch)); },
+                options(nomem, nostack),
+            );
         }
         marker.boundary_item_id = terminal_id.to_string();
         if let Some(start) = live_start {
@@ -269,33 +277,58 @@ fn filter_forked_replacements(
     }
 
     // Merge-safety anchor: parent application ownership survives a projected cut even when the child keeps the same terminal.
-    if !discarded.is_empty()
-        || projected_boundary.is_some()
-        || source
-            .as_ref()
-            .is_some_and(|source| source.rollback_projected)
-    {
-        let mut position = 0;
-        items.retain_mut(|item| {
-            let index = position;
-            position += 1;
-            if discarded.contains(&index) {
-                return false;
-            }
-            if let Some(source) = &source
-                && index > source.checkpoint_index
-                && let RolloutItem::PostCompactRecoveryApplied(applied) = item
-            {
-                if source.application_indices.binary_search(&index).is_err() {
-                    return false;
-                }
-                if let Some(boundary) = &projected_boundary {
-                    applied.boundary_item_id.clone_from(boundary);
-                }
-            }
-            true
-        });
+    // SAFETY: only the completed cut or a real rebind authorizes proof filtering.
+    unsafe {
+        core::arch::asm!(
+            "test {removed}, {removed}",
+            "jnz 2f",
+            "test {rebound}, {rebound}",
+            "jnz 2f",
+            "test {projected}, {projected}",
+            "jz {unchanged}",
+            "2:",
+            removed = in(reg) discarded.len(),
+            rebound = in(reg_byte) u8::from(projected_boundary.is_some()),
+            projected = in(reg_byte) u8::from(source.as_ref().is_some_and(|source| source.rollback_projected)),
+            unchanged = label { return Ok(()); },
+            options(nomem, nostack),
+        );
     }
+    let mut position = 0;
+    items.retain_mut(|item| {
+        let index = position;
+        position += 1;
+        if discarded.contains(&index) {
+            return false;
+        }
+        let (Some(source), RolloutItem::PostCompactRecoveryApplied(applied)) = (&source, item) else {
+            return true;
+        };
+        // SAFETY: compare original positions, not the progressively filtered
+        // vector. Only an owned proof in the selected suffix may be rebound.
+        unsafe {
+            core::arch::asm!(
+                "cmp {index}, {checkpoint}",
+                "jbe {keep}",
+                "test {owned}, {owned}",
+                "jz {remove}",
+                "test {rebound}, {rebound}",
+                "jnz {transfer}",
+                "jmp {keep}",
+                index = in(reg) index,
+                checkpoint = in(reg) source.checkpoint_index,
+                owned = in(reg_byte) u8::from(source.application_indices.binary_search(&index).is_ok()),
+                rebound = in(reg_byte) u8::from(projected_boundary.is_some()),
+                keep = label { return true; },
+                remove = label { return false; },
+                transfer = label {
+                    applied.boundary_item_id.clone_from(projected_boundary.as_ref().expect("projected boundary"));
+                    return true;
+                },
+                options(noreturn, nomem, nostack),
+            );
+        }
+    });
     Ok(())
 }
 

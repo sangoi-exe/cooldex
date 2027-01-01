@@ -93,8 +93,8 @@ fn reconstruct(items_chronological: &[RolloutItem]) -> PostCompactRecoveryRuntim
             };
             PostCompactRecoveryReplayItem::new(index, item, turn_id)
         })
-        .collect();
-    reconstruct_post_compact_recovery(replay)
+        .collect::<Vec<_>>();
+    select_recovery(&replay).runtime()
 }
 
 fn reconstruct_with_application_turn(
@@ -114,8 +114,8 @@ fn reconstruct_with_application_turn(
             };
             PostCompactRecoveryReplayItem::new(index, item, turn_id)
         })
-        .collect();
-    reconstruct_post_compact_recovery(replay)
+        .collect::<Vec<_>>();
+    select_recovery(&replay).runtime()
 }
 
 fn marked_compaction() -> RolloutItem {

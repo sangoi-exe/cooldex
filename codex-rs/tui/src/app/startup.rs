@@ -8,6 +8,7 @@ use super::backend_selection::NewBackendSession;
 use super::reconnect::ReconnectState;
 use super::startup_bootstrap::bootstrap_server_owned_start;
 use super::startup_bootstrap::uses_server_owned_fresh_bootstrap;
+use super::view_navigation::Step;
 use super::*;
 use crate::bottom_pane::ComposerDraftSnapshot;
 use crate::session_start::SessionStartAction;
@@ -344,83 +345,114 @@ impl App {
         waiting_for_initial_session_configured: bool,
     ) -> Result<Option<AppRunControl>> {
         let displayed_session = backends.displayed;
-        if self.pending_open_resume_picker {
-            self.pending_open_resume_picker = false;
-            match Box::pin(self.open_resume_picker_for_backends(tui, backends)).await {
-                Ok(AppRunControl::Continue) => {}
-                Ok(AppRunControl::Exit(reason)) => return Ok(Some(AppRunControl::Exit(reason))),
-                Err(err) if self.recover_transport_error(&err) => {}
-                Err(err) => return Err(err),
+        match self.foreground_step(!events.is_empty()) {
+            Step::Resume => {
+                self.pending_open_resume_picker = false;
+                match Box::pin(self.open_resume_picker_for_backends(tui, backends)).await {
+                    Ok(control) => return Ok(Some(control)),
+                    Err(err) if self.recover_transport_error(&err) => {}
+                    Err(err) => return Err(err),
+                }
             }
-            return Ok(Some(AppRunControl::Continue));
-        }
-        if let Some(pending) = self.pending_working_directory_change.take() {
-            Box::pin(self.finish_working_directory_change(
-                tui,
-                backends.session_at_mut(displayed_session),
-                pending,
-            ))
-            .await;
-            return Ok(Some(AppRunControl::Continue));
-        }
-        if let Some((mode, name)) = self.pending_start_managed_worktree.take() {
-            Box::pin(self.start_managed_worktree(
-                backends.session_at_mut(displayed_session),
-                mode,
-                name,
-            ))
-            .await;
-            return Ok(Some(AppRunControl::Continue));
-        }
-        // Complete the fork and widget attachment on separate fresh loop iterations.
-        if let Some(attach) = self.pending_managed_worktree_attach.take() {
-            Box::pin(self.attach_working_directory(
-                tui,
-                backends.session_at_mut(displayed_session),
-                *attach,
-            ))
-            .await;
-            return Ok(Some(AppRunControl::Continue));
-        }
-        if let Some(transition) = self.pending_managed_worktree_transition.take() {
-            if let Err(error) = Box::pin(self.switch_to_managed_worktree(
-                tui,
-                backends.session_at_mut(displayed_session),
-                *transition,
-            ))
-            .await
-            {
-                self.chat_widget.add_error_message(error.to_string());
+            Step::Directory => {
+                let Some(pending) = self.pending_working_directory_change.take() else {
+                    unreachable!("selected directory change")
+                };
+                Box::pin(self.finish_working_directory_change(
+                    tui,
+                    backends.session_at_mut(displayed_session),
+                    pending,
+                ))
+                .await;
             }
-            return Ok(Some(AppRunControl::Continue));
-        }
-        if let Some(created) = self.pending_managed_worktree_created.take() {
-            Box::pin(self.finish_managed_worktree(*created)).await;
-            return Ok(Some(AppRunControl::Continue));
-        }
-        if let Some(event) = self.take_ready_foreground_switch(backends.displayed_owner(), events) {
-            if self.start_on_preferred_backend(tui, backends, &event).await {
-                return Ok(Some(AppRunControl::Continue));
+            Step::Start => {
+                let Some((mode, name)) = self.pending_start_managed_worktree.take() else {
+                    unreachable!("selected worktree start")
+                };
+                Box::pin(self.start_managed_worktree(
+                    backends.session_at_mut(displayed_session),
+                    mode,
+                    name,
+                ))
+                .await;
             }
-            return match Box::pin(self.handle_event(
-                tui,
-                backends.session_at_mut(displayed_session),
-                event,
-            ))
-            .await
-            {
-                Err(err) if self.recover_transport_error(&err) => Ok(Some(AppRunControl::Continue)),
-                result => result.map(Some),
-            };
-        }
-        if let Some(direction) =
-            self.take_ready_navigation(events, waiting_for_initial_session_configured)
-        {
-            return Box::pin(self.navigate_views(tui, backends, direction))
+            Step::Attach => {
+                let Some(attach) = self.pending_managed_worktree_attach.take() else {
+                    unreachable!("selected worktree attachment")
+                };
+                Box::pin(self.attach_working_directory(
+                    tui,
+                    backends.session_at_mut(displayed_session),
+                    *attach,
+                ))
+                .await;
+            }
+            Step::Transition => {
+                let Some(transition) = self.pending_managed_worktree_transition.take() else {
+                    unreachable!("selected worktree transition")
+                };
+                if let Err(error) = Box::pin(self.switch_to_managed_worktree(
+                    tui,
+                    backends.session_at_mut(displayed_session),
+                    *transition,
+                ))
                 .await
-                .map(Some);
+                {
+                    self.chat_widget.add_error_message(error.to_string());
+                }
+            }
+            Step::Created => {
+                let Some(created) = self.pending_managed_worktree_created.take() else {
+                    unreachable!("selected completed worktree")
+                };
+                Box::pin(self.finish_managed_worktree(*created)).await;
+            }
+            Step::Present => {
+                let notice = self.navigation.take_notice();
+                // The reset and replay were posted by the attachment. Queue behind
+                // them rather than inserting into the transcript they are replacing.
+                self.chat_widget.add_error_message(notice);
+            }
+            Step::Visit => {
+                if let Some(direction) =
+                    self.take_ready_navigation(events, waiting_for_initial_session_configured)
+                {
+                    return Box::pin(self.navigate_views(tui, backends, direction))
+                        .await
+                        .map(Some);
+                }
+                if self.navigation.pending.is_some() {
+                    return Ok(None);
+                }
+            }
+            Step::Arbitrate => {
+                if let Some(event) =
+                    self.take_ready_foreground_switch(backends.displayed_owner(), events)
+                {
+                    if self.start_on_preferred_backend(tui, backends, &event).await {
+                        return Ok(Some(AppRunControl::Continue));
+                    }
+                    return match Box::pin(self.handle_event(
+                        tui,
+                        backends.session_at_mut(displayed_session),
+                        event,
+                    ))
+                    .await
+                    {
+                        Err(err) if self.recover_transport_error(&err) => {
+                            Ok(Some(AppRunControl::Continue))
+                        }
+                        result => result.map(Some),
+                    };
+                }
+                // Cancellation can make a notice or a visit ready without posting
+                // an event. Re-enter the loop before sleeping on the receivers.
+                if matches!(self.foreground_step(!events.is_empty()), Step::Arbitrate) {
+                    return Ok(None);
+                }
+            }
         }
-        Ok(None)
+        Ok(Some(AppRunControl::Continue))
     }
 
     #[allow(clippy::too_many_arguments)]

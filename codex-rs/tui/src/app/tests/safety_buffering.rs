@@ -44,6 +44,8 @@ const SAFETY_RETRY_THREAD_NAME: &str = "Safety retry source";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SafetyRetryScenario {
     Once,
+    BeforeRelease,
+    AfterRelease,
     Automatic,
     RetryTwice,
     PendingPermissions,
@@ -949,12 +951,77 @@ computer_use = false
         .await
         .expect("source goal usage should be recorded");
 
-    submit_prompt(&mut app, RETRY_PROMPT);
+    // Exercise the actual fork with an interrupted cut on either side of first dequeue.
+    // When the retry is already released, it is itself the safety-buffered turn.
+    let opener = if scenario == SafetyRetryScenario::BeforeRelease {
+        submit_prompt(&mut app, "older uncertain opener");
+        let opener = next_user_turn_event(&mut app_event_rx);
+        app.chat_widget.retire_archived_input();
+        Some(opener)
+    } else {
+        None
+    };
+    if matches!(
+        scenario,
+        SafetyRetryScenario::BeforeRelease | SafetyRetryScenario::AfterRelease
+    ) {
+        app.chat_widget
+            .handle_server_notification(turn_started_notification(source_thread_id, "prior"), None);
+        app.chat_widget.apply_external_edit("covered edit".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+        submit_prompt(
+            &mut app,
+            if opener.is_some() {
+                "held retry"
+            } else {
+                RETRY_PROMPT
+            },
+        );
+        let _ = next_user_turn_event(&mut app_event_rx);
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        app.chat_widget.handle_server_notification(
+            turn_completed_notification(source_thread_id, "prior", TurnStatus::Interrupted),
+            None,
+        );
+    }
+    if scenario != SafetyRetryScenario::AfterRelease {
+        submit_prompt(&mut app, RETRY_PROMPT);
+    }
     let mut active_turn = next_user_turn_event(&mut app_event_rx);
     app.submit_thread_op(&mut app_server, source_thread_id, active_turn.clone())
         .await?;
     let active_turn_id = next_turn_started(&mut app, &mut app_server, source_thread_id).await;
     drive_until_request_count(&mut app, &mut app_server, &server, active_request_count).await;
+    if let Some(AppCommand::UserTurn {
+        client_user_message_id,
+        items,
+        ..
+    }) = opener
+    {
+        app.chat_widget.handle_server_notification(
+            ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification::new(
+                    source_thread_id.to_string(),
+                    "older".into(),
+                    ThreadItemPayload::UserMessage {
+                        id: "opening".into(),
+                        client_id: Some(client_user_message_id),
+                        content: items,
+                    },
+                    None,
+                    0,
+                ),
+            ),
+            None,
+        );
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            ["held retry", "covered edit"]
+        );
+        app.chat_widget
+            .apply_external_edit("independent follow-up".into());
+        app.chat_widget.handle_key_event(KeyCode::Tab.into());
+    }
 
     if let Some(committed_steer) = committed_steer {
         submit_prompt(&mut app, committed_steer);
@@ -1325,7 +1392,16 @@ computer_use = false
         );
     }
     let mut replayed_history = String::new();
+    let mut follow_ups = Vec::new();
     while let Ok(event) = app_event_rx.try_recv() {
+        if let AppEvent::CodexOp(AppCommand::UserTurn { items, .. })
+        | AppEvent::SubmitThreadOp {
+            op: AppCommand::UserTurn { items, .. },
+            ..
+        } = &event
+        {
+            follow_ups.push(items.clone());
+        }
         if let AppEvent::InsertHistoryCell(cell) = event {
             let rendered = lines_to_single_string(&cell.transcript_lines(/*width*/ 80));
             if cell
@@ -1338,6 +1414,28 @@ computer_use = false
                 replayed_history.push_str(&rendered);
             }
         }
+    }
+    if matches!(
+        scenario,
+        SafetyRetryScenario::BeforeRelease | SafetyRetryScenario::AfterRelease
+    ) {
+        let expected = if scenario == SafetyRetryScenario::BeforeRelease {
+            assert_eq!(
+                app.chat_widget.queued_user_message_texts(),
+                ["held retry", "covered edit"]
+            );
+            "independent follow-up"
+        } else {
+            assert!(app.chat_widget.queued_user_message_texts().is_empty());
+            "covered edit"
+        };
+        assert_eq!(
+            follow_ups,
+            [vec![UserInput::Text {
+                text: expected.into(),
+                text_elements: Vec::new()
+            }]]
+        );
     }
     assert_eq!(
         replayed_history.contains("Conversation interrupted"),
@@ -1516,6 +1614,17 @@ async fn safety_retry_forks_after_the_previous_turn_and_uses_faster_settings() -
         SafetyRetryScenario::Once,
     )
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safety_retry_respects_the_first_writable_dequeue() -> Result<()> {
+    for scenario in [
+        SafetyRetryScenario::BeforeRelease,
+        SafetyRetryScenario::AfterRelease,
+    ] {
+        run_safety_retry(None, None, None, scenario).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

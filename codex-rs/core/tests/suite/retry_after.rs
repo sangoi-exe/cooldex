@@ -874,6 +874,7 @@ enum DrainInput {
 #[derive(Clone, Copy)]
 enum DrainEnd {
     Close,
+    CloseAfterStart,
     AdvisedFailure,
     TerminalFailure,
 }
@@ -882,6 +883,7 @@ enum DrainEnd {
 #[test_case::test_case(DrainInput::Human, DrainEnd::Close; "human_plain_close")]
 #[test_case::test_case(DrainInput::Human, DrainEnd::AdvisedFailure; "human_advised_failure")]
 #[test_case::test_case(DrainInput::Heartbeat, DrainEnd::Close; "heartbeat_plain_close")]
+#[test_case::test_case(DrainInput::Heartbeat, DrainEnd::CloseAfterStart; "heartbeat_close_with_unfinished_reasoning")]
 #[test_case::test_case(DrainInput::Heartbeat, DrainEnd::AdvisedFailure; "heartbeat_advised_failure")]
 #[test_case::test_case(DrainInput::Heartbeat, DrainEnd::TerminalFailure; "heartbeat_terminal_failure")]
 #[test_case::test_case(DrainInput::HumanThenHeartbeat, DrainEnd::AdvisedFailure; "heartbeat_during_human_retry")]
@@ -896,6 +898,10 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
     let reasoning = responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]);
     let drain_events = match end {
         DrainEnd::Close => vec![],
+        DrainEnd::CloseAfterStart => vec![responses::ev_reasoning_item_added(
+            "unfinished",
+            &["Still working"],
+        )],
         DrainEnd::AdvisedFailure => vec![json!({
             "type": "response.failed",
             "response": {"id": "old", "error": {
@@ -993,10 +999,18 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
         telemetry
             .assert_advised_stream_retry(failed_at, &retry)
             .await;
+    } else if matches!(end, DrainEnd::CloseAfterStart) {
+        let retry = telemetry.next_retry().await;
+        assert_eq!(retry.attempt, 1);
+        assert_eq!(retry.layer, "stream");
+        assert_eq!(retry.operation, "sampling");
     }
     let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
         .await?
         .body_json();
+    if matches!(end, DrainEnd::CloseAfterStart) {
+        assert_eq!(follow_up["previous_response_id"], serde_json::Value::Null);
+    }
     let follow_up = follow_up["input"].to_string();
     if !matches!(input, DrainInput::Heartbeat) {
         assert!(follow_up.contains("queued steer"));
@@ -1005,7 +1019,7 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
         assert!(follow_up.contains("scheduled check"));
     }
     tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
-    if matches!(end, DrainEnd::Close) {
+    if matches!(end, DrainEnd::Close | DrainEnd::CloseAfterStart) {
         assert_eq!(
             telemetry.events.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

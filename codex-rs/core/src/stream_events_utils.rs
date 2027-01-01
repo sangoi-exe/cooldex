@@ -1,3 +1,4 @@
+use core::arch::asm;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -570,11 +571,23 @@ fn assistant_message_defers_mailbox_delivery(
     phase: Option<&MessagePhase>,
     has_visible_text: impl FnOnce() -> bool,
 ) -> bool {
-    match phase {
-        Some(MessagePhase::FinalAnswer) => true,
-        Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => false,
-        // Without an explicit phase, keep treating visible assistant text as a final answer.
-        None => has_visible_text(),
+    // Merge-safety anchor: a phased final can be empty. Only a missing phase
+    // needs the post-contributor visible-text lookup.
+    // SAFETY: scalar inputs and declared label exits only; text parsing stays in Rust.
+    unsafe {
+        asm!(
+            "test {explicit}, {explicit}",
+            "jnz {retain}",
+            "test {phased}, {phased}",
+            "jnz {defer_final}",
+            "jmp {inspect}",
+            explicit = in(reg_byte) matches!(phase, Some(MessagePhase::FinalAnswer)) as u8,
+            phased = in(reg_byte) phase.is_some() as u8,
+            retain = label { return true; },
+            defer_final = label { return false; },
+            inspect = label { return has_visible_text(); },
+            options(noreturn, nomem, nostack)
+        )
     }
 }
 

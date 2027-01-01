@@ -295,29 +295,7 @@ impl ChatWidget {
             (message.user_message, message.history_record) =
                 merge_user_messages_with_history_record(group);
         }
-        if let MessageDelivery::Retry {
-            batch,
-            released: false,
-            ..
-        } = message.delivery
-        {
-            // Only an actual dequeue releases this batch. Remaining answers still have independent receipts.
-            for entry in queue {
-                match &mut entry.delivery {
-                    MessageDelivery::Deferred(owner) if *owner == batch => {
-                        entry.delivery = MessageDelivery::Unsent;
-                    }
-                    MessageDelivery::Retry {
-                        batch: owner,
-                        released,
-                        ..
-                    } if *owner == batch => {
-                        *released = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        self.input_queue.queue_recovery().release(&message.delivery);
         Some(message)
     }
 
@@ -337,16 +315,9 @@ impl ChatWidget {
 
     pub(crate) fn enqueue_rejected_steer(&mut self, client_id: Option<&str>) -> bool {
         // Merge-safety anchor: only an unidentified notification can reject the front occurrence.
-        let index = match client_id {
-            Some(id) => self
-                .input_queue
-                .pending_steers
-                .iter()
-                .position(|steer| steer.client_id == id),
-            None => Some(0),
-        };
+        let index = self.input_queue.pending_match(client_id, |_| true);
         let Some(pending_steer) =
-            index.and_then(|index| self.input_queue.pending_steers.remove(index))
+            index.and_then(|index| self.input_queue.queue_recovery().take_pending(index))
         else {
             tracing::warn!(
                 "received active-turn-not-steerable error without a matching pending steer"
@@ -389,7 +360,10 @@ impl ChatWidget {
         // Merge-safety anchor: finalize_turn clears pending start. The notice needs that prior state and the fork's follow-up queue.
         let turn_pending_start = self.input_queue.user_turn_pending_start;
         let elected = !self.input_queue.retry_steer_ids.is_empty();
-        let retry = self.input_queue.queue_recovery().interrupt();
+        let retry = self
+            .input_queue
+            .queue_recovery()
+            .interrupt(/*disconnected*/ false);
         let steer_notice = if retry {
             Some("Model interrupted to submit steer instructions.")
         } else if !elected || reason == TurnAbortReason::BudgetLimited {
@@ -415,12 +389,18 @@ impl ChatWidget {
     }
 
     // Merge-safety anchor: an archive can cross multiple visible and parked lifetimes before the last receipt. Only then may its ordinary edits leave the queue.
-    pub(super) fn restore_interrupted_input_if_ready(&mut self) {
-        if !self.input_queue.has_unconfirmed_messages()
-            && let Some(combined) = self.drain_pending_messages_for_restore()
-        {
-            self.restore_composer_state(combined);
+    pub(super) fn restore_interrupted_input_if_ready(&mut self) -> bool {
+        use super::input_queue::Writable;
+
+        let writable = self.writable_input();
+        if matches!(writable, Writable::Wait) {
+            return false;
         }
+        if let Some(combined) = self.drain_pending_messages_for_restore() {
+            self.restore_composer_state(combined);
+            self.refresh_pending_input_preview();
+        }
+        matches!(writable, Writable::Submit)
     }
 
     /// Merge only the interrupted entries with the current draft, rebasing attachment indices, element ranges and pending paste placeholders.
@@ -429,7 +409,7 @@ impl ChatWidget {
             .input_queue
             .queued_user_messages
             .iter()
-            .any(QueuedUserMessage::returns_to_editor)
+            .any(|entry| entry.restore_order().is_some())
         {
             return None;
         }
@@ -451,10 +431,10 @@ impl ChatWidget {
         let mut used_paste_placeholders = HashSet::new();
         let queue = &mut self.input_queue.queued_user_messages;
         // Restore rejected edits in their original FIFO, even when different receipts canceled their cuts.
-        for rejected in [true, false] {
+        for order in 0..=1 {
             for _ in 0..queue.len() {
                 let message = queue.pop_front().expect("original queue entry");
-                if message.rejected != rejected || !message.returns_to_editor() {
+                if message.restore_order() != Some(order) {
                     queue.push_back(message);
                     continue;
                 }
@@ -637,16 +617,8 @@ impl ChatWidget {
         let restored_task_running =
             preserve_in_flight_turn && input_state.as_ref().is_some_and(|state| state.task_running);
         if let Some(input_state) = input_state {
-            let recovery = if input_state.reconnect_pending {
-                PendingRecovery::Disconnected
-            } else if input_state.has_unconfirmed_messages() {
-                PendingRecovery::Continued
-            } else {
-                PendingRecovery::Restore
-            };
             // Merge-safety anchor: older uncertain input does not disconnect the running owner's elected steers.
-            let continued_election = recovery == PendingRecovery::Continued
-                && input_state.running_input_owner().is_some();
+            let recovery = PendingRecovery::on_attach(&input_state, preserve_in_flight_turn);
             self.restore_question_state(input_state.questions);
             // Merge-safety anchor: primary attachment replays before restoring the draft; a matching start has already become the running owner.
             let already_running = self.turn_lifecycle.agent_turn_running
@@ -679,17 +651,16 @@ impl ChatWidget {
                     && (self.turn_lifecycle.agent_turn_running || input_state.agent_turn_running),
                 Instant::now(),
             );
-            self.input_queue.retry_steer_ids = if preserve_in_flight_turn || continued_election {
-                input_state.retry_steer_ids
-            } else {
-                Vec::new()
+            self.input_queue.retry_steer_ids = match recovery {
+                PendingRecovery::Preserve | PendingRecovery::Observe => input_state.retry_steer_ids,
+                _ => Vec::new(),
             };
             self.update_goal_status_indicator();
             self.refresh_model_dependent_surfaces();
             self.restore_composer_state(input_state.composer.unwrap_or_default());
             self.input_queue.pending_steers = input_state.pending_steers;
             self.input_queue.queued_user_messages = input_state.queued_user_messages;
-            if !preserve_in_flight_turn {
+            if !matches!(recovery, PendingRecovery::Preserve) {
                 self.input_queue.queue_recovery().recover_pending(recovery);
             }
         } else {
@@ -721,5 +692,9 @@ impl ChatWidget {
 
     pub(crate) fn set_queue_autosend_suppressed(&mut self, suppressed: bool) {
         self.input_queue.suppress_queue_autosend = suppressed;
+        // Merge-safety anchor: settings, replay and reconnect all return the editor here, even when no send follows.
+        if !suppressed {
+            self.restore_interrupted_input_if_ready();
+        }
     }
 }

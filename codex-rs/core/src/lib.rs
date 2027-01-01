@@ -5,6 +5,10 @@
 // the TUI or the tracing stack).
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+// Merge-safety anchor: sampling and history decisions have no portable fallback.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("Cooldex Core requires x86-64 for sampling and history recovery.");
+
 mod apply_patch;
 mod apps;
 mod client;

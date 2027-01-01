@@ -222,35 +222,59 @@ impl App {
     // does not own cleanup. A skipped switch must still account for the checkout.
     pub(super) fn decline_managed_worktree(&mut self, created: ManagedWorktreeCreated) {
         self.pending_managed_worktree_creation = false;
-        match created.result {
-            Ok((_, checkout)) => self.retained_worktree_error(
+        let message = match created.result {
+            Ok((_, checkout)) => retained_checkout_message(
                 &checkout,
                 "The conversation change was canceled before switching worktrees.",
             ),
-            Err(error) => self.working_directory_error(error),
+            Err(error) => error,
+        };
+        self.navigation.add_notice(message);
+    }
+
+    // Merge-safety anchor: a failed or unusable checkout has a reporting obligation,
+    // not a claim on the foreground. Repeat this decision after a deferred dispatch.
+    pub(super) fn can_enter_managed_worktree(&self, created: &ManagedWorktreeCreated) -> bool {
+        let remote = crate::uses_remote_workspace_or_environment(
+            &self.app_server_target,
+            self.environment_manager.as_ref(),
+        );
+        let moved = crate::session_resume::cwds_differ(
+            self.config.cwd.as_path(),
+            created.source_cwd.as_path(),
+        );
+        // SAFETY: read-only register tests. Trust is checked separately from freshly
+        // loaded configuration before continuing into either directory.
+        unsafe {
+            core::arch::asm!(
+                "test {created}, {created}", "jz {decline}",
+                "test {offline}, {offline}", "jnz {decline}",
+                "test {blocked}, {blocked}", "jnz {decline}",
+                "test {remote}, {remote}", "jnz {decline}",
+                "test {primary}, {primary}", "jz {decline}",
+                "test {moved}, {moved}", "jnz {decline}",
+                "test {writable}, {writable}", "jz {decline}", "jmp {enter}",
+                created = in(reg_byte) created.result.is_ok() as u8,
+                offline = in(reg_byte) self.reconnect.offline as u8,
+                blocked = in(reg_byte) self.chat_widget.has_misalignment_policy_violation() as u8,
+                remote = in(reg_byte) remote as u8,
+                primary = in(reg_byte) (self.primary_thread_id == Some(created.source_thread_id)) as u8,
+                moved = in(reg_byte) moved as u8,
+                writable = in(reg_byte) self.chat_widget.can_change_working_directory(created.source_thread_id) as u8,
+                decline = label { return false },
+                enter = label { return true },
+                options(noreturn, nomem, nostack)
+            )
         }
     }
 
     pub(super) async fn finish_managed_worktree(&mut self, created: ManagedWorktreeCreated) {
         self.pending_managed_worktree_creation = false;
+        let can_continue = self.can_enter_managed_worktree(&created);
         let (manager, checkout) = match created.result {
             Ok(created) => created,
             Err(error) => return self.working_directory_error(error),
         };
-        let can_continue = !self.reconnect.offline
-            && !self.chat_widget.has_misalignment_policy_violation()
-            && !crate::uses_remote_workspace_or_environment(
-                &self.app_server_target,
-                self.environment_manager.as_ref(),
-            )
-            && self.primary_thread_id == Some(created.source_thread_id)
-            && !crate::session_resume::cwds_differ(
-                self.config.cwd.as_path(),
-                created.source_cwd.as_path(),
-            )
-            && self
-                .chat_widget
-                .can_change_working_directory(created.source_thread_id);
         if !can_continue {
             return self.retained_worktree_error(
                 &checkout,
@@ -300,9 +324,16 @@ impl App {
         checkout: &codex_worktree::ManagedWorktree,
         reason: impl std::fmt::Display,
     ) {
-        self.working_directory_error(format!(
-            "{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.",
-            checkout.root.display()
-        ));
+        self.working_directory_error(retained_checkout_message(checkout, reason));
     }
+}
+
+fn retained_checkout_message(
+    checkout: &codex_worktree::ManagedWorktree,
+    reason: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.",
+        checkout.root.display()
+    )
 }

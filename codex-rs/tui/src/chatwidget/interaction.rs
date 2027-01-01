@@ -320,19 +320,12 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && self.input_queue.has_retryable_steers()
-            && self.bottom_pane.is_task_running()
-            && self.bottom_pane.no_modal_or_popup_active()
-            && !self.should_handle_vim_insert_escape(key_event)
-        {
-            self.input_queue.retry_steer_ids = self
-                .input_queue
-                .pending_steers
-                .iter()
-                .filter(|pending| pending.eligible_for_retry())
-                .map(|pending| pending.client_id.clone())
-                .collect();
+        if self.input_queue.elect_on_interrupt(
+            self.chat_keymap.interrupt_turn.is_pressed(key_event),
+            self.bottom_pane.is_task_running(),
+            self.bottom_pane.no_modal_or_popup_active(),
+            self.should_handle_vim_insert_escape(key_event),
+        ) {
             if self.submit_op(AppCommand::interrupt()) {
                 self.pause_active_goal_for_interrupt();
             } else {

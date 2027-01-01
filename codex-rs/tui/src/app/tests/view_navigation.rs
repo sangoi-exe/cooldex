@@ -11,7 +11,7 @@ pub(super) async fn navigate_with_key(
     backends: &mut BackendSessions,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     key: KeyEvent,
-) -> Result<String> {
+) -> Result<()> {
     let source = app.current_displayed_thread_id();
     app.handle_tui_event(
         tui,
@@ -28,8 +28,7 @@ async fn finish_navigation(
     backends: &mut BackendSessions,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
     source: Option<ThreadId>,
-) -> Result<String> {
-    let mut history = String::new();
+) -> Result<()> {
     let slot = backends.displayed;
     loop {
         app.record_conversation(backends.displayed_owner());
@@ -42,12 +41,9 @@ async fn finish_navigation(
             assert!(matches!(control, AppRunControl::Continue));
             if !app.navigation.switch_pending() {
                 app.record_conversation(backends.displayed_owner());
-                return Ok(history);
+                return Ok(());
             }
         } else if let Ok(event) = events.try_recv() {
-            if let AppEvent::InsertHistoryCell(cell) = &event {
-                history.push_str(&lines_to_single_string(&cell.display_lines(512)));
-            }
             if let Some(event) =
                 app.admit_foreground_switch(backends.displayed_owner(), event, events)
             {
@@ -57,7 +53,7 @@ async fn finish_navigation(
                 // A ready switch can finish in direct event dispatch without a continuation.
                 if !app.navigation.switch_pending() && app.current_displayed_thread_id() != source {
                     app.record_conversation(backends.displayed_owner());
-                    return Ok(history);
+                    return Ok(());
                 }
             }
         } else {
@@ -71,6 +67,44 @@ async fn finish_navigation(
                 .await?;
         }
     }
+}
+
+// Observe the surviving view after attachment replay, not an emitted cell that
+// a later ResetTranscriptForThreadSwitch can still erase.
+async fn settled_history(
+    app: &mut App,
+    tui: &mut crate::tui::Tui,
+    backends: &mut BackendSessions,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> Result<String> {
+    let slot = backends.displayed;
+    loop {
+        if let Some(control) = app
+            .run_foreground_continuation(
+                tui, backends, events, /*waiting_for_initial_session_configured*/ false,
+            )
+            .await?
+        {
+            assert!(matches!(control, AppRunControl::Continue));
+            continue;
+        }
+        let Ok(event) = events.try_recv() else {
+            break;
+        };
+        if let Some(event) = app.admit_foreground_switch(backends.displayed_owner(), event, events)
+        {
+            let control =
+                Box::pin(app.handle_event(tui, backends.session_at_mut(slot), event)).await?;
+            assert!(matches!(control, AppRunControl::Continue));
+        }
+    }
+    assert_eq!(app.pending_thread_switch_resets, 0);
+    Ok(app
+        .transcript_cells
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.display_lines(512)))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 async fn open_two_conversations(
@@ -203,7 +237,19 @@ async fn inline_side_retains_completed_checkout_without_switching() -> Result<()
 
 #[tokio::test]
 async fn refused_directory_change_does_not_replace_failed_side_edit() -> Result<()> {
-    side_against_departure(Departure::DirectoryWithFailedSide, false).await
+    for first in [false, true] {
+        side_against_departure(Departure::DirectoryWithFailedSide, first).await?;
+        side_against_departure(Departure::CheckoutWithFailedSide, first).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inline_side_preempts_automatic_safety_retry_in_either_order() -> Result<()> {
+    for first in [false, true] {
+        side_against_departure(Departure::AutomaticRetry, first).await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +259,8 @@ enum Departure {
     Fork,
     ForkReady,
     Checkout,
+    CheckoutWithFailedSide,
+    AutomaticRetry,
 }
 
 async fn retain_side(
@@ -236,11 +284,123 @@ async fn retain_side(
     Ok(id)
 }
 
+fn checkout_completion(app: &mut App, source: ThreadId, target: &Path, failed: bool) -> AppEvent {
+    app.pending_managed_worktree_creation = true;
+    let result = if failed {
+        Err("checkout creation failed".into())
+    } else {
+        let manager = codex_worktree::WorktreeManager::new(
+            codex_worktree::WorktreeSettings::for_cli(&app.config.codex_home, None)
+                .expect("test worktree settings"),
+        );
+        let checkout = codex_worktree::ManagedWorktree {
+            root: target.to_path_buf(),
+            cwd: target.to_path_buf(),
+            source_root: app.config.cwd.to_path_buf(),
+            source_cwd: app.config.cwd.to_path_buf(),
+            head_sha: "a".repeat(40),
+            branch: None,
+        };
+        Ok((manager, checkout))
+    };
+    AppEvent::ManagedWorktreeCreated(Box::new(crate::app_event::ManagedWorktreeCreated {
+        source_thread_id: source,
+        source_cwd: app.config.cwd.clone(),
+        mode: crate::app_event::ManagedWorktreeMode::New,
+        name: None,
+        result,
+    }))
+}
+
+#[tokio::test]
+async fn explicit_side_close_discards_follow_up_despite_unusable_checkout() -> Result<()> {
+    for failed in [true, false] {
+        for checkout_first in [true, false] {
+            Box::pin(close_side_during_checkout(failed, checkout_first)).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Result<()> {
+    let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, requests, proxy) =
+        Box::pin(session_lifecycle_requests::record_queued_turns(&app.config)).await?;
+    let started = Box::pin(server.start_thread(&app.config)).await?;
+    let parent = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    let side = retain_side(&mut app, &mut server, parent).await?;
+    let target = app.config.cwd.to_path_buf().join("retained-checkout");
+    let result = checkout_completion(&mut app, parent, &target, failed);
+    Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(side));
+    app.enqueue_thread_notification(side, turn_started_notification(side, "running"))
+        .await?;
+    Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+    app.chat_widget.apply_external_edit("discard Q".into());
+    app.chat_widget.handle_key_event(KeyCode::Tab.into());
+    assert_eq!(app.chat_widget.queued_user_message_texts(), ["discard Q"]);
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    app.enqueue_thread_notification(
+        side,
+        turn_completed_notification(side, "running", TurnStatus::Completed),
+    )
+    .await?;
+    assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
+    requests.lock().unwrap().clear();
+    if checkout_first {
+        app.app_event_tx.send(result);
+        assert!(app.request_side_return());
+    } else {
+        assert!(app.request_side_return());
+        app.app_event_tx.send(result);
+    }
+    let mut backends = BackendSessions::new(server);
+    Box::pin(finish_navigation(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+        Some(side),
+    ))
+    .await?;
+    let history = Box::pin(settled_history(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+    ))
+    .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    assert!(!app.side_threads.contains_key(&side));
+    assert!(!app.pending_managed_worktree_creation);
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    assert!(ops.try_recv().is_err());
+    for method in ["turn/start", "turn/steer", "thread/shellCommand"] {
+        assert!(recorded_params(&requests, method).is_empty(), "{method}");
+    }
+    let expected = if failed {
+        "checkout creation failed".to_string()
+    } else {
+        format!("A checkout was retained at {}", target.display())
+    };
+    assert!(history.contains(&expected), "{history}");
+    backends.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
 async fn side_against_departure(departure: Departure, departure_first: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let fixture = tempdir()?;
-    let failed = matches!(departure, Departure::DirectoryWithFailedSide);
+    let failed = matches!(
+        departure,
+        Departure::DirectoryWithFailedSide | Departure::CheckoutWithFailedSide
+    );
     // The recording proxy rejects a fork when its cwd ends in "failure".
     let cwd = fixture
         .path()
@@ -258,8 +418,21 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
         r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved source history"}]}"#,
     )?;
     server.thread_inject_items(source, vec![saved]).await?;
-    app.enqueue_primary_thread_session(started.session, started.turns)
+    if matches!(departure, Departure::AutomaticRetry) {
+        // The manual widget writes commands to a test channel. A real attachment
+        // binds the submitted prompt to the recording server's turn/start ID.
+        Box::pin(app.replace_chat_widget_with_app_server_thread(
+            &mut tui,
+            started,
+            crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
+            None,
+            crate::app::session_lifecycle::OutgoingInput::QuestionsAndPicker,
+        ))
         .await?;
+    } else {
+        app.enqueue_primary_thread_session(started.session, started.turns)
+            .await?;
+    }
     app.record_conversation(server.backend_id());
     assert_eq!(app.chat_widget.config_ref().cwd.as_path(), cwd);
     assert!(app.chat_widget.can_change_working_directory(source));
@@ -305,29 +478,54 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
             thread_id: source,
             trust: None,
         }),
-        Departure::Checkout => {
-            app.pending_managed_worktree_creation = true;
-            let manager = codex_worktree::WorktreeManager::new(
-                codex_worktree::WorktreeSettings::for_cli(&app.config.codex_home, None)
-                    .expect("test worktree settings"),
-            );
-            let checkout = codex_worktree::ManagedWorktree {
-                root: target.clone(),
-                cwd: target.clone(),
-                source_root: cwd.clone(),
-                source_cwd: cwd.clone(),
-                head_sha: "a".repeat(40),
-                branch: None,
-            };
-            Some(AppEvent::ManagedWorktreeCreated(Box::new(
-                crate::app_event::ManagedWorktreeCreated {
-                    source_thread_id: source,
-                    source_cwd: app.config.cwd.clone(),
-                    mode: crate::app_event::ManagedWorktreeMode::New,
-                    name: None,
-                    result: Ok((manager, checkout)),
-                },
-            )))
+        Departure::Checkout | Departure::CheckoutWithFailedSide => {
+            Some(checkout_completion(&mut app, source, &target, false))
+        }
+        Departure::AutomaticRetry => {
+            let choice = Some(codex_config::types::SafetyBufferingChoice::RetryWithFasterModel);
+            app.local_settings.tui.safety_buffering_last_choice = choice;
+            app.local_settings.tui.safety_buffering_auto_apply = true;
+            app.chat_widget
+                .local_settings
+                .tui
+                .safety_buffering_last_choice = choice;
+            app.chat_widget
+                .local_settings
+                .tui
+                .safety_buffering_auto_apply = true;
+            app.chat_widget
+                .apply_external_edit("source question".into());
+            app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            assert_eq!(recorded_params(&requests, "turn/start").len(), 1);
+            requests.lock().unwrap().clear();
+            app.enqueue_thread_notification(
+                source,
+                turn_started_notification(source, "queue-turn"),
+            )
+            .await?;
+            Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            app.enqueue_thread_notification(
+                source,
+                ServerNotification::ModelSafetyBufferingUpdated(
+                    codex_app_server_protocol::ModelSafetyBufferingUpdatedNotification {
+                        thread_id: source.to_string(),
+                        turn_id: "queue-turn".into(),
+                        model: "gpt-5".into(),
+                        use_cases: Vec::new(),
+                        reasons: Vec::new(),
+                        show_buffering_ui: true,
+                        faster_model: Some("gpt-5-mini".into()),
+                    },
+                ),
+            )
+            .await?;
+            if departure_first {
+                Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+                assert!(app.chat_widget.can_retry_safety_buffered_turn("queue-turn"));
+            }
+            None
         }
     };
     if departure_first && let Some(event) = competitor.take() {
@@ -344,7 +542,7 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
     app.chat_widget.fork_in_progress = matches!(departure, Departure::ForkReady);
     let mut backends = BackendSessions::new(server);
     let slot = backends.displayed;
-    let history = Box::pin(finish_navigation(
+    Box::pin(finish_navigation(
         &mut app,
         &mut tui,
         &mut backends,
@@ -352,8 +550,28 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
         Some(source),
     ))
     .await?;
-    assert!(history.contains("Another conversation change was skipped to keep the side message on its original conversation."), "{history}");
-    if matches!(departure, Departure::Checkout) {
+    let history = Box::pin(settled_history(
+        &mut app,
+        &mut tui,
+        &mut backends,
+        &mut events,
+    ))
+    .await?;
+    if matches!(departure, Departure::AutomaticRetry) {
+        assert!(history.contains("Faster retry was skipped"), "{history}");
+        assert!(recorded_params(&requests, "turn/interrupt").is_empty());
+        assert_eq!(
+            app.local_settings.tui.safety_buffering_last_choice,
+            Some(codex_config::types::SafetyBufferingChoice::RetryWithFasterModel)
+        );
+        assert!(app.local_settings.tui.safety_buffering_auto_apply);
+    } else {
+        assert!(history.contains("Another conversation change was skipped to keep the side message on its original conversation."), "{history}");
+    }
+    if matches!(
+        departure,
+        Departure::Checkout | Departure::CheckoutWithFailedSide
+    ) {
         assert!(
             history.contains(&format!("A checkout was retained at {}", target.display())),
             "{history}"
@@ -546,7 +764,7 @@ async fn buffered_completion_before_switch(switch: FocusSwitch) -> Result<()> {
         }
     };
     for (key, displayed) in keys.into_iter().zip([destination, source]) {
-        let history = Box::pin(navigate_with_key(
+        Box::pin(navigate_with_key(
             &mut app,
             &mut tui,
             &mut backends,
@@ -559,6 +777,13 @@ async fn buffered_completion_before_switch(switch: FocusSwitch) -> Result<()> {
         let submitted = recorded_params(&requests, "turn/start");
         if competing.is_some() {
             if displayed == destination {
+                let history = Box::pin(settled_history(
+                    &mut app,
+                    &mut tui,
+                    &mut backends,
+                    &mut events,
+                ))
+                .await?;
                 assert!(history.contains("Another conversation change was skipped to keep the side message on its original conversation."), "{history}");
             }
         } else {

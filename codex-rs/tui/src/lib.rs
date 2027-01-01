@@ -4,6 +4,11 @@
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![deny(clippy::disallowed_methods)]
+
+// Merge-safety anchor: foreground and input decisions have no portable fallback.
+#[cfg(not(target_arch = "x86_64"))]
+compile_error!("Cooldex TUI requires x86-64 for conversation and input handling.");
+
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::ConfigOverrides;

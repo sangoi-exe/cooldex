@@ -2498,48 +2498,64 @@ fn repeated_notifications_restore_one_exec_without_copying_it_into_a_checkpoint(
     }
 }
 
-#[test]
-fn trimming_overlapping_raw_custom_calls_keeps_only_the_second_result() {
-    let items: Vec<ResponseItem> = [
-        json!({"type":"custom_tool_call","namespace":"other","name":"exec","call_id":"x","input":"A"}),
-        json!({"type":"custom_tool_call","namespace":"other","name":"inspect","call_id":"x","input":"B"}),
-        json!({"type":"custom_tool_call_output","call_id":"x","output":"A-result"}),
-        json!({"type":"custom_tool_call_output","call_id":"x","output":"B-result"}),
-    ].into_iter().map(|item| from_value(item).unwrap()).collect();
-    let history = create_history_with_items(items.clone());
+async fn assert_private_trim(history: &ContextManager, retained: &[ResponseItemEnvelope]) {
+    let original = history.annotated_items().to_vec();
     let mut retry = history.clone();
     retry.remove_first_item();
-    retry.normalize_history(&[InputModality::Text]);
-    assert_eq!(raw_items(&retry), [items[1].clone(), items[3].clone()]);
-    assert_eq!(raw_items(&history), items);
+    assert_eq!(retry.annotated_items(), retained);
+    let prompt = retry
+        .for_prompt_annotated(&[InputModality::Text], &InlineAttachmentStore)
+        .await;
+    assert_eq!(prompt, retained);
+    assert_eq!(history.annotated_items(), original);
 }
 
-#[test]
-fn trimming_untagged_custom_extras_follows_the_latest_closed_call() {
+#[test_case("x"; "nonempty")]
+#[test_case(""; "present_empty")]
+#[tokio::test]
+async fn trimming_overlapping_raw_custom_calls_keeps_only_the_second_result(provider: &str) {
+    let items: Vec<ResponseItem> = [
+        json!({"type":"custom_tool_call","namespace":"other","name":"exec","call_id":provider,"input":"A"}),
+        json!({"type":"custom_tool_call","namespace":"other","name":"inspect","call_id":provider,"input":"B"}),
+        json!({"type":"custom_tool_call_output","call_id":provider,"output":"A-result"}),
+        json!({"type":"custom_tool_call_output","call_id":provider,"output":"B-result"}),
+    ].into_iter().map(|item| from_value(item).unwrap()).collect();
+    let history = create_history_with_items(items);
+    let source = history.annotated_items();
+    assert_private_trim(&history, &[source[1].clone(), source[3].clone()]).await;
+}
+
+#[test_case("x"; "nonempty")]
+#[test_case(""; "present_empty")]
+#[tokio::test]
+async fn trimming_untagged_custom_extras_follows_the_latest_closed_call(provider: &str) {
     let call = |input: &str| -> ResponseItem {
-        from_value(json!({"type":"custom_tool_call","name":"exec","call_id":"x","input":input}))
-            .unwrap()
+        from_value(
+            json!({"type":"custom_tool_call","name":"exec","call_id":provider,"input":input}),
+        )
+        .unwrap()
     };
     let output = |text: &str| -> ResponseItem {
-        from_value(json!({"type":"custom_tool_call_output","call_id":"x","output":text})).unwrap()
+        from_value(json!({"type":"custom_tool_call_output","call_id":provider,"output":text}))
+            .unwrap()
     };
     let retained = [call("B"), output("yield B"), output("notify B")];
-    let mut history = create_history_with_items(
+    let history = create_history_with_items(
         [call("A"), output("yield A"), output("notify A")]
             .into_iter()
-            .chain(retained.clone())
+            .chain(retained)
             .collect(),
     );
-    history.remove_first_item();
-    history.normalize_history(&[InputModality::Text]);
-    assert_eq!(raw_items(&history), retained);
+    assert_private_trim(&history, &history.annotated_items()[3..]).await;
 }
 
-#[test]
-fn trimming_reused_exec_id_retires_only_the_removed_origin() {
+#[test_case("same"; "nonempty")]
+#[test_case(""; "present_empty")]
+#[tokio::test]
+async fn trimming_reused_exec_id_retires_only_the_removed_origin(provider: &str) {
     let call = |id: &str| -> ResponseItem {
         from_value(json!({
-            "type":"custom_tool_call", "name":"exec", "id":id, "call_id":"same", "input":id
+            "type":"custom_tool_call", "name":"exec", "id":id, "call_id":provider, "input":id
         }))
         .unwrap()
     };
@@ -2547,7 +2563,7 @@ fn trimming_reused_exec_id_retires_only_the_removed_origin() {
     let second = call("new");
     let output = |origin: &ResponseItem, text: &str| ResponseItemEnvelope {
         item: from_value(json!({
-            "type":"custom_tool_call_output", "name":"exec", "call_id":"same", "output":text
+            "type":"custom_tool_call_output", "name":"exec", "call_id":provider, "output":text
         }))
         .unwrap(),
         metadata: Some(CodexHarnessMetadata {
@@ -2570,12 +2586,8 @@ fn trimming_reused_exec_id_retires_only_the_removed_origin() {
         retained[2].clone(),
     ];
     let mut history = ContextManager::new();
-    history.replace_annotated(source.clone());
-    let mut private = history.clone();
-    private.remove_first_item();
-    private.normalize_history(&[InputModality::Text]);
-    assert_eq!(private.annotated_items(), retained);
-    assert_eq!(history.annotated_items(), source);
+    history.replace_annotated(source);
+    assert_private_trim(&history, &retained).await;
 }
 
 #[test]

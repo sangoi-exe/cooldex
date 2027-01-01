@@ -29,6 +29,9 @@ enum Exit {
     RefusedHeartbeat,
     AcceptedSteer,
     Close,
+    CloseAfterStart,
+    CloseAfterDone,
+    InterruptedAfterStart,
     Retry,
     RetryAfterStart,
     RetryAfterDone,
@@ -38,7 +41,10 @@ enum Exit {
 
 impl Exit {
     fn keeps_connection(self) -> bool {
-        matches!(self, Self::RefusedHeartbeat | Self::SearchFeedback)
+        matches!(
+            self,
+            Self::RefusedHeartbeat | Self::InterruptedAfterStart | Self::SearchFeedback
+        )
     }
 }
 
@@ -75,29 +81,38 @@ elif kind == "PostModelRequest":
 fn drain_after_final(exit: Exit, answer: &str) -> Vec<Value> {
     let mut final_item = responses::ev_assistant_message("retained-final", answer);
     final_item["item"]["phase"] = json!("final_answer");
-    let ack = if matches!(exit, Exit::RetryAfterStart | Exit::RetryAfterDone) {
+    let failed_interrupt = matches!(
+        exit,
+        Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::CloseAfterStart | Exit::CloseAfterDone
+    );
+    let ack = if failed_interrupt {
         "response.interrupt.failed"
     } else {
         "response.interrupt.accepted"
     };
     let mut drain = vec![json!({"type": ack, "response_id": "first"}), final_item];
+    if failed_interrupt || exit == Exit::InterruptedAfterStart {
+        drain.push(responses::ev_reasoning_item_added("after-final", &["Done"]));
+    }
+    if matches!(exit, Exit::RetryAfterDone | Exit::CloseAfterDone) {
+        drain.push(responses::ev_reasoning_item("after-final", &["Done"], &[]));
+    }
     match exit {
-        Exit::RefusedSteer | Exit::RefusedHeartbeat | Exit::AcceptedSteer => {
+        Exit::RefusedSteer
+        | Exit::RefusedHeartbeat
+        | Exit::AcceptedSteer
+        | Exit::InterruptedAfterStart => {
             let mut terminal = responses::ev_completed("first");
             terminal["type"] = json!("response.incomplete");
             terminal["response"]["status"] = json!("incomplete");
             terminal["response"]["incomplete_details"] = json!({"reason": "interrupted"});
-            drain.push(responses::ev_reasoning_item("after-final", &["Done"], &[]));
-            drain.push(terminal);
-        }
-        Exit::Close => {}
-        Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone => {
-            if exit != Exit::Retry {
-                drain.push(responses::ev_reasoning_item_added("after-final", &["Done"]));
-            }
-            if exit == Exit::RetryAfterDone {
+            if exit != Exit::InterruptedAfterStart {
                 drain.push(responses::ev_reasoning_item("after-final", &["Done"], &[]));
             }
+            drain.push(terminal);
+        }
+        Exit::Close | Exit::CloseAfterStart | Exit::CloseAfterDone => {}
+        Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone => {
             drain.push(json!({
                 "type": "response.failed",
                 "response": {"id": "first", "error": {"code": "server_error", "message": "retryable disconnect"}},
@@ -188,7 +203,11 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
             }
             EventMsg::StreamError(_) => assert!(matches!(
                 exit,
-                Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::Guidance
+                Exit::Retry
+                    | Exit::RetryAfterStart
+                    | Exit::RetryAfterDone
+                    | Exit::CloseAfterStart
+                    | Exit::Guidance
             )),
             EventMsg::UserMessage(message) => assert!(!message.message.contains(REFUSED)),
             _ => {}
@@ -204,6 +223,9 @@ async fn expect_stop(test: &TestCodex, answer: Option<&str>, exit: Exit) {
 #[test_case(Exit::AcceptedSteer, ORIGINAL; "accepted_joined_steer")]
 #[test_case(Exit::Close, ORIGINAL; "close_visible_final")]
 #[test_case(Exit::Close, ""; "close_empty_final")]
+#[test_case(Exit::CloseAfterStart, ORIGINAL; "close_after_unfinished_reasoning")]
+#[test_case(Exit::CloseAfterDone, ORIGINAL; "close_after_finished_reasoning")]
+#[test_case(Exit::InterruptedAfterStart, ORIGINAL; "interrupted_after_unfinished_reasoning")]
 #[test_case(Exit::Retry, ORIGINAL; "retry_visible_final")]
 #[test_case(Exit::Retry, ""; "retry_empty_final")]
 #[test_case(Exit::RetryAfterStart, ORIGINAL; "retry_after_unfinished_reasoning")]
@@ -231,6 +253,8 @@ async fn retained_final_requires_real_work_to_reopen(
         Exit::RefusedSteer
             | Exit::RefusedHeartbeat
             | Exit::Close
+            | Exit::CloseAfterDone
+            | Exit::InterruptedAfterStart
             | Exit::Retry
             | Exit::RetryAfterDone
     );
@@ -300,8 +324,12 @@ async fn retained_final_requires_real_work_to_reopen(
     assert_eq!(std::fs::read_to_string(home.join("stops"))?, stops);
     let attempts = std::fs::read_to_string(home.join("attempts"))?;
     let initial = match exit {
-        Exit::Close => "cancelled",
-        Exit::Retry | Exit::RetryAfterStart | Exit::RetryAfterDone | Exit::Guidance => "failed",
+        Exit::Close | Exit::CloseAfterDone => "cancelled",
+        Exit::Retry
+        | Exit::RetryAfterStart
+        | Exit::RetryAfterDone
+        | Exit::CloseAfterStart
+        | Exit::Guidance => "failed",
         _ => "completed",
     };
     let mut expected = vec![initial];
@@ -338,6 +366,9 @@ fn assert_delivery(connections: &[Vec<responses::WebSocketRequest>], exit: Exit,
         connections[1].as_slice()
     };
     assert_eq!(next.len(), 1 + usize::from(deferred));
+    if matches!(exit, Exit::CloseAfterStart | Exit::CloseAfterDone) {
+        assert_eq!(next[0].body_json()["previous_response_id"], Value::Null);
+    }
     for request in next {
         assert_eq!(request.body_json()["type"], "response.create");
         assert_ne!(request.body_json()["generate"], false);

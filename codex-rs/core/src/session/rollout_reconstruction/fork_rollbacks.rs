@@ -17,15 +17,21 @@ struct Occurrence {
 }
 
 struct DiscardedSegment {
-    debit: Option<usize>,
+    // One-based within the marker; zero denotes a non-counting segment.
+    debit: usize,
     records: Vec<usize>,
+}
+
+pub(super) enum Projection {
+    Unchanged,
+    Materialize { residual: bool },
 }
 
 pub(super) struct ForkRollbacks<'a> {
     keep: &'a dyn Fn(&RolloutItem, &ResponseItem) -> bool,
     sanitize_developer: &'a dyn Fn(&mut ResponseItemEnvelope) -> bool,
     last_rollback: usize,
-    pub(super) affected: bool,
+    affected: bool,
     // The threshold is the canonical outstanding debt before this marker. Nested
     // rollbacks own the segments finalized against their own debt first.
     markers: Vec<(usize, usize)>,
@@ -65,8 +71,20 @@ impl<'a> ForkRollbacks<'a> {
     // Reverse segments count raw instructions even when forward replay removes
     // a different occurrence. A later cut can depend on that segment boundary.
     pub(super) fn boundary(&mut self, index: usize, record: &RolloutItem, message: &ResponseItem) {
-        if index < self.last_rollback && !(self.keep)(record, message) {
-            self.affected = true;
+        // SAFETY: read only source positions and the child filter observation.
+        unsafe {
+            core::arch::asm!(
+                "cmp {index}, {last}",
+                "jae 2f",
+                "test {kept}, {kept}",
+                "jz {project}",
+                "2:",
+                index = in(reg) index,
+                last = in(reg) self.last_rollback,
+                kept = in(reg_byte) u8::from((self.keep)(record, message)),
+                project = label { self.affected = true; },
+                options(nomem, nostack),
+            );
         }
     }
 
@@ -78,25 +96,50 @@ impl<'a> ForkRollbacks<'a> {
         self.segment.push(index);
     }
 
-    pub(super) fn finalize_segment(&mut self, pending: usize, counts_as_user_turn: bool) {
-        while self
-            .markers
-            .last()
-            .is_some_and(|(_, threshold)| pending <= *threshold)
-        {
-            self.markers.pop();
+    pub(super) fn finish_survivor(&mut self) {
+        self.markers.clear();
+        self.segment.clear();
+    }
+
+    pub(super) fn discard_segment(&mut self, pending: usize, charged: bool) {
+        while let Some(&(marker, threshold)) = self.markers.last() {
+            // Merge-safety anchor: only a segment that spends reverse debt can own
+            // the residual legacy rollback. Exhausted inner markers relinquish it.
+            // SAFETY: input-only comparisons select the owner before subtraction.
+            unsafe {
+                core::arch::asm!(
+                    "cmp {pending}, {threshold}",
+                    "jbe {retire}",
+                    "test {charged}, {charged}",
+                    "jz {skip}",
+                    "jmp {charge}",
+                    pending = in(reg) pending,
+                    threshold = in(reg) threshold,
+                    charged = in(reg_byte) u8::from(charged),
+                    retire = label { self.markers.pop(); },
+                    skip = label {
+                        self.remember_segment(marker, 0);
+                        return;
+                    },
+                    charge = label {
+                        self.remember_segment(marker, pending - threshold);
+                        return;
+                    },
+                    options(noreturn, nomem, nostack),
+                );
+            }
         }
-        if let Some(&(marker, threshold)) = self.markers.last() {
-            self.metadata
-                .entry(marker)
-                .or_default()
-                .push(DiscardedSegment {
-                    debit: counts_as_user_turn.then_some(pending - threshold),
-                    records: std::mem::take(&mut self.segment),
-                });
-        } else {
-            self.segment.clear();
-        }
+        unreachable!("positive reverse debt has a rollback marker");
+    }
+
+    fn remember_segment(&mut self, marker: usize, debit: usize) {
+        self.metadata
+            .entry(marker)
+            .or_default()
+            .push(DiscardedSegment {
+                debit,
+                records: std::mem::take(&mut self.segment),
+            });
     }
 
     // Merge-safety anchor: a checkpoint slot is not its container. Even a restored
@@ -148,12 +191,7 @@ impl<'a> ForkRollbacks<'a> {
         if let Some(prefix) = trim.as_ref().and_then(|trim| trim.prefix_with_exclusions()) {
             let removed = |index: usize| self.positions.binary_search(&before[index]).is_err();
             for output in crate::tool_batch::orphaned_results(prefix, removed) {
-                let occurrence = &mut self.occurrences[before[output]];
-                if let Origin::Record(index) | Origin::Slot(index, _) = occurrence.origin
-                    && (self.keep)(&items[index], &prefix[output].item)
-                {
-                    occurrence.lost_call = true;
-                }
+                self.occurrences[before[output]].lost_call = true;
             }
         }
         if !self.affected
@@ -183,29 +221,62 @@ impl<'a> ForkRollbacks<'a> {
 
         // Legacy compaction runs the real builder again. Leave its preimage intact
         // and replay just the cut against boundaries generated by that builder.
-        let mut residual = 0;
+        let mut residual = 0u32;
         for entry in removed {
-            match entry.origin {
-                Origin::Record(index) => {
-                    self.discarded.insert(index);
-                }
-                Origin::Slot(index, slot) => {
-                    self.dropped_slots.insert((index, slot));
-                }
-                Origin::Rebuilt => residual += u32::from(entry.boundary),
+            let (record, slot) = match entry.origin {
+                Origin::Record(index) => (Some(index), None),
+                Origin::Slot(index, slot) => (Some(index), Some(slot)),
+                Origin::Rebuilt => (None, None),
+            };
+            // SAFETY: source tags select a typed removal or one rebuilt debit.
+            unsafe {
+                core::arch::asm!(
+                    "test {physical}, {physical}",
+                    "jz 2f",
+                    "test {slot}, {slot}",
+                    "jnz {drop_slot}",
+                    "jmp {drop_record}",
+                    "2:",
+                    "test {boundary}, {boundary}",
+                    "jnz {charge}",
+                    physical = in(reg_byte) u8::from(record.is_some()),
+                    slot = in(reg_byte) u8::from(slot.is_some()),
+                    boundary = in(reg_byte) u8::from(entry.boundary),
+                    drop_slot = label {
+                        self.dropped_slots.insert((record.expect("slot owner"), slot.expect("physical slot")));
+                    },
+                    drop_record = label { self.discarded.insert(record.expect("raw owner")); },
+                    charge = label { residual += 1; },
+                    options(nomem, nostack),
+                );
             }
         }
-        if residual == 0 {
-            self.discarded.insert(marker);
-        } else {
-            self.residual.insert(marker, residual);
+        // SAFETY: input-only tests; a retained marker replays only rebuilt boundaries.
+        unsafe {
+            core::arch::asm!(
+                "test {debt:e}, {debt:e}",
+                "jz {remove}",
+                "jmp {retain}",
+                debt = in(reg) residual,
+                remove = label { self.discarded.insert(marker); },
+                retain = label { self.residual.insert(marker, residual); },
+                options(noreturn, nomem, nostack),
+            );
         }
         if let Some(segments) = self.metadata.remove(&marker) {
-            // Only counting segments spent a rollback turn. A skipped non-counting
-            // neighbor must not inherit a user from the legacy rebuild's preimage.
             for segment in segments {
-                if segment.debit.is_none_or(|debit| debit > residual as usize) {
-                    self.discarded.extend(segment.records);
+                // SAFETY: debit zero is a skipped neighbor, never a legacy owner.
+                unsafe {
+                    core::arch::asm!(
+                        "test {debit}, {debit}",
+                        "jz {remove}",
+                        "cmp {debit}, {residual}",
+                        "ja {remove}",
+                        debit = in(reg) segment.debit,
+                        residual = in(reg) residual as usize,
+                        remove = label { self.discarded.extend(segment.records); },
+                        options(nomem, nostack),
+                    );
                 }
             }
         }
@@ -237,8 +308,52 @@ impl<'a> ForkRollbacks<'a> {
         }
     }
 
-    pub(super) fn retains_legacy_debt(&self) -> bool {
-        !self.residual.is_empty()
+    pub(super) fn action(
+        &self,
+        selected: Option<usize>,
+        items: &[RolloutItem],
+        history: &[ResponseItemEnvelope],
+    ) -> Result<Projection, PostCompactRecoveryFailureClass> {
+        for (&position, entry) in self.positions.iter().zip(history) {
+            let occurrence = &self.occurrences[position];
+            let index = match occurrence.origin {
+                Origin::Record(index) | Origin::Slot(index, _) => index,
+                Origin::Rebuilt => continue,
+            };
+            // SAFETY: only surviving positions participate; apply the actual
+            // child filter to the output, never rematch against the shortened list.
+            unsafe {
+                core::arch::asm!(
+                    "test {lost}, {visible}",
+                    "jnz {reject}",
+                    lost = in(reg_byte) u8::from(occurrence.lost_call),
+                    visible = in(reg_byte) u8::from((self.keep)(&items[index], &entry.item)),
+                    reject = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
+                    options(nomem, nostack),
+                );
+            }
+        }
+        // SAFETY: branch on the completed trace, including base ownership, not
+        // an intermediate cut. Only residual debt needs a post-filter replay.
+        unsafe {
+            core::arch::asm!(
+                "test {affected}, {affected}",
+                "jz {unchanged}",
+                "test {residual}, {residual}",
+                "jz {project}",
+                "test {discarded}, {discarded}",
+                "jnz {reject}",
+                "jmp {replay}",
+                affected = in(reg_byte) u8::from(self.affected),
+                residual = in(reg) self.residual.len(),
+                discarded = in(reg_byte) u8::from(selected.is_some_and(|i| self.discarded.contains(&i))),
+                unchanged = label { return Ok(Projection::Unchanged); },
+                project = label { return Ok(Projection::Materialize { residual: false }); },
+                replay = label { return Ok(Projection::Materialize { residual: true }); },
+                reject = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
+                options(noreturn, nomem, nostack),
+            );
+        }
     }
 
     pub(super) fn project(
@@ -246,13 +361,6 @@ impl<'a> ForkRollbacks<'a> {
         items: &mut [RolloutItem],
         source: Option<&ForkRecovery>,
     ) -> Result<HashSet<usize>, PostCompactRecoveryFailureClass> {
-        if self
-            .positions
-            .iter()
-            .any(|&position| self.occurrences[position].lost_call)
-        {
-            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
-        }
         for (index, item) in items.iter_mut().enumerate() {
             match item {
                 RolloutItem::ResponseItem(entry) => {
@@ -266,11 +374,8 @@ impl<'a> ForkRollbacks<'a> {
                     };
                     // A parent rollback is not child sanitation and cannot move proof.
                     let active = source.is_some_and(|source| source.checkpoint_index == index);
-                    let active_marker = active && record.post_compact_recovery.is_some();
                     let removed = |slot| self.dropped_slots.contains(&(index, slot));
-                    if active_marker && history.len().checked_sub(1).is_some_and(removed) {
-                        return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
-                    }
+                    let lost_terminal = history.len().checked_sub(1).is_some_and(removed);
                     let mut next_slot = 0;
                     let mut edited = false;
                     history.retain_mut(|entry| {
@@ -282,8 +387,30 @@ impl<'a> ForkRollbacks<'a> {
                         }
                         !removed(slot)
                     });
-                    if active_marker && (edited || next_slot != history.len()) {
-                        identity_from_compaction(record)?;
+                    // SAFETY: read only tags and lengths. Terminal loss takes
+                    // precedence over revalidating the surviving live boundary.
+                    let remaining = history.len();
+                    unsafe {
+                        core::arch::asm!(
+                            "test {active}, {marked}",
+                            "jz 2f",
+                            "test {lost}, {lost}",
+                            "jnz {reject}",
+                            "test {edited}, {edited}",
+                            "jnz {validate}",
+                            "cmp {original}, {remaining}",
+                            "jne {validate}",
+                            "2:",
+                            active = in(reg_byte) u8::from(active),
+                            marked = in(reg_byte) u8::from(record.post_compact_recovery.is_some()),
+                            lost = in(reg_byte) u8::from(lost_terminal),
+                            edited = in(reg_byte) u8::from(edited),
+                            original = in(reg) next_slot,
+                            remaining = in(reg) remaining,
+                            reject = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
+                            validate = label { identity_from_compaction(record)?; },
+                            options(nomem, nostack),
+                        );
                     }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {

@@ -12,8 +12,10 @@ mod post_compact_recovery;
 
 use fork_rollbacks::ForkRollbacks;
 use post_compact_recovery::PostCompactRecoveryReplayItem;
+use post_compact_recovery::RecoveryDisposition;
+use post_compact_recovery::RecoverySelection;
 pub(crate) use post_compact_recovery::identity_from_compaction;
-use post_compact_recovery::reconstruct_post_compact_recovery;
+use post_compact_recovery::select_recovery;
 
 // Return value of `Session::reconstruct_history_from_rollout`, bundling the rebuilt history with
 // the resume/fork hydration metadata derived from the same replay.
@@ -61,7 +63,7 @@ enum TurnReferenceContextItem {
 
 #[derive(Debug, Clone, Copy)]
 // Merge-safety anchor: one selected checkpoint and its replay tail form the canonical surviving
-// history base; post-compact recovery replays separately and must not become a second base.
+// history base. The latest surviving legacy compaction can supersede recovery without replacing that base.
 struct ReplayCheckpoint<'a> {
     item: &'a RolloutItem,
     compacted: &'a CompactedItem,
@@ -86,8 +88,16 @@ fn select_input_compaction(rollout_items: &[RolloutItem]) -> Option<ReplayCheckp
                 _ => None,
             })?;
     // Merge-safety anchor: a numbered replacement bounds replay even without optional resume metadata.
-    if compacted.replacement_history.is_none() || compacted.window_number.is_none() {
-        return None;
+    // SAFETY: input-only checkpoint facts; an incomplete newest record requires full replay.
+    unsafe {
+        core::arch::asm!(
+            "test {replacement}, {numbered}",
+            "jz {full}",
+            replacement = in(reg_byte) u8::from(compacted.replacement_history.is_some()),
+            numbered = in(reg_byte) u8::from(compacted.window_number.is_some()),
+            full = label { return None; },
+            options(nomem, nostack),
+        );
     }
     Some(ReplayCheckpoint {
         item,
@@ -106,9 +116,7 @@ struct ActiveReplaySegment<'a> {
     reference_context_item: TurnReferenceContextItem,
     turn_attribution: Option<TurnAttribution>,
     world_state_replay: Vec<&'a RolloutItem>,
-    history_checkpoint: Option<ReplayCheckpoint<'a>>,
     window: Option<ReconstructedWindow>,
-    latest_compaction_index: Option<usize>,
     post_compact_recovery_replay: Vec<(usize, &'a RolloutItem)>,
 }
 
@@ -132,12 +140,11 @@ fn turn_ids_are_compatible(active_turn_id: Option<&str>, item_turn_id: Option<&s
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "post-compact recovery needs separate surviving-checkpoint and compaction-index outputs"
+    reason = "the same reverse segment drives history, hydration, recovery and optional fork projection"
 )]
 fn finalize_active_segment<'a>(
     active_segment: ActiveReplaySegment<'a>,
-    history_checkpoint: &mut Option<ReplayCheckpoint<'a>>,
-    latest_surviving_compaction_index: &mut Option<usize>,
+    trace: Option<&mut ForkRollbacks<'_>>,
     previous_turn_settings: &mut Option<PreviousTurnSettings>,
     reference_context_item: &mut TurnReferenceContextItem,
     world_state_replay: &mut Vec<&'a RolloutItem>,
@@ -145,14 +152,37 @@ fn finalize_active_segment<'a>(
     window: &mut Option<ReconstructedWindow>,
     pending_rollback_turns: &mut usize,
 ) -> Option<TurnAttribution> {
-    // Thread rollback drops the newest surviving real user-message boundaries. In replay, that
-    // means skipping the next finalized segments that contain a non-contextual
-    // `EventMsg::UserMessage`.
-    if *pending_rollback_turns > 0 {
-        if active_segment.counts_as_user_turn {
-            *pending_rollback_turns -= 1;
-        }
-        return None;
+    // Merge-safety anchor: one reverse debit drives both survival and projected ownership.
+    // SAFETY: only read registers. Rust records ownership before applying the debit.
+    unsafe {
+        core::arch::asm!(
+            "test {pending}, {pending}",
+            "jz {survive}",
+            "test {counts}, {counts}",
+            "jz {skip}",
+            "jmp {charge}",
+            pending = in(reg) *pending_rollback_turns,
+            counts = in(reg_byte) u8::from(active_segment.counts_as_user_turn),
+            survive = label {
+                if let Some(trace) = trace {
+                    trace.finish_survivor();
+                }
+            },
+            skip = label {
+                if let Some(trace) = trace {
+                    trace.discard_segment(*pending_rollback_turns, false);
+                }
+                return None;
+            },
+            charge = label {
+                if let Some(trace) = trace {
+                    trace.discard_segment(*pending_rollback_turns, true);
+                }
+                *pending_rollback_turns -= 1;
+                return None;
+            },
+            options(noreturn, nomem, nostack),
+        );
     }
 
     let recovery_turn_id = active_segment.turn_id.clone();
@@ -176,20 +206,8 @@ fn finalize_active_segment<'a>(
             }),
     );
 
-    // A surviving replacement-history compaction is a complete history base. Once we
-    // know the newest surviving one, older rollout items do not affect rebuilt history.
-    if history_checkpoint.is_none()
-        && let Some(segment_history_checkpoint) = active_segment.history_checkpoint
-    {
-        *history_checkpoint = Some(segment_history_checkpoint);
-    }
-
     if window.is_none() {
         *window = active_segment.window;
-    }
-
-    if latest_surviving_compaction_index.is_none() {
-        *latest_surviving_compaction_index = active_segment.latest_compaction_index;
     }
 
     // Restore settings from the newest surviving context baseline.
@@ -211,6 +229,20 @@ fn finalize_active_segment<'a>(
     // Automatic turns can persist attribution without establishing a model-context baseline.
     // Select recovery metadata from the same surviving segments, independently of that baseline.
     active_segment.turn_attribution
+}
+
+#[cfg(test)]
+pub(crate) async fn prepare_consumed_recovery_for_test(
+    session: &Session,
+    input: &mut Vec<ResponseItem>,
+) {
+    assert!(
+        session
+            .prepare_post_compact_recovery(input)
+            .await
+            .expect("prepare consumed recovery")
+            .is_none()
+    );
 }
 
 #[cfg(test)]
@@ -264,13 +296,12 @@ impl Session {
 
 struct SurvivingReplay<'a> {
     history_checkpoint: Option<ReplayCheckpoint<'a>>,
-    latest_surviving_compaction_index: Option<usize>,
+    recovery: RecoverySelection,
     last_started_turn_id: Option<String>,
     previous_turn_settings: Option<PreviousTurnSettings>,
     reference_context_item: TurnReferenceContextItem,
     turn_attribution: Option<TurnAttribution>,
     world_state_replay: Vec<&'a RolloutItem>,
-    post_compact_recovery_replay: Vec<PostCompactRecoveryReplayItem<'a>>,
     window: Option<ReconstructedWindow>,
 }
 
@@ -289,6 +320,7 @@ pub(crate) struct ForkProjection {
 pub(crate) struct LegacyDebt {
     turn_attribution: Option<TurnAttribution>,
     replacement_ordinal: Option<usize>,
+    recovery: RecoveryDisposition,
 }
 
 // Sanitation preserves physical replacements in order, but shifts their record
@@ -316,13 +348,24 @@ impl LegacyDebt {
         child: &[RolloutItem],
     ) -> Result<(), crate::state::PostCompactRecoveryFailureClass> {
         let surviving = ContextManager::surviving_replay(child, None);
+        let (recovery, _) = surviving.recovery.effective?;
         let replacement = surviving
             .history_checkpoint
             .map(|base| replacement_ordinal(child, base.index, |_| true));
-        if surviving.turn_attribution != self.turn_attribution
-            || replacement != self.replacement_ordinal
-        {
-            return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
+        // SAFETY: only exact comparisons and scalar disposition tags cross the branch.
+        unsafe {
+            core::arch::asm!(
+                "test {attribution}, {replacement}",
+                "jz {reject}",
+                "cmp {child}, {parent}",
+                "jne {reject}",
+                attribution = in(reg_byte) u8::from(surviving.turn_attribution == self.turn_attribution),
+                replacement = in(reg_byte) u8::from(replacement == self.replacement_ordinal),
+                child = in(reg_byte) recovery as u8,
+                parent = in(reg_byte) self.recovery as u8,
+                reject = label { return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch); },
+                options(nomem, nostack),
+            );
         }
         Ok(())
     }
@@ -349,50 +392,43 @@ pub(crate) fn fork_recovery(
     let mut trace =
         last_rollback.map(|index| ForkRollbacks::new(&keep, &sanitize_developer, index));
     let surviving = ContextManager::surviving_replay(items, trace.as_mut());
-    let replay = surviving.post_compact_recovery_replay;
-    let mut source = replay
-        .iter()
-        .find(|entry| matches!(entry.item, RolloutItem::Compacted(_)))
-        .map(|checkpoint| ForkRecovery {
-            checkpoint_index: checkpoint.index,
+    let (recovery, _) = surviving.recovery.effective?;
+    let mut source = surviving
+        .recovery
+        .checkpoint_index
+        .map(|checkpoint_index| ForkRecovery {
+            checkpoint_index,
             rollback_projected: false,
-            application_indices: replay
-                .iter()
-                .rev()
-                .filter(|entry| entry.index > checkpoint.index)
-                .map(|entry| entry.index)
-                .collect(),
+            application_indices: surviving.recovery.application_indices,
         });
-    if let Some(failure) = reconstruct_post_compact_recovery(replay).blocked_failure() {
-        return Err(failure);
-    }
     let mut legacy_debt = None;
     if let Some(mut trace) = trace {
-        ContextManager::new().replay_model_history(
+        let mut history = ContextManager::new();
+        history.replay_model_history(
             items,
             surviving.history_checkpoint,
             TruncationPolicy::Bytes(usize::MAX),
             Some(&mut trace),
         );
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
-        if trace.affected {
-            let retains_debt = trace.retains_legacy_debt();
-            let selected = surviving.history_checkpoint.map(|base| base.index);
-            let turn_attribution = surviving.turn_attribution;
-            *discarded = trace.project(items, source.as_ref())?;
-            if retains_debt {
-                if selected.is_some_and(|index| discarded.contains(&index)) {
-                    return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch);
+        let selected = surviving.history_checkpoint.map(|base| base.index);
+        let turn_attribution = surviving.turn_attribution;
+        match trace.action(selected, items, history.annotated_items())? {
+            fork_rollbacks::Projection::Unchanged => {}
+            fork_rollbacks::Projection::Materialize { residual } => {
+                *discarded = trace.project(items, source.as_ref())?;
+                if residual {
+                    legacy_debt = Some(LegacyDebt {
+                        turn_attribution,
+                        recovery,
+                        replacement_ordinal: selected.map(|base| {
+                            replacement_ordinal(items, base, |index| !discarded.contains(&index))
+                        }),
+                    });
                 }
-                legacy_debt = Some(LegacyDebt {
-                    turn_attribution,
-                    replacement_ordinal: selected.map(|base| {
-                        replacement_ordinal(items, base, |index| !discarded.contains(&index))
-                    }),
-                });
-            }
-            if let Some(source) = &mut source {
-                source.rollback_projected = true;
+                if let Some(source) = &mut source {
+                    source.rollback_projected = true;
+                }
             }
         }
     }
@@ -430,9 +466,6 @@ impl ContextManager {
         let offset = rollout_items.len() - replay_items.len();
         let resume_metadata =
             input_checkpoint.and_then(|checkpoint| checkpoint.compacted.resume_metadata.as_ref());
-        let mut history_checkpoint = input_checkpoint;
-        let mut latest_surviving_compaction_index =
-            input_checkpoint.map(|checkpoint| checkpoint.index);
         let mut window = input_checkpoint
             .and_then(|checkpoint| reconstructed_window_from_compaction(checkpoint.compacted));
 
@@ -493,13 +526,10 @@ impl ContextManager {
                 RolloutItem::Compacted(compacted) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    if active_segment.latest_compaction_index.is_none() {
-                        active_segment.latest_compaction_index = Some(index);
-                    }
                     active_segment.world_state_replay.push(item);
                     active_segment
                         .post_compact_recovery_replay
-                        .push((index, item));
+                        .push((offset + index, item));
                     if active_segment.window.is_none()
                         && let Some(compaction_window) =
                             reconstructed_window_from_compaction(compacted)
@@ -514,25 +544,23 @@ impl ContextManager {
                     ) {
                         active_segment.reference_context_item = TurnReferenceContextItem::Cleared;
                     }
-                    if active_segment.history_checkpoint.is_none()
-                        && compacted.replacement_history.is_some()
-                    {
-                        active_segment.history_checkpoint = Some(ReplayCheckpoint {
-                            item,
-                            compacted,
-                            suffix: &replay_items[index + 1..],
-                            index,
-                        });
-                    }
                 }
                 RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) => {
-                    if rollback.num_turns > 0
-                        && let Some(trace) = trace.as_deref_mut()
-                    {
-                        trace.marker(offset + index, pending_rollback_turns);
+                    let previous = pending_rollback_turns;
+                    // SAFETY: register-only saturating accumulation. Carry selects the maximum.
+                    unsafe {
+                        core::arch::asm!(
+                            "add {pending}, {count}",
+                            "cmovc {pending}, {maximum}",
+                            pending = inout(reg) pending_rollback_turns,
+                            count = in(reg) rollback.num_turns as usize,
+                            maximum = in(reg) usize::MAX,
+                            options(nomem, nostack),
+                        );
                     }
-                    pending_rollback_turns = pending_rollback_turns
-                        .saturating_add(usize::try_from(rollback.num_turns).unwrap_or(usize::MAX));
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.marker(offset + index, previous);
+                    }
                 }
                 RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => {
                     // Stop hooks can finish after a newer turn has started.
@@ -643,17 +671,11 @@ impl ContextManager {
                             .get_or_insert_with(|| event.turn_id.clone());
                         if let Some(trace) = trace.as_deref_mut() {
                             trace.observe(offset + index);
-                            // Merge-safety anchor: only a segment that spends reverse debt can own the residual legacy rollback.
-                            trace.finalize_segment(
-                                pending_rollback_turns,
-                                active_segment.counts_as_user_turn,
-                            );
                         }
                         active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
                         let segment_context = finalize_active_segment(
                             active_segment,
-                            &mut history_checkpoint,
-                            &mut latest_surviving_compaction_index,
+                            trace.as_deref_mut(),
                             &mut previous_turn_settings,
                             &mut reference_context_item,
                             &mut world_state_replay,
@@ -708,9 +730,6 @@ impl ContextManager {
         }
 
         if let Some(mut active_segment) = active_segment.take() {
-            if let Some(trace) = trace {
-                trace.finalize_segment(pending_rollback_turns, active_segment.counts_as_user_turn);
-            }
             active_segment.take_checkpoint_attribution(&mut checkpoint_attribution);
             active_segment.turn_completed |= active_segment
                 .turn_id
@@ -724,8 +743,7 @@ impl ContextManager {
             }
             let segment_context = finalize_active_segment(
                 active_segment,
-                &mut history_checkpoint,
-                &mut latest_surviving_compaction_index,
+                trace,
                 &mut previous_turn_settings,
                 &mut reference_context_item,
                 &mut world_state_replay,
@@ -736,8 +754,19 @@ impl ContextManager {
             turn_attribution = turn_attribution.or(segment_context);
         }
 
-        if pending_rollback_turns == 0 {
-            turn_attribution = turn_attribution.or(checkpoint_attribution);
+        // SAFETY: an outstanding debit also suppresses attribution from the bounded prefix.
+        unsafe {
+            core::arch::asm!(
+                "test {pending}, {pending}",
+                "jnz 2f",
+                "test {attributed}, {attributed}",
+                "jz {restore}",
+                "2:",
+                pending = in(reg) pending_rollback_turns,
+                attributed = in(reg_byte) u8::from(turn_attribution.is_some()),
+                restore = label { turn_attribution = checkpoint_attribution; },
+                options(nomem, nostack),
+            );
         }
 
         if previous_turn_settings.is_none() {
@@ -753,15 +782,27 @@ impl ContextManager {
             ));
         }
 
+        let recovery = select_recovery(&post_compact_recovery_replay);
+        let history_checkpoint = recovery.replacement_index.map(|index| {
+            let item = &rollout_items[index];
+            let RolloutItem::Compacted(compacted) = item else {
+                unreachable!("selected replacement");
+            };
+            ReplayCheckpoint {
+                item,
+                compacted,
+                index,
+                suffix: &rollout_items[index + 1..],
+            }
+        });
         SurvivingReplay {
             history_checkpoint,
-            latest_surviving_compaction_index,
+            recovery,
             last_started_turn_id,
             previous_turn_settings,
             reference_context_item,
             turn_attribution,
             world_state_replay,
-            post_compact_recovery_replay,
             window: window.or(initial_window),
         }
     }
@@ -867,13 +908,12 @@ impl ContextManager {
     ) -> RolloutReconstruction {
         let SurvivingReplay {
             history_checkpoint,
-            latest_surviving_compaction_index,
+            recovery,
             last_started_turn_id,
             previous_turn_settings,
             reference_context_item,
             turn_attribution,
             mut world_state_replay,
-            post_compact_recovery_replay,
             window,
         } = Self::surviving_replay(rollout_items, None);
         let fallback_window_number = u64::try_from(
@@ -943,7 +983,6 @@ impl ContextManager {
             previous_id: None,
             id: None,
         });
-        let post_compact_recovery = reconstruct_post_compact_recovery(post_compact_recovery_replay);
         RolloutReconstruction {
             retained_context: history.retained_context().clone(),
             guardian_history: history.guardian_history_checkpoint(),
@@ -957,8 +996,8 @@ impl ContextManager {
             first_window_id: window.first_id,
             previous_window_id: window.previous_id,
             window_id: window.id,
-            latest_surviving_compaction_index,
-            post_compact_recovery,
+            latest_surviving_compaction_index: recovery.checkpoint_index,
+            post_compact_recovery: recovery.runtime(),
         }
     }
 }

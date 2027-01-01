@@ -179,17 +179,20 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
         Grouped,
     }
     use Receipts::*;
-    for order in [
-        BeforeCompletion,
-        AfterCompletion,
-        SurvivingSecond,
-        FirstThenSecond,
-        SecondThenFirst,
-        Grouped,
+    for (order, settings) in [
+        (BeforeCompletion, false),
+        (AfterCompletion, false),
+        (SurvivingSecond, false),
+        (FirstThenSecond, false),
+        (SecondThenFirst, false),
+        (Grouped, false),
+        (FirstThenSecond, true),
+        (SecondThenFirst, true),
+        (Grouped, true),
     ] {
         let cancel_both = matches!(order, FirstThenSecond | SecondThenFirst | Grouped);
         let second_interrupt = !matches!(order, BeforeCompletion | AfterCompletion);
-        let (mut chat, _events, mut ops) = make_chatwidget_manual(None).await;
+        let (mut chat, mut events, mut ops) = make_chatwidget_manual(None).await;
         chat.thread_id = Some(ThreadId::new());
         chat.apply_external_edit("uncertain opener".into());
         chat.handle_key_event(KeyCode::Enter.into());
@@ -264,7 +267,24 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
             };
             chat.handle_key_event(KeyCode::Esc.into());
             next_interrupt_op(&mut ops);
+            if settings {
+                chat.dispatch_command(SlashCommand::Permissions);
+                assert!(
+                    std::iter::from_fn(|| events.try_recv().ok())
+                        .any(|event| matches!(event, AppEvent::OpenPermissionsPopup))
+                );
+                chat.permission_popup_pending = false;
+                chat.apply_external_edit("existing draft".into());
+                chat.permission_discovery = Some(
+                    crate::permission_discovery::PermissionDiscovery::local(&chat.config),
+                );
+                chat.open_permissions_popup();
+                assert!(chat.bottom_pane.has_active_view());
+            }
             handle_turn_interrupted(&mut chat, "B");
+            if settings {
+                chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
+            }
             let confirm_second = |chat: &mut ChatWidget| {
                 chat.on_committed_user_message(
                     &later_items,
@@ -304,12 +324,28 @@ async fn unreleased_retry_only_recovers_edits_from_its_interruption() {
             }
         }
         assert_no_submit_op(&mut ops);
-        assert_eq!(chat.composer_text_with_pending(), "");
-        chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
+        let draft = if settings { "existing draft" } else { "" };
+        assert_eq!(chat.composer_text_with_pending(), draft);
+        if settings {
+            assert!(chat.bottom_pane.has_active_view());
+            chat.handle_key_event(KeyCode::Esc.into());
+            assert!(
+                std::iter::from_fn(|| events.try_recv().ok())
+                    .any(|event| matches!(event, AppEvent::SettingsSelectionClosed))
+            );
+            assert_eq!(chat.composer_text_with_pending(), draft);
+            chat.set_queue_autosend_suppressed(false);
+        } else {
+            chat.on_committed_user_message(&opening, Some(&opener), false, "older", "opener");
+        }
         if cancel_both {
             assert_eq!(
                 chat.composer_text_with_pending(),
-                "original rejected edit\nlater rejected edit\nfirst queued\nlater queued"
+                if settings {
+                    "original rejected edit\nlater rejected edit\nfirst queued\nlater queued\nexisting draft"
+                } else {
+                    "original rejected edit\nlater rejected edit\nfirst queued\nlater queued"
+                }
             );
             assert_eq!(chat.queued_user_message_texts(), ["separate answer"]);
             assert!(chat.input_queue.has_manual_hold());

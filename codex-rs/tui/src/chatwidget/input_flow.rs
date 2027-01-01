@@ -29,9 +29,8 @@ impl ThreadInputState {
         self.startup_submission = None;
         self.pending_steers.clear();
         self.retry_steer_ids.clear();
-        self.queue_recovery().retain(|message| {
-            message.picker_held || matches!(message.delivery, MessageDelivery::Unconfirmed(_))
-        });
+        self.queue_recovery()
+            .retain(QueuedUserMessage::keep_for_picker);
         Some(self)
     }
 }
@@ -337,20 +336,7 @@ impl ChatWidget {
         &mut self,
         mut ready: Option<&mut ReadyPickerInput>,
     ) -> bool {
-        if !self.is_session_configured()
-            || self.fork_in_progress
-            || self.has_misalignment_policy_violation()
-            || self.input_queue.submissions_paused()
-            || self.input_queue.rate_limit_recovery_pending
-            || self.input_queue.has_unconfirmed_messages()
-            || self.safety_recourse.is_some()
-        {
-            return false;
-        }
-        if self.blocks_direct_input {
-            return false;
-        }
-        if self.is_user_turn_pending_or_running() {
+        if !self.restore_interrupted_input_if_ready() {
             return false;
         }
         let mut submitted_follow_up = false;

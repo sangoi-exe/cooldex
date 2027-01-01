@@ -1,3 +1,4 @@
+use core::arch::asm;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -224,24 +225,87 @@ struct CallOccurrences {
     latest: usize,
 }
 
-struct ResultOccurrence {
-    call: usize,
-    output: usize,
-    first: bool,
+#[derive(Clone, Copy)]
+enum Dependencies {
+    Stored,
+    FirstResult,
+}
+
+enum Ownership {
+    First(usize),
+    Repeat(usize),
+}
+
+impl CallOccurrences {
+    fn owner(
+        &self,
+        id: ToolIdentity<'_>,
+        source: Option<&ResponseItemId>,
+        exact: Option<usize>,
+        dependencies: Dependencies,
+    ) -> Option<Ownership> {
+        let oldest = self.open.first().copied();
+        let exact_open = exact.is_some_and(|index| self.open.contains(&index));
+
+        // SAFETY: register-only comparisons branch to typed exits without touching memory.
+        unsafe {
+            asm!(
+                "cmp {mode}, {first_result}",
+                "jne 2f",
+                "test {length}, {length}",
+                "jz {absent}",
+                "2:",
+                "cmp {kind}, {custom}",
+                "jne 3f",
+                "test {tagged}, {tagged}",
+                "jz 3f",
+                "test {found}, {found}",
+                "jz {absent}",
+                "test {open}, {open}",
+                "jnz {first_exact}",
+                "cmp {mode}, {first_result}",
+                "je {absent}",
+                "jmp {repeat_exact}",
+                "3:",
+                "test {pending}, {pending}",
+                "jnz {first_provider}",
+                "cmp {kind}, {custom}",
+                "jne {absent}",
+                "cmp {mode}, {first_result}",
+                "je {absent}",
+                "jmp {repeat_provider}",
+                mode = in(reg_byte) dependencies as u8,
+                first_result = const Dependencies::FirstResult as u8,
+                length = in(reg) id.call_id.len(),
+                kind = in(reg_byte) id.kind as u8,
+                custom = const PairKind::Custom as u8,
+                tagged = in(reg_byte) u8::from(source.is_some()),
+                found = in(reg_byte) u8::from(exact.is_some()),
+                open = in(reg_byte) u8::from(exact_open),
+                pending = in(reg_byte) u8::from(oldest.is_some()),
+                absent = label { return None },
+                first_exact = label { return exact.map(Ownership::First) },
+                repeat_exact = label { return exact.map(Ownership::Repeat) },
+                first_provider = label { return oldest.map(Ownership::First) },
+                repeat_provider = label { return Some(Ownership::Repeat(self.latest)) },
+                options(nomem, nostack, noreturn),
+            )
+        }
+    }
 }
 
 // Merge-safety anchor: a tagged notification still belongs to its closed yield.
 // Only first results close intervals, but a private retry removes every owned output.
 fn result_occurrences(
     items: &[ResponseItemEnvelope],
-    classify: fn(&ResponseItem) -> ClassifiedToolItem<'_>,
-) -> impl Iterator<Item = ResultOccurrence> {
+    dependencies: Dependencies,
+) -> impl Iterator<Item = (usize, usize)> {
     let mut calls: HashMap<ToolIdentity<'_>, CallOccurrences> = HashMap::new();
     let mut native = HashMap::new();
     items
         .iter()
         .enumerate()
-        .filter_map(move |(index, entry)| match classify(&entry.item) {
+        .filter_map(move |(index, entry)| match stored_identity(&entry.item) {
             ClassifiedToolItem::Call(id) => {
                 let occurrences = calls.entry(id).or_default();
                 occurrences.open.insert(index);
@@ -253,19 +317,21 @@ fn result_occurrences(
             }
             ClassifiedToolItem::Output(id) => {
                 let occurrences = calls.get_mut(&id)?;
-                let call = match output_source(entry, id) {
-                    key @ CallKey::Exec(..) => *native.get(&key)?,
-                    CallKey::Provider(_) => {
-                        occurrences.open.first().copied().or_else(|| {
-                            (id.kind == PairKind::Custom).then_some(occurrences.latest)
-                        })?
+                let source = entry
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.exec_source_item_id.as_ref());
+                let exact = source
+                    .and_then(|source| native.get(&CallKey::Exec(id.call_id, source)))
+                    .copied();
+                let call = match occurrences.owner(id, source, exact, dependencies)? {
+                    Ownership::First(call) => {
+                        occurrences.open.remove(&call);
+                        call
                     }
+                    Ownership::Repeat(call) => call,
                 };
-                Some(ResultOccurrence {
-                    call,
-                    output: index,
-                    first: occurrences.open.remove(&call),
-                })
+                Some((call, index))
             }
             _ => None,
         })
@@ -276,27 +342,35 @@ pub(crate) fn orphaned_results(
     items: &[ResponseItemEnvelope],
     removed: impl Fn(usize) -> bool,
 ) -> impl Iterator<Item = usize> {
-    result_occurrences(items, stored_identity)
-        .filter(move |pair| removed(pair.call) && !removed(pair.output))
-        .map(|pair| pair.output)
+    result_occurrences(items, Dependencies::Stored).filter_map(move |(call, output)| {
+        // SAFETY: only the two removal observations are read, with no memory accesses.
+        unsafe {
+            asm!(
+                "test {call}, {call}",
+                "jz {skip}",
+                "test {output}, {output}",
+                "jnz {skip}",
+                "jmp {orphan}",
+                call = in(reg_byte) u8::from(removed(call)),
+                output = in(reg_byte) u8::from(removed(output)),
+                skip = label { return None },
+                orphan = label { return Some(output) },
+                options(nomem, nostack, noreturn),
+            )
+        }
+    })
 }
 
 fn first_result_pairs(items: &[ResponseItemEnvelope]) -> Vec<(usize, usize)> {
-    result_occurrences(items, classified_identity)
-        .filter(|pair| pair.first)
-        .map(|pair| (pair.call, pair.output))
-        .collect()
+    result_occurrences(items, Dependencies::FirstResult).collect()
 }
 
 pub(crate) fn remove_front_custom_call(items: &mut Vec<ResponseItemEnvelope>) {
-    let outputs: Vec<_> = result_occurrences(items, classified_identity)
-        .filter(|pair| pair.call == 0)
-        .map(|pair| pair.output)
-        .collect();
-    let mut outputs = outputs.into_iter().peekable();
+    let outputs: Vec<_> = orphaned_results(items, |index| index == 0).collect();
+    let mut removed = std::iter::once(0).chain(outputs).peekable();
     let mut index = 0;
     items.retain(|_| {
-        let keep = index != 0 && outputs.next_if_eq(&index).is_none();
+        let keep = removed.next_if_eq(&index).is_none();
         index += 1;
         keep
     });
@@ -306,10 +380,20 @@ pub(crate) fn remove_front_custom_call(items: &mut Vec<ResponseItemEnvelope>) {
 /// Expand the cut across every overlapping first-result interval in reverse end order.
 pub(crate) fn dependency_safe_cut(items: &[ResponseItemEnvelope], mut cut: usize) -> usize {
     for (start, end) in first_result_pairs(items).into_iter().rev() {
-        if end < cut {
-            break;
+        // SAFETY: unsigned comparisons use only indices; only cut can be overwritten.
+        unsafe {
+            asm!(
+                "cmp {end}, {cut}",
+                "jb 2f",
+                "cmp {start}, {cut}",
+                "cmovb {cut}, {start}",
+                "2:",
+                start = in(reg) start,
+                end = in(reg) end,
+                cut = inout(reg) cut,
+                options(nomem, nostack, pure),
+            );
         }
-        cut = cut.min(start);
     }
     cut
 }
@@ -641,6 +725,21 @@ mod tests {
         assert_eq!(dependency_safe_cut(&items, 4), 2);
         assert_eq!(dependency_safe_cut(&items, 3), 2);
         assert_eq!(dependency_safe_cut(&items, 2), 2);
+    }
+
+    #[test]
+    fn unknown_exec_source_cannot_consume_an_open_provider_call() {
+        let missing = exec("missing", "x");
+        let items = [
+            exec("present", "x"),
+            result("x", Some(&missing)),
+            result("x", None),
+        ];
+        assert_eq!(first_result_pairs(&items), [(0, 2)]);
+        assert_eq!(
+            orphaned_results(&items, |index| index == 0).collect::<Vec<_>>(),
+            [2]
+        );
     }
 
     #[test]

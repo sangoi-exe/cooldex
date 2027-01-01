@@ -11,6 +11,11 @@ use super::QueuedUserMessage;
 use super::user_message_preview_text;
 use super::user_messages::PickerInputRelease;
 
+// Merge-safety anchor: picker authorization and dequeue must select the same occurrence, including retries elected before an asynchronous interruption.
+mod delivery;
+
+pub(super) use delivery::Writable;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingInputPreview {
     pub(super) queued_messages: Vec<String>,
@@ -91,26 +96,8 @@ impl InputQueueState {
             || self.pending_steers.iter().any(|steer| steer.manual_hold)
     }
 
-    // Merge-safety anchor: picker authorization and dequeue must select the same occurrence, including retries elected before an asynchronous interruption.
-    pub(super) fn next_input(&self) -> Option<usize> {
-        self.queued_user_messages
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.eligible_for_submission())
-            .min_by_key(|(_, entry)| match entry.delivery {
-                MessageDelivery::Retry { .. } => 0,
-                _ if entry.rejected => 1,
-                _ => 2,
-            })
-            .map(|(index, _)| index)
-    }
-
     pub(super) fn reject(&mut self, steer: PendingSteer) {
-        let delivery = if steer.manual_hold {
-            MessageDelivery::Held(None)
-        } else {
-            MessageDelivery::Unsent
-        };
+        let delivery = steer.rejected_delivery();
         let index = self
             .queued_user_messages
             .iter()

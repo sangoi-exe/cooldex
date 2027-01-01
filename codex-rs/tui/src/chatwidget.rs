@@ -1317,23 +1317,11 @@ impl ChatWidget {
         let duplicate = client_id.is_some()
             && self.last_rendered_user_message_client_id.as_deref() == client_id;
         // Merge-safety anchor: exact acknowledgments can arrive out of order, including between Esc and interruption. Only a legacy receipt is restricted to the front.
-        let pending_index = match client_id {
-            Some(id) => self
-                .input_queue
-                .pending_steers
-                .iter()
-                .position(|pending| pending.client_id == id),
-            None => self
-                .input_queue
-                .pending_steers
-                .front()
-                .filter(|pending| {
-                    pending.compare_key == Self::pending_steer_compare_key_from_items(items)
-                })
-                .map(|_| 0),
-        };
+        let pending_index = self.input_queue.pending_match(client_id, |pending| {
+            pending.compare_key == Self::pending_steer_compare_key_from_items(items)
+        });
         if let Some(index) = pending_index
-            && let Some(pending) = self.input_queue.pending_steers.remove(index)
+            && let Some(pending) = self.input_queue.queue_recovery().take_pending(index)
         {
             // Merge-safety anchor: only the last matching live receipt can invalidate a painted send hint.
             if pending.eligible_for_retry()

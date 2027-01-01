@@ -841,11 +841,16 @@ async fn elected_retry_waits_for_post_esc_peer_across_live_and_grouped_receipts(
         OpenerFirst,
         InterruptFirst,
         SamePage,
+        WithdrawOpener,
     }
-    for evidence in [
-        Evidence::OpenerFirst,
-        Evidence::InterruptFirst,
-        Evidence::SamePage,
+    for (elected, evidence) in [
+        (true, Evidence::OpenerFirst),
+        (true, Evidence::InterruptFirst),
+        (true, Evidence::SamePage),
+        (true, Evidence::WithdrawOpener),
+        (false, Evidence::OpenerFirst),
+        (false, Evidence::InterruptFirst),
+        (false, Evidence::SamePage),
     ] {
         let (mut app, mut events, mut ops) = Box::pin(make_test_app_with_channels()).await;
         let id = ThreadId::new();
@@ -868,9 +873,17 @@ async fn elected_retry_waits_for_post_esc_peer_across_live_and_grouped_receipts(
         app.chat_widget.retire_archived_input();
         app.chat_widget
             .handle_server_notification(turn_started_notification(id, "A"), None);
-        let (_, selected) = submit(&mut app, "selected steer");
-        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        let selected = elected.then(|| {
+            let (_, items) = submit(&mut app, "selected steer");
+            app.chat_widget.handle_key_event(KeyCode::Esc.into());
+            items
+        });
         let (peer, peer_items) = submit(&mut app, "unelected peer");
+        if !elected {
+            app.chat_widget
+                .handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        }
+        let withdrawn = matches!(evidence, Evidence::WithdrawOpener);
         let receipt = |turn: &str, item: &str, client_id, content| {
             ServerNotification::ItemCompleted(ItemCompletedNotification::new(
                 id.to_string(),
@@ -887,6 +900,15 @@ async fn elected_retry_waits_for_post_esc_peer_across_live_and_grouped_receipts(
         let older = receipt("older", "opening", opener, opening);
         let terminal = turn_completed_notification(id, "A", TurnStatus::Interrupted);
         match evidence {
+            Evidence::WithdrawOpener => {
+                app.chat_widget
+                    .handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                assert_eq!(
+                    app.chat_widget.composer_text_with_pending(),
+                    "uncertain opener"
+                );
+                app.chat_widget.handle_server_notification(terminal, None);
+            }
             Evidence::SamePage => {
                 let mut parked = app.chat_widget.capture_thread_input_state().unwrap();
                 let page = [older, terminal]
@@ -912,17 +934,42 @@ async fn elected_retry_waits_for_post_esc_peer_across_live_and_grouped_receipts(
                 }
             }
         }
-        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+        let operations = std::iter::from_fn(|| ops.try_recv().ok()).collect::<Vec<_>>();
         assert!(
-            !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+            !operations
+                .iter()
+                .any(|op| matches!(op, Op::UserTurn { .. }))
         );
-        app.chat_widget
-            .handle_server_notification(receipt("A", "peer", peer, peer_items), None);
-        let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
-            unreachable!()
-        };
-        assert_eq!(items, selected);
-        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+        if let Some(selected) = selected {
+            let draft = if withdrawn { "uncertain opener" } else { "" };
+            assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
+            app.chat_widget
+                .handle_server_notification(receipt("A", "peer", peer, peer_items), None);
+            let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
+                unreachable!()
+            };
+            assert_eq!(items, selected);
+            assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
+        } else {
+            assert!(operations.iter().any(|op| matches!(op, Op::Interrupt)));
+            assert_eq!(
+                app.chat_widget.composer_text_with_pending(),
+                "unelected peer"
+            );
+            app.chat_widget
+                .handle_server_notification(turn_started_notification(id, "B"), None);
+            app.chat_widget
+                .apply_external_edit("independent work".into());
+            app.chat_widget.handle_key_event(KeyCode::Tab.into());
+            app.chat_widget.handle_server_notification(
+                turn_completed_notification(id, "B", TurnStatus::Completed),
+                None,
+            );
+            assert!(
+                matches!(next_user_turn_op(&mut ops), Op::UserTurn { items, .. }
+                if matches!(items.as_slice(), [UserInput::Text { text, .. }] if text == "independent work"))
+            );
+        }
         assert!(app.chat_widget.queued_user_message_texts().is_empty());
         assert!(
             !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))

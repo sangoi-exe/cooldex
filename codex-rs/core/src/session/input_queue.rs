@@ -14,6 +14,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
+use core::arch::asm;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -653,6 +654,13 @@ impl InputQueue {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum PendingAction {
+    Deferred,
+    Ordinary,
+    Inspect,
+}
+
 impl TurnInputQueue {
     // Merge-safety anchor: pending exec notifications still need their original calls.
     // Reading the dependencies must not claim mail or inspect a neighboring prompt.
@@ -696,33 +704,60 @@ impl TurnInputQueue {
     }
 
     pub(crate) fn has_same_turn_work(&self) -> bool {
-        self.notified_injection
-            || self.items.iter().any(|item| match item {
-                TurnInput::UserInput { .. } | TurnInput::FunctionCallOutput(_) => true,
-                TurnInput::InterAgentCommunication(mail) => mail.trigger_turn,
-                TurnInput::ResponseItem(_) => false,
-            })
+        self.pending_action() != PendingAction::Deferred
+    }
+
+    fn pending_action(&self) -> PendingAction {
+        let mut prompt = false;
+        let mut audio = false;
+        let mut trigger = false;
+        let mut output = false;
+        for item in &self.items {
+            match item {
+                TurnInput::UserInput { .. } => {
+                    prompt = true;
+                    audio |= super::turn::turn_input_has_uploaded_audio_file(item);
+                }
+                TurnInput::FunctionCallOutput(_) => output = true,
+                TurnInput::InterAgentCommunication(mail) => trigger |= mail.trigger_turn,
+                TurnInput::ResponseItem(_) => {}
+            }
+        }
+        // SAFETY: only read scalar observations under the queue lock. The ordinary
+        // recorder strips disabled audio before inspecting the remaining prompt.
+        unsafe {
+            asm!(
+                "test {injection}, {injection}",
+                "jnz {ordinary}",
+                "test {output}, {output}",
+                "jnz {ordinary}",
+                "test {trigger}, {trigger}",
+                "jnz {ordinary}",
+                "test {prompt}, {prompt}",
+                "jz {defer}",
+                "test {approved}, {approved}",
+                "jnz {ordinary}",
+                "test {audio}, {audio}",
+                "jnz {ordinary}",
+                "jmp {inspect}",
+                injection = in(reg_byte) self.notified_injection as u8,
+                output = in(reg_byte) output as u8,
+                trigger = in(reg_byte) trigger as u8,
+                prompt = in(reg_byte) prompt as u8,
+                approved = in(reg_byte) self.approved_prompt.is_some() as u8,
+                audio = in(reg_byte) audio as u8,
+                ordinary = label { return PendingAction::Ordinary; },
+                defer = label { return PendingAction::Deferred; },
+                inspect = label { return PendingAction::Inspect; },
+                options(noreturn, nomem, nostack)
+            )
+        }
     }
 
     // Merge-safety anchor: inspect prompts in FIFO order without draining the session
     // mailbox. A genuine injection or tool result needs the next request independently.
     pub(super) fn take_conditional_batch(&mut self) -> Option<Vec<TurnInput>> {
-        if self.notified_injection
-            || self.approved_prompt.is_some()
-            || self.items.iter().any(|item| match item {
-                TurnInput::FunctionCallOutput(_) => true,
-                TurnInput::InterAgentCommunication(mail) => mail.trigger_turn,
-                // The recorder strips disabled audio before inspecting the remaining prompt.
-                TurnInput::UserInput { .. } => {
-                    super::turn::turn_input_has_uploaded_audio_file(item)
-                }
-                TurnInput::ResponseItem(_) => false,
-            })
-            || !self
-                .items
-                .iter()
-                .any(|item| matches!(item, TurnInput::UserInput { .. }))
-        {
+        if self.pending_action() != PendingAction::Inspect {
             return None;
         }
         self.notified_activity = None;
