@@ -135,3 +135,50 @@ fn retry_accepts_a_targeted_latest_turn_and_its_completed_predecessor() {
     assert!(safety_retry_fork_point(&turns, "turn-2").is_ok());
     assert!(safety_retry_fork_point(&turns[1..], "turn-2").is_ok());
 }
+
+// Merge-safety anchor: a failed clear must not install the fork projection on the source.
+#[tokio::test]
+async fn retry_attachment_failure_keeps_the_live_source_picker_and_draft() {
+    let (mut app, _events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let source = ThreadId::new();
+    app.primary_thread_id = Some(source);
+    app.chat_widget
+        .handle_thread_session_quiet(crate::app::tests::test_thread_session(
+            source,
+            app.config.cwd.to_path_buf(),
+        ));
+    app.chat_widget.set_queue_autosend_suppressed(true);
+    assert!(app.chat_widget.queue_user_message_with_options(
+        "picker".into(),
+        crate::bottom_pane::QueuedInputAction::Plain,
+        Vec::new(),
+    ));
+    let origin = crate::chatwidget::PickerInputOrigin {
+        backend_id: crate::backend_id::BackendId::new(),
+        thread_id: source,
+        model: app.chat_widget.current_model().to_string(),
+        effort: app
+            .chat_widget
+            .effective_collaboration_mode()
+            .reasoning_effort(),
+    };
+    let mut input = app.chat_widget.capture_thread_input_state().unwrap();
+    input.hold_picker_input(origin.clone(), false);
+    app.chat_widget.restore_thread_input_state(
+        Some(input.clone()),
+        ThreadInputStateRestoreMode {
+            preserve_in_flight_turn: true,
+        },
+    );
+    assert!(app.chat_widget.picker_input_matches(&origin));
+    app.chat_widget.apply_external_edit("late edit".into());
+    let restored = app.retry_input_after_attachment(ThreadId::new(), Some(input), &HashSet::new());
+    app.fail_safety_buffered_branch(restored, "original".into(), "clear failed");
+
+    assert_eq!(app.chat_widget.queued_user_message_texts(), ["picker"]);
+    assert!(app.chat_widget.picker_input_matches(&origin));
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "original\nlate edit"
+    );
+}

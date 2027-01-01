@@ -231,14 +231,13 @@ impl App {
             }
         };
         let retry_thread_id = started.session.thread_id;
-        let input_state = input_state.map(ThreadInputState::for_fork);
         *approval_policy = started.session.approval_policy;
         *approvals_reviewer = Some(started.session.approvals_reviewer);
         *active_permission_profile = started.session.active_permission_profile.clone();
 
         self.detach_current_thread_for_navigation(app_server, Some(retry_thread_id))
             .await;
-        if let Err(err) = self
+        let attachment = self
             .replace_chat_widget_with_app_server_thread(
                 tui,
                 started,
@@ -246,8 +245,10 @@ impl App {
                 /*initial_user_message*/ None,
                 session_lifecycle::OutgoingInput::QuestionsAndPicker,
             )
-            .await
-        {
+            .await;
+        let input_state =
+            self.retry_input_after_attachment(retry_thread_id, input_state, &confirmed);
+        if let Err(err) = attachment {
             self.fail_safety_buffered_branch(input_state, prompt, err);
             return;
         }
@@ -273,6 +274,32 @@ impl App {
         }
         self.chat_widget
             .commit_safety_buffered_retry_submission(retry_display, &retry_client_id);
+    }
+
+    // Merge-safety anchor: a clear error leaves the settled source live. Replay can
+    // fail after replacement. Only the installed fork may drop source-owned input.
+    fn retry_input_after_attachment(
+        &mut self,
+        retry_thread_id: ThreadId,
+        captured: Option<ThreadInputState>,
+        confirmed: &HashSet<&str>,
+    ) -> Option<ThreadInputState> {
+        // SAFETY: read only the primary identity match. Rust owns both snapshots.
+        unsafe {
+            core::arch::asm!(
+                "test {attached}, {attached}",
+                "jnz {fork}",
+                "jmp {source}",
+                attached = in(reg_byte) u8::from(self.primary_thread_id == Some(retry_thread_id)),
+                fork = label { return captured.map(ThreadInputState::for_fork); },
+                source = label {
+                    let mut live = self.chat_widget.capture_thread_input_state()?;
+                    live.settle_input_terminals(&HashMap::new(), confirmed);
+                    return Some(live);
+                },
+                options(noreturn, nomem, nostack)
+            )
+        }
     }
 
     fn fail_safety_buffered_branch(

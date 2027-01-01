@@ -1640,16 +1640,24 @@ computer_use = false
             .await?;
         assert_eq!(app.active_thread_id, Some(source_thread_id));
         drain_active_thread_events(&mut app);
-        let mut releases = 0;
+        // The safety retry interrupted the source. Its picker text returns for editing,
+        // not automatic release. Submit exactly what survived, without retyping it.
         while let Ok(event) = app_event_rx.try_recv() {
-            if let AppEvent::ReleasePickerInput { origin, .. } = &event {
-                assert_eq!(origin.thread_id, source_thread_id);
-                assert_eq!(origin.backend_id, app_server.backend_id());
-                releases += 1;
-                Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
-            }
+            assert!(!matches!(
+                event,
+                AppEvent::CodexOp(AppCommand::UserTurn { .. })
+                    | AppEvent::SubmitThreadOp {
+                        op: AppCommand::UserTurn { .. },
+                        ..
+                    }
+            ));
+            Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
         }
-        assert!(releases > 0);
+        assert_eq!(app.chat_widget.composer_text_with_pending(), PICKER_PROMPT);
+        assert!(app.chat_widget.queued_user_message_texts().is_empty());
+        assert_eq!(server.requests().await.len(), follow_up_index + 1);
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
         wait_for_turn_completed(&mut app, &mut app_server, source_thread_id).await;
         let returned = app_server
             .thread_read(source_thread_id, /*include_turns*/ true)
