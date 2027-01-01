@@ -1636,6 +1636,16 @@ computer_use = false
     if scenario == SafetyRetryScenario::PickerHeld {
         assert_eq!(user_message_count(&source, PICKER_PROMPT), 0);
         assert_eq!(user_message_count(&retry, PICKER_PROMPT), 0);
+        // Goal inheritance is verified above. On resume, the still-active source
+        // goal would race Enter for the response reserved for the picker prompt.
+        app_server
+            .thread_goal_set(
+                source_thread_id,
+                /*objective*/ None,
+                Some(codex_app_server_protocol::ThreadGoalStatus::Paused),
+                /*token_budget*/ None,
+            )
+            .await?;
         app.select_agents_overview_thread(&mut tui, &mut app_server, source_thread_id)
             .await?;
         assert_eq!(app.active_thread_id, Some(source_thread_id));
@@ -1662,6 +1672,10 @@ computer_use = false
         let returned = app_server
             .thread_read(source_thread_id, /*include_turns*/ true)
             .await?;
+        assert_eq!(
+            returned.turns.last().map(|turn| &turn.status),
+            Some(&TurnStatus::Completed)
+        );
         assert_eq!(user_message_count(&returned, PICKER_PROMPT), 1);
         assert_eq!(user_message_count(&returned, INDEPENDENT_PROMPT), 0);
     }
