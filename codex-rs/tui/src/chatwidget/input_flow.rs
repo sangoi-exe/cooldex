@@ -336,6 +336,7 @@ impl ChatWidget {
         &mut self,
         mut ready: Option<&mut ReadyPickerInput>,
     ) -> bool {
+        // Merge-safety anchor: restore canceled edits before a writable dequeue can release surviving retries.
         if !self.restore_interrupted_input_if_ready() {
             return false;
         }

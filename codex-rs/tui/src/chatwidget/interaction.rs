@@ -320,6 +320,7 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
+        // Merge-safety anchor: elect exact pending IDs at the shortcut, not later at the interrupt notification.
         if self.input_queue.elect_on_interrupt(
             self.chat_keymap.interrupt_turn.is_pressed(key_event),
             self.bottom_pane.is_task_running(),

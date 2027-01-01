@@ -76,6 +76,17 @@ impl PostCompactRecoveryRuntimeState {
         })
     }
 
+    pub(crate) fn prompt_identity(
+        &self,
+    ) -> Result<Option<&PostCompactRecoveryIdentity>, PostCompactRecoveryFailureClass> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Blocked(failure) => Err(*failure),
+            Self::Pending(pending) => Ok(Some(&pending.identity)),
+            Self::ReminderOnly { identity, .. } => Ok(Some(identity)),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_identity(&self) -> Option<&PostCompactRecoveryIdentity> {
         match self {

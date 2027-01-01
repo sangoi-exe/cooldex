@@ -218,6 +218,31 @@ pub(crate) enum ToolDispatch {
     AbortForMailbox,
 }
 
+impl ToolDispatch {
+    // Merge-safety anchor: invalid search arguments require model feedback even when valid calls are being aborted for mail.
+    fn needs_feedback(self, call: bool, invalid_search: bool) -> bool {
+        // SAFETY: only scalar observations are read; both exits return a boolean.
+        unsafe {
+            asm!(
+                "test {invalid}, {invalid}",
+                "jnz {yes}",
+                "test {call}, {call}",
+                "jz {no}",
+                "cmp {dispatch}, {abort}",
+                "je {no}",
+                "jmp {yes}",
+                invalid = in(reg_byte) invalid_search as u8,
+                call = in(reg_byte) call as u8,
+                dispatch = in(reg_byte) self as u8,
+                abort = const Self::AbortForMailbox as u8,
+                yes = label { return true; },
+                no = label { return false; },
+                options(noreturn, nomem, nostack)
+            )
+        }
+    }
+}
+
 pub(crate) struct HandleOutputCtx {
     pub sess: Arc<Session>,
     pub step_context: Arc<StepContext>,
@@ -345,8 +370,14 @@ pub(crate) async fn handle_output_item_done(
     item: ResponseItem,
     previously_active_item: Option<TurnItem>,
 ) -> OutputItemResult {
-    let mut output = OutputItemResult::default();
-    match ctx.step_context.tool_router.build_tool_call(item.clone()) {
+    let tool = ctx.step_context.tool_router.build_tool_call(item.clone());
+    let mut output = OutputItemResult {
+        needs_follow_up: ctx
+            .tool_dispatch
+            .needs_feedback(matches!(&tool, Ok(Some(_))), tool.is_err()),
+        ..Default::default()
+    };
+    match tool {
         // The model emitted a tool call; log it, persist the item immediately, and queue the tool execution.
         Ok(Some(call)) => {
             call_trace::received(
@@ -366,7 +397,6 @@ pub(crate) async fn handle_output_item_done(
                         &ctx.step_context.turn.sub_id,
                     )
                     .await;
-                output.needs_follow_up = true;
             }
 
             tracing::info!(
@@ -480,7 +510,6 @@ pub(crate) async fn handle_output_item_done(
                 ),
                 human_answer: false,
             }))));
-            output.needs_follow_up = true;
         }
     }
 

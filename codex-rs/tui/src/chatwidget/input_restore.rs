@@ -300,11 +300,7 @@ impl ChatWidget {
     }
 
     pub(super) fn pop_latest_queued_composer_state(&mut self) -> Option<ThreadComposerState> {
-        let queue = &self.input_queue.queued_user_messages;
-        let index = queue
-            .iter()
-            .rposition(|message| !message.active_rejection())
-            .or_else(|| queue.len().checked_sub(1))?;
+        let index = self.input_queue.withdrawal_index()?;
         let message = self.input_queue.queue_recovery().remove_for_edit(index)?;
         Some(Self::composer_state_from_user_message(
             user_message_for_restore(message.user_message, &message.history_record),
@@ -396,7 +392,12 @@ impl ChatWidget {
         if matches!(writable, Writable::Wait) {
             return false;
         }
-        if let Some(combined) = self.drain_pending_messages_for_restore() {
+        let cut_blocked = self
+            .input_queue
+            .queued_user_messages
+            .iter()
+            .any(|entry| entry.blocks_cut_restore(&writable));
+        if let Some(combined) = self.drain_pending_messages_for_restore(cut_blocked) {
             self.restore_composer_state(combined);
             self.refresh_pending_input_preview();
         }
@@ -404,12 +405,15 @@ impl ChatWidget {
     }
 
     /// Merge only the interrupted entries with the current draft, rebasing attachment indices, element ranges and pending paste placeholders.
-    fn drain_pending_messages_for_restore(&mut self) -> Option<ThreadComposerState> {
+    fn drain_pending_messages_for_restore(
+        &mut self,
+        cut_blocked: bool,
+    ) -> Option<ThreadComposerState> {
         if !self
             .input_queue
             .queued_user_messages
             .iter()
-            .any(|entry| entry.restore_order().is_some())
+            .any(|entry| entry.restore_order(cut_blocked).is_some())
         {
             return None;
         }
@@ -434,7 +438,7 @@ impl ChatWidget {
         for order in 0..=1 {
             for _ in 0..queue.len() {
                 let message = queue.pop_front().expect("original queue entry");
-                if message.restore_order() != Some(order) {
+                if message.restore_order(cut_blocked) != Some(order) {
                     queue.push_back(message);
                     continue;
                 }

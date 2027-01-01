@@ -17,10 +17,22 @@ use crate::chatwidget::PickerInputOrigin;
 const MAX_VISITS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Destination {
+pub(super) struct Destination {
     backend: BackendId,
     root: ThreadId,
     focused: ThreadId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DashboardOrigin {
+    Blank(BackendId),
+    Conversation(Destination),
+}
+
+impl DashboardOrigin {
+    fn new(backend: BackendId, source: Option<Destination>) -> Self {
+        source.map_or(Self::Blank(backend), Self::Conversation)
+    }
 }
 
 struct Visit {
@@ -47,7 +59,6 @@ pub(super) struct Navigation {
     detached: bool,
     pub(super) pending: Option<Direction>,
     switch: Option<Box<ForegroundSwitch>>,
-    checkout: Option<Box<PendingWorktree>>,
     notice: Option<String>,
     initial_release: Option<PickerInputOrigin>,
     queued_release: Option<PickerInputOrigin>,
@@ -176,7 +187,7 @@ impl Navigation {
     }
 
     pub(super) fn switch_pending(&self) -> bool {
-        self.pending.is_some() || self.switch.is_some() || self.checkout.is_some()
+        self.pending.is_some() || self.switch.is_some()
     }
 
     pub(super) fn reopening_root(&self, id: ThreadId) -> bool {
@@ -197,6 +208,10 @@ impl App {
             root: self.primary_thread_id?,
             focused: self.current_displayed_thread_id()?,
         })
+    }
+
+    pub(super) fn dashboard_origin(&self, backend: BackendId) -> DashboardOrigin {
+        DashboardOrigin::new(backend, self.displayed_conversation(backend))
     }
 
     pub(super) fn record_conversation(&mut self, backend: BackendId) {
@@ -250,9 +265,17 @@ impl App {
             event => event,
         };
         let source = self.displayed_conversation(backend);
-        let action = arbitration::classify(&event, self.reconnect.offline, source.is_some());
+        // Merge-safety anchor: dashboard checkouts must compete for the same departure as inline side messages.
+        let action = arbitration::classify(&event, self.reconnect.offline, backend, source);
         if action == Action::None {
             return Some(event);
+        }
+        if action == Action::DeclineDashboard {
+            let AppEvent::AgentsOverviewWorktreeCreated(Ok(pending)) = event else {
+                unreachable!("stale dashboard checkout")
+            };
+            self.decline_dashboard_checkout(pending);
+            return None;
         }
         let Some(source) = source else {
             unreachable!("foreground action has a displayed source")
@@ -268,12 +291,6 @@ impl App {
                     PickerInputKind::Initial => self.navigation.initial_release = Some(origin),
                     PickerInputKind::Queued => self.navigation.queued_release = Some(origin),
                 }
-            }
-            Admission::ParkCheckout => {
-                let AppEvent::AgentsOverviewWorktreeCreated(Ok(checkout)) = event else {
-                    unreachable!("dashboard checkout")
-                };
-                self.navigation.checkout = Some(Box::new(checkout));
             }
             Admission::Park => {
                 if action == Action::Fork {
@@ -329,6 +346,9 @@ impl App {
                 self.restore_side_user_message(user_message);
             }
             AppEvent::ManagedWorktreeCreated(created) => self.decline_managed_worktree(*created),
+            AppEvent::AgentsOverviewWorktreeCreated(Ok(pending)) => {
+                self.decline_dashboard_checkout(pending);
+            }
             _ => {}
         }
     }
@@ -352,12 +372,6 @@ impl App {
                         unreachable!("stale switch")
                     };
                     self.cancel_foreground_switch(*pending);
-                }
-                Ready::Checkout => {
-                    let Some(checkout) = self.navigation.checkout.take() else {
-                        unreachable!("dashboard checkout")
-                    };
-                    return Some(AppEvent::AgentsOverviewWorktreeCreated(Ok(*checkout)));
                 }
                 Ready::Reissue => {
                     self.reissue_picker_releases();

@@ -266,11 +266,24 @@ fn filter_forked_replacements(
                 .get(start)
                 .map(|entry| entry.id().cloned().ok_or_else(malformed))
                 .transpose()?;
-            marker.after_replacement = marker.first_live_item_id.is_none()
-                && matches!(terminal_kind, ToolItemKind::Output)
-                && !history
-                    .iter()
-                    .any(|entry| crate::session::is_checkpoint(&entry.item));
+            let has_checkpoint = history
+                .iter()
+                .any(|entry| crate::session::is_checkpoint(&entry.item));
+            // Merge-safety anchor: only an exposed historical output without a checkpoint needs placement after the replacement.
+            // SAFETY: the three inputs are normalized bytes; the result is zero or one and no history storage crosses the branch.
+            let after: u8;
+            unsafe {
+                core::arch::asm!(
+                    "or {blocked}, {checkpoint}",
+                    "xor {blocked}, 1",
+                    "and {blocked}, {output}",
+                    blocked = inout(reg_byte) u8::from(marker.first_live_item_id.is_some()) => after,
+                    checkpoint = in(reg_byte) u8::from(has_checkpoint),
+                    output = in(reg_byte) u8::from(matches!(terminal_kind, ToolItemKind::Output)),
+                    options(pure, nomem, nostack),
+                );
+            }
+            marker.after_replacement = after != 0;
         }
         let identity = identity_from_compaction(record).map_err(invalid_fork_recovery)?;
         projected_boundary = Some(identity.boundary_item_id);
@@ -642,8 +655,9 @@ pub(super) async fn prepare_forked_history(
     if !preserve_context_baselines {
         drop_unowned_recovery_applications(&mut forked_rollout_items);
     }
-    if let Some(debt) = projection.legacy_debt {
-        debt.validate(&forked_rollout_items)
+    if let Some(expectation) = projection.legacy_expectation {
+        expectation
+            .validate(&forked_rollout_items)
             .map_err(invalid_fork_recovery)?;
     }
     Ok(PreparedForkedHistory {

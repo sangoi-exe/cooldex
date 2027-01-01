@@ -279,6 +279,7 @@ async fn picker_release_stays_with_origin(selection: PickerSelection) -> Result<
             app.pending_managed_worktree_creation = true;
             // Exercise completion admission but cancel before claiming any real checkout.
             AppEvent::AgentsOverviewWorktreeCreated(Ok(crate::app::PendingWorktree {
+                origin: app.dashboard_origin(server.backend_id()),
                 manager: codex_worktree::WorktreeManager::new(
                     codex_worktree::WorktreeSettings::for_cli(
                         &app.config.codex_home,

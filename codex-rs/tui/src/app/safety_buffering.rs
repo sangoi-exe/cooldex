@@ -78,7 +78,7 @@ impl App {
         }
 
         let retry_config = self.chat_widget.config_ref().clone();
-        let input_state = self.chat_widget.capture_thread_input_state();
+        let mut input_state = self.chat_widget.capture_thread_input_state();
         let AppCommand::UserTurn {
             items,
             client_user_message_id,
@@ -176,30 +176,38 @@ impl App {
                 return;
             }
         };
-        if let Err(err) = safety_retry_fork_point(&thread.turns, &turn_id) {
-            self.fail_safety_buffered_branch(input_state, prompt, err);
-            return;
+        let source = match safety_retry_fork_point(&thread.turns, &turn_id) {
+            Ok(source) => source,
+            Err(err) => {
+                self.fail_safety_buffered_branch(input_state, prompt, err);
+                return;
+            }
+        };
+        // Merge-safety anchor: the bounded source page can contain commits whose notifications
+        // have not reached the captured widget. Fold the same IDs whose text enters the retry.
+        let mut confirmed = HashSet::new();
+        for (client_id, content) in source
+            .item_payloads()
+            .filter_map(|item| match item {
+                ThreadItemPayload::UserMessage {
+                    client_id, content, ..
+                } => Some((client_id.as_deref(), content)),
+                _ => None,
+            })
+            .skip(/*original prompt*/ 1)
+        {
+            if let Some(id) = client_id {
+                confirmed.insert(id);
+            }
+            items.push(UserInput::Text {
+                text: "\n".to_string(),
+                text_elements: Vec::new(),
+            });
+            items.extend_from_slice(content);
         }
-        items.extend(
-            thread
-                .turns
-                .iter()
-                .find(|turn| turn.id == turn_id)
-                .into_iter()
-                .flat_map(Turn::item_payloads)
-                .filter_map(|item| match item {
-                    ThreadItemPayload::UserMessage { content, .. } => Some(content),
-                    _ => None,
-                })
-                .skip(/*n*/ 1)
-                .flat_map(|content| {
-                    std::iter::once(UserInput::Text {
-                        text: "\n".to_string(),
-                        text_elements: Vec::new(),
-                    })
-                    .chain(content.iter().cloned())
-                }),
-        );
+        if let Some(input) = &mut input_state {
+            input.settle_input_terminals(&HashMap::new(), &confirmed);
+        }
         let retry_display = ChatWidget::user_message_display_from_inputs(items);
 
         self.config = retry_config.clone();
@@ -286,7 +294,7 @@ impl App {
     }
 }
 
-fn safety_retry_fork_point(turns: &[Turn], turn_id: &str) -> Result<()> {
+fn safety_retry_fork_point<'a>(turns: &'a [Turn], turn_id: &str) -> Result<&'a Turn> {
     let Some(turn_index) = turns.iter().position(|turn| turn.id == turn_id) else {
         return Err(color_eyre::eyre::eyre!(
             "interrupted turn {turn_id} is missing from the source thread"
@@ -303,17 +311,16 @@ fn safety_retry_fork_point(turns: &[Turn], turn_id: &str) -> Result<()> {
         ));
     }
 
-    let Some(previous_turn) = turns[..turn_index].last() else {
-        return Ok(());
-    };
-    if previous_turn.status == TurnStatus::InProgress {
+    if let Some(previous_turn) = turns[..turn_index].last()
+        && previous_turn.status == TurnStatus::InProgress
+    {
         return Err(color_eyre::eyre::eyre!(
             "previous turn {} is still in progress",
             previous_turn.id
         ));
     }
 
-    Ok(())
+    Ok(&turns[turn_index])
 }
 
 #[cfg(test)]

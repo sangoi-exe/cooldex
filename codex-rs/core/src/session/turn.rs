@@ -752,6 +752,7 @@ pub(crate) async fn run_turn(
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
+                            // Merge-safety anchor: mail-only continuation drains immediately after compaction. Independent work can run first only without preemption or pending human input.
                             can_drain_pending_input = if continuation.check_human_after_compaction(
                                 step_context
                                     .preempt

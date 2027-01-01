@@ -184,36 +184,31 @@ impl Session {
     }
 }
 
-/// Inserts one already-materialized packet at the canonical recovery boundary without touching
-/// session state. Callers own packet construction, caching, and failure-state transitions.
-pub(super) fn insert_post_compact_recovery_packet(
-    input: &mut Vec<ResponseItem>,
+pub(super) struct RecoveryLandmarks {
+    boundary_index: usize,
+    live_start: Option<usize>,
+    ends_in_output: bool,
+}
+
+// Merge-safety anchor: fork validation and prompt insertion require the same unique terminal and live start in the rebuilt history.
+pub(super) fn recovery_landmarks<'a>(
+    input: impl Clone + Iterator<Item = &'a ResponseItem>,
     identity: &PostCompactRecoveryIdentity,
-    projection: RecoveryProjection,
-) -> Result<(), PostCompactRecoveryFailureClass> {
-    let mut boundary_index = None;
-    for (index, item) in input.iter().enumerate() {
+) -> Result<RecoveryLandmarks, PostCompactRecoveryFailureClass> {
+    let mut boundary = None;
+    for (index, item) in input.clone().enumerate() {
         if item
             .id()
             .is_some_and(|item_id| item_id.as_str() == identity.boundary_item_id.as_str())
-            && boundary_index.replace(index).is_some()
+            && boundary.replace((index, item)).is_some()
         {
             return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
         }
     }
-    let Some(boundary_index) = boundary_index else {
+    let Some((boundary_index, terminal)) = boundary else {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     };
-    let (boundary, reminder) = match projection {
-        RecoveryProjection::Pending(packet) => {
-            let reminder = packet.handoff().cloned();
-            (Some(packet), reminder)
-        }
-        RecoveryProjection::Reminder(note) => (None, Some(note)),
-    };
-    // Merge-safety anchor: the proof binds the final installed item. A typed checkpoint fixes placement even without a note or when later notifications reference an earlier call.
-    let installed = &input[..=boundary_index];
-    let ends_in_output = match classify_tool_item(&installed[boundary_index]) {
+    let ends_in_output = match classify_tool_item(terminal) {
         ToolItemKind::UnsupportedOutput => {
             return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
         }
@@ -228,9 +223,37 @@ pub(super) fn insert_post_compact_recovery_packet(
     let live_start = identity
         .live_start_item_id
         .as_ref()
-        .map(|id| crate::compact::undispatched_input_index(installed.iter(), id))
+        .map(|id| crate::compact::undispatched_input_index(input.take(boundary_index + 1), id))
         .transpose()
         .map_err(|_| PostCompactRecoveryFailureClass::BoundaryMismatch)?;
+    Ok(RecoveryLandmarks {
+        boundary_index,
+        live_start,
+        ends_in_output,
+    })
+}
+
+/// Inserts one already-materialized packet at the canonical recovery boundary without touching
+/// session state. Callers own packet construction, caching, and failure-state transitions.
+pub(super) fn insert_post_compact_recovery_packet(
+    input: &mut Vec<ResponseItem>,
+    identity: &PostCompactRecoveryIdentity,
+    projection: RecoveryProjection,
+) -> Result<(), PostCompactRecoveryFailureClass> {
+    let RecoveryLandmarks {
+        boundary_index,
+        live_start,
+        ends_in_output,
+    } = recovery_landmarks(input.iter(), identity)?;
+    let (boundary, reminder) = match projection {
+        RecoveryProjection::Pending(packet) => {
+            let reminder = packet.handoff().cloned();
+            (Some(packet), reminder)
+        }
+        RecoveryProjection::Reminder(note) => (None, Some(note)),
+    };
+    // Merge-safety anchor: the proof binds the final installed item. A typed checkpoint fixes placement even without a note or when later notifications reference an earlier call.
+    let installed = &input[..=boundary_index];
     let historical = &installed[..live_start.unwrap_or(installed.len())];
     let mut insertion_index = if identity.after_replacement {
         installed.len()

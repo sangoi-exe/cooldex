@@ -127,10 +127,20 @@ fn call_id(item: &ResponseItem) -> Option<&str> {
 
 #[derive(Clone, Copy)]
 enum Frame {
+    Other,
     Added,
     Call,
     Arguments,
     Done,
+}
+
+impl Frame {
+    fn for_item(self, item: &ResponseItem) -> Self {
+        match item {
+            ResponseItem::Other => Self::Other,
+            _ => self,
+        }
+    }
 }
 
 enum Admission {
@@ -157,6 +167,9 @@ impl StartedItems {
         // SAFETY: read-only scalar inputs. All paths leave through declared labels.
         unsafe {
             asm!(
+                // The parser fallback has no matchable identity or local effect, even on a stopped mapper.
+                "cmp {frame}, {other}",
+                "je {ignore}",
                 "cmp {frame}, {arguments_frame}",
                 "jne 2f",
                 "test {arguments}, {arguments}",
@@ -198,6 +211,7 @@ impl StartedItems {
                 "jnz {remember}",
                 "jmp {announce}",
                 frame = in(reg_byte) frame as u8,
+                other = const Frame::Other as u8,
                 call = const Frame::Call as u8,
                 arguments_frame = const Frame::Arguments as u8,
                 done = const Frame::Done as u8,
@@ -235,8 +249,8 @@ impl StartedItems {
             ResponseEvent::OutputItemAdded(item) => {
                 let _ = self.record_added(item, /*stopped*/ true);
             }
-            ResponseEvent::OutputItemDone(_) => {
-                let action = self.admission(Frame::Done, None, true, None, "");
+            ResponseEvent::OutputItemDone(item) => {
+                let action = self.admission(Frame::Done.for_item(item), None, true, None, "");
                 self.discarded_suffix |= matches!(action, Admission::Discard);
             }
             ResponseEvent::ToolCallInputDelta {
@@ -278,7 +292,7 @@ impl StartedItems {
                 Some((name, call_id)),
                 arguments,
             ),
-            _ => self.admission(Frame::Added, existing, stopped, None, ""),
+            _ => self.admission(Frame::Added.for_item(item), existing, stopped, None, ""),
         };
         let admitted = match action {
             Admission::Ignore => return None,
@@ -318,9 +332,10 @@ impl StartedItems {
 
     pub(super) fn done(&mut self, item: &mut ResponseItem) -> Option<CompletedItem> {
         let index = self.matching_index(item);
-        let action = self.admission(Frame::Done, index, false, None, "");
+        let action = self.admission(Frame::Done.for_item(item), index, false, None, "");
         let started = index.map(|index| self.remove(index));
         match action {
+            Admission::Ignore => None,
             Admission::Resume => {
                 let started = started.expect("resuming an admitted item");
                 started.restore_id(item);

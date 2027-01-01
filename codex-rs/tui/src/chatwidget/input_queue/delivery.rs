@@ -9,6 +9,30 @@ use crate::chatwidget::UserMessageSource;
 use crate::chatwidget::user_messages::Kind;
 
 impl InputQueueState {
+    pub(in crate::chatwidget) fn withdrawal_index(&self) -> Option<usize> {
+        let mut fallback = None;
+        for (index, entry) in self.queued_user_messages.iter().enumerate().rev() {
+            // SAFETY: only scalar observations are tested. Save the tail once in case
+            // every occurrence is a rejection; otherwise take the newest ordinary edit.
+            unsafe {
+                asm!(
+                    "test {rejected}, {rejected}",
+                    "jz {select}",
+                    "test {saved}, {saved}",
+                    "jnz {skip}",
+                    "jmp {save}",
+                    rejected = in(reg_byte) u8::from(entry.active_rejection()),
+                    saved = in(reg_byte) u8::from(fallback.is_some()),
+                    select = label { return Some(index); },
+                    save = label { fallback = Some(index); },
+                    skip = label {},
+                    options(noreturn, nomem, nostack)
+                )
+            }
+        }
+        fallback
+    }
+
     pub(in crate::chatwidget) fn next_input(&self) -> Option<usize> {
         let mut best = None;
         let mut priority = 0u8;
@@ -169,18 +193,51 @@ pub(in crate::chatwidget) enum Writable {
 }
 
 impl QueuedUserMessage {
-    pub(in crate::chatwidget) fn restore_order(&self) -> Option<u8> {
+    pub(in crate::chatwidget) fn blocks_cut_restore(&self, writable: &Writable) -> bool {
+        // SAFETY: only reads scalar facts. Before the first writable dequeue a later
+        // controller can extend cancellation, or a receipt can still remove a canceled steer.
+        unsafe {
+            asm!(
+                "test {submit}, {submit}",
+                "jnz {no}",
+                "test {controller}, {controller}",
+                "jnz {yes}",
+                "cmp {kind}, {canceled}",
+                "jne {no}",
+                "test {receipt}, {receipt}",
+                "jnz {yes}",
+                "jmp {no}",
+                submit = in(reg_byte) u8::from(matches!(writable, Writable::Submit)),
+                controller = in(reg_byte) u8::from(self.delivery.unreleased_cut().is_some()),
+                kind = in(reg_byte) self.delivery.kind() as u8,
+                canceled = const Kind::CanceledCut as u8,
+                receipt = in(reg_byte) u8::from(self.delivery.receipt_id().is_some()),
+                yes = label { return true; },
+                no = label { return false; },
+                options(noreturn, nomem, nostack)
+            )
+        }
+    }
+
+    pub(in crate::chatwidget) fn restore_order(&self, cut_blocked: bool) -> Option<u8> {
         // SAFETY: read-only scalar branches. Only interrupted edits enter the
         // composer; rejected and ordinary occurrences form two stable FIFO runs.
         unsafe {
             asm!(
                 "cmp {kind}, {interrupted}",
+                "je 2f",
+                "cmp {kind}, {canceled}",
                 "jne {skip}",
+                "test {blocked}, {blocked}",
+                "jnz {skip}",
+                "2:",
                 "test {rejected}, {rejected}",
                 "jnz {first}",
                 "jmp {second}",
                 kind = in(reg_byte) self.delivery.kind() as u8,
                 interrupted = const Kind::Interrupted as u8,
+                canceled = const Kind::CanceledCut as u8,
+                blocked = in(reg_byte) u8::from(cut_blocked),
                 rejected = in(reg_byte) u8::from(self.rejected),
                 skip = label { return None; },
                 first = label { return Some(0); },

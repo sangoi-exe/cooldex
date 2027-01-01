@@ -1222,6 +1222,9 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
             let receiver = (!receiver_closed).then_some(rx);
             AppEventSender::new(tx).send(AppEvent::AgentsOverviewWorktreeCreated(Ok(
                 PendingWorktree {
+                    origin: crate::app::view_navigation::DashboardOrigin::Blank(
+                        crate::backend_id::BackendId::new(),
+                    ),
                     manager: manager.clone(),
                     checkout: Some(unclaimed),
                 },

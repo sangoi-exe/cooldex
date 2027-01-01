@@ -23,6 +23,7 @@ enum Change {
     ForgetAndHold,
     Request,
     Interrupt,
+    Cancel,
     Defer,
     Release,
     Unsend,
@@ -37,6 +38,22 @@ pub(in crate::chatwidget) enum Kind {
     Retry,
     Unconfirmed,
     Interrupted,
+    CanceledCut,
+}
+
+pub(super) fn transfer_to_fork(picker_held: bool) -> bool {
+    // SAFETY: the read-only flag identifies input owned by the source picker.
+    unsafe {
+        asm!(
+            "test {held}, {held}",
+            "jnz {source}",
+            "jmp {transfer}",
+            held = in(reg_byte) u8::from(picker_held),
+            source = label { return false; },
+            transfer = label { return true; },
+            options(noreturn, nomem, nostack)
+        )
+    }
 }
 
 impl MessageDelivery {
@@ -49,10 +66,11 @@ impl MessageDelivery {
             Self::Retry { .. } => Kind::Retry,
             Self::Unconfirmed(_) => Kind::Unconfirmed,
             Self::Interrupted(_) => Kind::Interrupted,
+            Self::CanceledCut(_) => Kind::CanceledCut,
         }
     }
 
-    fn unreleased_cut(&self) -> Option<usize> {
+    pub(in crate::chatwidget) fn unreleased_cut(&self) -> Option<usize> {
         let released = matches!(self, Self::Retry { released: true, .. });
         // SAFETY: only reads scalar inputs. Neither a covered edit nor a retry
         // surviving first release controls the cut.
@@ -133,7 +151,7 @@ impl QueuedUserMessage {
                 "cmp {event}, {interrupt}",
                 "je {editing}",
                 "cmp {event}, {cancel}",
-                "je {editing}",
+                "je {canceled}",
                 "jmp {held}",
                 event = in(reg_byte) event as u8,
                 kind = in(reg_byte) self.delivery.kind() as u8,
@@ -160,6 +178,7 @@ impl QueuedUserMessage {
                 held = label { return Change::Hold; },
                 requested_change = label { return Change::Request; },
                 editing = label { return Change::Interrupt; },
+                canceled = label { return Change::Cancel; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -333,6 +352,7 @@ impl QueueRecovery<'_> {
                 Change::Hold => MessageDelivery::Held(id()),
                 Change::ForgetAndHold => MessageDelivery::Held(None),
                 Change::Interrupt => MessageDelivery::Interrupted(id()),
+                Change::Cancel => MessageDelivery::CanceledCut(id()),
                 Change::Request => MessageDelivery::InterruptRequested(id()),
                 Change::Defer => MessageDelivery::Deferred(cut),
                 Change::Unsend => MessageDelivery::Unsent,
@@ -533,17 +553,35 @@ impl QueueRecovery<'_> {
         Some(message)
     }
 
-    fn cancel_unreleased(&mut self, mut cancellations: HashSet<usize>) {
+    fn cancel_unreleased(&mut self, cancellations: HashSet<usize>) {
         if cancellations.is_empty() {
             return;
         }
-        for entry in self.queue.iter() {
-            if let Some(batch) = entry.delivery.unreleased_cut() {
-                cancellations.remove(&batch);
+        let survivors: HashSet<_> = self
+            .queue
+            .iter()
+            .filter_map(|entry| entry.delivery.unreleased_cut())
+            .collect();
+        let mut boundary = 0usize;
+        for batch in cancellations {
+            // SAFETY: only the register holding the highest lost cut changes. A remaining
+            // controller protects its own batch, but not against cancellation of a later cut.
+            unsafe {
+                asm!(
+                    "test {survives}, {survives}",
+                    "jnz 2f",
+                    "cmp {batch}, {boundary}",
+                    "cmova {boundary}, {batch}",
+                    "2:",
+                    survives = in(reg_byte) u8::from(survivors.contains(&batch)),
+                    batch = in(reg) batch,
+                    boundary = inout(reg) boundary,
+                    options(nomem, nostack)
+                )
             }
         }
-        if let Some(batch) = cancellations.into_iter().max() {
-            self.mark(Event::Cancel, batch);
+        if boundary != 0 {
+            self.mark(Event::Cancel, boundary);
         }
     }
 }

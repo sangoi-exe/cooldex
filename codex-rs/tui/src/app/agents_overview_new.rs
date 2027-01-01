@@ -2,6 +2,7 @@
 //! Worktrees start at the repository default branch and bind only the new session.
 
 use super::*;
+use crate::app::view_navigation::DashboardOrigin;
 use crate::app_server_session::is_server_shutting_down_error;
 use crate::startup_draft::StartupDraftInitialScreen;
 use crate::startup_draft::StartupDraftPump;
@@ -11,6 +12,7 @@ use crate::startup_draft::StartupDraftSessionAction;
 /// Dropping a cancelled worker or undelivered event removes only a clean checkout.
 #[derive(Debug)]
 pub(crate) struct PendingWorktree {
+    pub(in crate::app) origin: DashboardOrigin,
     pub(in crate::app) manager: codex_worktree::WorktreeManager,
     pub(in crate::app) checkout: Option<codex_worktree::ManagedWorktree>,
 }
@@ -28,14 +30,45 @@ impl Drop for PendingWorktree {
     }
 }
 
+fn retained_dashboard_checkout(
+    checkout: &codex_worktree::ManagedWorktree,
+    reason: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.",
+        checkout.root.display()
+    )
+}
+
 impl App {
+    pub(in crate::app) fn finish_dashboard_creation(&mut self) {
+        self.pending_managed_worktree_creation = false;
+        self.agents_overview
+            .view_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .creating_worktree = false;
+    }
+
+    // Merge-safety anchor: a delivered result belongs to the user even when another departure wins.
+    // Take it out of the worker's cleanup guard before reporting the retained path.
+    pub(in crate::app) fn decline_dashboard_checkout(&mut self, mut pending: PendingWorktree) {
+        self.finish_dashboard_creation();
+        if let Some(checkout) = pending.checkout.take() {
+            self.navigation.add_notice(retained_dashboard_checkout(
+                &checkout,
+                "The conversation change was canceled before switching worktrees.",
+            ));
+        }
+    }
+
     fn agents_overview_retained_worktree_error(
         &mut self,
         checkout: &codex_worktree::ManagedWorktree,
         title: Option<&'static str>,
         reason: impl std::fmt::Display,
     ) {
-        self.show_agents_overview_error(title, format!("{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.", checkout.root.display()));
+        self.show_agents_overview_error(title, retained_dashboard_checkout(checkout, reason));
     }
 
     pub(in crate::app) async fn new_agents_overview_session(
@@ -312,6 +345,8 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .creating_worktree = true;
         let sender = self.app_event_tx.clone();
+        // Merge-safety anchor: bind completion to the initiating backend and conversation, not the view open when Git finishes.
+        let origin = self.dashboard_origin(app_server.backend_id());
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 codex_worktree::default_worktree_base(config.cwd.as_path())
@@ -322,6 +357,7 @@ impl App {
                         })
                     })
                     .map(|checkout| PendingWorktree {
+                        origin,
                         manager,
                         checkout: Some(checkout),
                     })

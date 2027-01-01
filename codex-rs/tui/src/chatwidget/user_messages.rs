@@ -94,12 +94,15 @@ pub(super) enum MessageDelivery {
     /// An interrupted steer can still have a receipt in a history page that has not been reconciled yet.
     /// An unsent edit has no client ID.
     Interrupted(Option<String>),
+    /// A later receipt may still remove an earlier retry before this cut reaches the editor.
+    CanceledCut(Option<String>),
 }
 
 impl MessageDelivery {
     pub(super) fn receipt_id(&self) -> Option<&str> {
         match self {
             Self::Interrupted(id)
+            | Self::CanceledCut(id)
             | Self::Unconfirmed(id)
             | Self::Held(id)
             | Self::InterruptRequested(id) => id.as_deref(),
@@ -1121,6 +1124,12 @@ impl ThreadInputState {
         self.questions = None;
         self.retry_steer_ids.clear();
         self.input_turn_id = None;
+        let held_initial = self.picker_input_release.take().is_some_and(|r| r.initial);
+        if !recovery::transfer_to_fork(held_initial) {
+            self.initial_user_message = None;
+        }
+        self.queue_recovery()
+            .retain(|entry| recovery::transfer_to_fork(entry.picker_held));
         self.queue_recovery().mark(Event::Fork, 0);
         self
     }

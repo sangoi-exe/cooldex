@@ -306,7 +306,7 @@ impl InputQueue {
             .any(|mail| mail.communication.terminal_error_wake)
     }
 
-    /// Native and injected mail qualify only while the matching turn still accepts mail.
+    // Merge-safety anchor: the matching turn's delivery permission gates both controller mail and injected agent messages.
     pub(crate) async fn should_preempt_sampling_for_mail(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
@@ -317,17 +317,33 @@ impl InputQueue {
             return false;
         };
         let turn_state = turn_state.lock().await;
-        turn_state.accepts_mailbox_delivery_for_current_turn()
-            && (native_mail_pending
-                || turn_state.pending_input.items.iter().any(|input| {
-                    matches!(
-                        input,
-                        TurnInput::ResponseItem(ResponseItemEnvelope {
-                            item: ResponseItem::AgentMessage { .. },
-                            ..
-                        })
-                    )
-                }))
+        let injected_mail_pending = turn_state.pending_input.items.iter().any(|input| {
+            matches!(
+                input,
+                TurnInput::ResponseItem(ResponseItemEnvelope {
+                    item: ResponseItem::AgentMessage { .. },
+                    ..
+                })
+            )
+        });
+        // SAFETY: read only scalar observations while the matching turn is locked.
+        unsafe {
+            asm!(
+                "test {accepts}, {accepts}",
+                "jz {defer}",
+                "test {native}, {native}",
+                "jnz {preempt}",
+                "test {injected}, {injected}",
+                "jnz {preempt}",
+                "jmp {defer}",
+                accepts = in(reg_byte) turn_state.accepts_mailbox_delivery_for_current_turn() as u8,
+                native = in(reg_byte) native_mail_pending as u8,
+                injected = in(reg_byte) injected_mail_pending as u8,
+                preempt = label { return true; },
+                defer = label { return false; },
+                options(noreturn, nomem, nostack)
+            )
+        }
     }
 
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {

@@ -314,10 +314,10 @@ pub(crate) struct ForkRecovery {
 #[derive(Default)]
 pub(crate) struct ForkProjection {
     pub(crate) recovery: Option<ForkRecovery>,
-    pub(crate) legacy_debt: Option<LegacyDebt>,
+    pub(crate) legacy_expectation: Option<LegacyReplayExpectation>,
 }
 
-pub(crate) struct LegacyDebt {
+pub(crate) struct LegacyReplayExpectation {
     turn_attribution: Option<TurnAttribution>,
     replacement_ordinal: Option<usize>,
     recovery: RecoveryDisposition,
@@ -340,7 +340,7 @@ fn replacement_ordinal(
         .count()
 }
 
-impl LegacyDebt {
+impl LegacyReplayExpectation {
     // Merge-safety anchor: losing a counting message can change the legacy
     // rebuild's preimage even when a newer turn masks the transferred debit.
     pub(crate) fn validate(
@@ -348,7 +348,7 @@ impl LegacyDebt {
         child: &[RolloutItem],
     ) -> Result<(), crate::state::PostCompactRecoveryFailureClass> {
         let surviving = ContextManager::surviving_replay(child, None);
-        let (recovery, _) = surviving.recovery.effective?;
+        let (recovery, state) = surviving.recovery.effective?;
         let replacement = surviving
             .history_checkpoint
             .map(|base| replacement_ordinal(child, base.index, |_| true));
@@ -366,6 +366,17 @@ impl LegacyDebt {
                 reject = label { return Err(crate::state::PostCompactRecoveryFailureClass::BoundaryMismatch); },
                 options(nomem, nostack),
             );
+        }
+        // Merge-safety anchor: a rebound proof can name a retained item that a subsequent legacy rebuild omits.
+        if let Some(identity) = state.prompt_identity()? {
+            let mut history = ContextManager::new();
+            history.replay_model_history(
+                child,
+                surviving.history_checkpoint,
+                TruncationPolicy::Bytes(usize::MAX),
+                None,
+            );
+            super::post_compact_recovery::recovery_landmarks(history.raw_items(), identity)?;
         }
         Ok(())
     }
@@ -401,10 +412,10 @@ pub(crate) fn fork_recovery(
             rollback_projected: false,
             application_indices: surviving.recovery.application_indices,
         });
-    let mut legacy_debt = None;
+    let mut legacy_expectation = None;
     if let Some(mut trace) = trace {
         let mut history = ContextManager::new();
-        history.replay_model_history(
+        let rebuilt_legacy = history.replay_model_history(
             items,
             surviving.history_checkpoint,
             TruncationPolicy::Bytes(usize::MAX),
@@ -413,12 +424,12 @@ pub(crate) fn fork_recovery(
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
         let selected = surviving.history_checkpoint.map(|base| base.index);
         let turn_attribution = surviving.turn_attribution;
-        match trace.action(selected, items, history.annotated_items())? {
+        match trace.action(selected, items, history.annotated_items(), rebuilt_legacy)? {
             fork_rollbacks::Projection::Unchanged => {}
-            fork_rollbacks::Projection::Materialize { residual } => {
+            fork_rollbacks::Projection::Materialize { verify_legacy } => {
                 *discarded = trace.project(items, source.as_ref())?;
-                if residual {
-                    legacy_debt = Some(LegacyDebt {
+                if verify_legacy {
+                    legacy_expectation = Some(LegacyReplayExpectation {
                         turn_attribution,
                         recovery,
                         replacement_ordinal: selected.map(|base| {
@@ -434,7 +445,7 @@ pub(crate) fn fork_recovery(
     }
     Ok(ForkProjection {
         recovery: source,
-        legacy_debt,
+        legacy_expectation,
     })
 }
 

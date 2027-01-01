@@ -24,7 +24,7 @@ struct DiscardedSegment {
 
 pub(super) enum Projection {
     Unchanged,
-    Materialize { residual: bool },
+    Materialize { verify_legacy: bool },
 }
 
 pub(super) struct ForkRollbacks<'a> {
@@ -313,6 +313,7 @@ impl<'a> ForkRollbacks<'a> {
         selected: Option<usize>,
         items: &[RolloutItem],
         history: &[ResponseItemEnvelope],
+        rebuilt_legacy: bool,
     ) -> Result<Projection, PostCompactRecoveryFailureClass> {
         for (&position, entry) in self.positions.iter().zip(history) {
             let occurrence = &self.occurrences[position];
@@ -333,23 +334,23 @@ impl<'a> ForkRollbacks<'a> {
                 );
             }
         }
-        // SAFETY: branch on the completed trace, including base ownership, not
-        // an intermediate cut. Only residual debt needs a post-filter replay.
+        // Merge-safety anchor: removing the last debit can leave a legacy summary that now supersedes recovery.
+        // SAFETY: branch on scalar facts from the completed trace, including physical base ownership.
         unsafe {
             core::arch::asm!(
                 "test {affected}, {affected}",
                 "jz {unchanged}",
-                "test {residual}, {residual}",
+                "test {legacy}, {legacy}",
                 "jz {project}",
                 "test {discarded}, {discarded}",
                 "jnz {reject}",
                 "jmp {replay}",
                 affected = in(reg_byte) u8::from(self.affected),
-                residual = in(reg) self.residual.len(),
+                legacy = in(reg_byte) u8::from(rebuilt_legacy),
                 discarded = in(reg_byte) u8::from(selected.is_some_and(|i| self.discarded.contains(&i))),
                 unchanged = label { return Ok(Projection::Unchanged); },
-                project = label { return Ok(Projection::Materialize { residual: false }); },
-                replay = label { return Ok(Projection::Materialize { residual: true }); },
+                project = label { return Ok(Projection::Materialize { verify_legacy: false }); },
+                replay = label { return Ok(Projection::Materialize { verify_legacy: true }); },
                 reject = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
                 options(noreturn, nomem, nostack),
             );

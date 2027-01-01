@@ -2676,8 +2676,8 @@ impl App {
                 Box::pin(self.new_agents_overview_worktree(tui, app_server, cwd)).await;
             }
             AppEvent::AgentsOverviewWorktreeCreated(result) => {
-                self.pending_managed_worktree_creation = false;
-                self.agents_overview.view_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).creating_worktree = false;
+                // Merge-safety anchor: dispatch and foreground refusal both release the dashboard's busy state.
+                self.finish_dashboard_creation();
                 match result {
                     Ok(mut pending) => {
                         let Some(checkout) = pending.checkout.take() else {
