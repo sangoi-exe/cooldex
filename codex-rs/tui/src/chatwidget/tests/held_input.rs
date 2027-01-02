@@ -181,6 +181,7 @@ enum Release {
     AfterReceipts,
     Settings,
     Running,
+    Reconnect,
 }
 
 #[tokio::test]
@@ -216,11 +217,21 @@ async fn running_turn_recovers_grouped_receipts_in_queue_order() {
     check_retry_recovery([(Receipts::Grouped, Release::Running)]).await;
 }
 
+#[tokio::test]
+async fn primary_reconnect_preserves_first_then_second_receipt_order() {
+    check_retry_recovery([(Receipts::FirstThenSecond, Release::Reconnect)]).await;
+}
+
+#[tokio::test]
+async fn primary_reconnect_preserves_second_then_first_receipt_order() {
+    check_retry_recovery([(Receipts::SecondThenFirst, Release::Reconnect)]).await;
+}
+
 async fn check_retry_recovery(cases: impl IntoIterator<Item = (Receipts, Release)>) {
     use Receipts::*;
     for (order, release) in cases {
         let settings = matches!(release, Release::Settings);
-        let running = matches!(release, Release::Running);
+        let running = matches!(release, Release::Running | Release::Reconnect);
         let cancel_both = matches!(order, FirstThenSecond | SecondThenFirst | Grouped);
         let second_interrupt = !matches!(order, BeforeCompletion | AfterCompletion);
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(None).await;
@@ -340,21 +351,30 @@ async fn check_retry_recovery(cases: impl IntoIterator<Item = (Receipts, Release
                     );
                     chat.restore_reconnected_input(Some(parked), &[]);
                 }
-                FirstThenSecond => {
-                    confirm_first(&mut chat);
+                FirstThenSecond | SecondThenFirst => {
+                    let first_is_a = matches!(order, FirstThenSecond);
+                    if first_is_a {
+                        confirm_first(&mut chat);
+                    } else {
+                        confirm_second(&mut chat);
+                    }
                     if running {
                         assert_eq!(chat.composer_text_with_pending(), "");
                         assert_no_submit_op(&mut ops);
                     }
-                    confirm_second(&mut chat);
-                }
-                SecondThenFirst => {
-                    confirm_second(&mut chat);
-                    if running {
+                    if matches!(release, Release::Reconnect) {
+                        Box::pin(
+                            chat.reconnect_primary_between_retry_receipts(&mut events, &mut ops),
+                        )
+                        .await;
                         assert_eq!(chat.composer_text_with_pending(), "");
                         assert_no_submit_op(&mut ops);
                     }
-                    confirm_first(&mut chat);
+                    if first_is_a {
+                        confirm_second(&mut chat);
+                    } else {
+                        confirm_first(&mut chat);
+                    }
                 }
                 SurvivingSecond => confirm_first(&mut chat),
                 _ => unreachable!(),

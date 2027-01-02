@@ -1789,6 +1789,37 @@ async fn same_id_archive_restores_edits_only_after_exact_opener_or_steer_receipt
     Ok(())
 }
 
+impl crate::chatwidget::ChatWidget {
+    // Continue the held-input fixture on the actual primary widget and its outgoing channels.
+    pub(crate) async fn reconnect_primary_between_retry_receipts(
+        &mut self,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+        ops: &mut tokio::sync::mpsc::UnboundedReceiver<Op>,
+    ) {
+        let (mut app, new_events, new_ops) = make_test_app_with_channels().await;
+        let id = self.thread_id().unwrap();
+        let mut parked = self.capture_thread_input_state().unwrap();
+        parked.reconnect_pending = true;
+        app.agents_overview.input_states.insert(id, parked);
+        let session = test_thread_session(id, app.config.cwd.to_path_buf());
+        app.enqueue_primary_thread_session(session, vec![])
+            .await
+            .unwrap();
+        let parked = app.agents_overview.input_states.remove(&id).unwrap();
+        app.restore_session_draft(id, parked, None).await;
+        assert_eq!(
+            app.active_turn_id_for_thread(id).await.as_deref(),
+            Some("C")
+        );
+        assert_eq!(app.chat_widget.last_turn_id(), Some("C"));
+        assert!(app.chat_widget.is_agent_turn_running());
+        std::mem::swap(self, &mut app.chat_widget);
+        self.test_codex_home = app._test_codex_home.take();
+        *events = new_events;
+        *ops = new_ops;
+    }
+}
+
 #[tokio::test]
 async fn primary_replacement_keeps_omitted_running_owner_until_its_terminal() -> Result<()> {
     for (header, owner, outcome) in [

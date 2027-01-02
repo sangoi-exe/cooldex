@@ -286,12 +286,28 @@ async fn dashboard_checkout_after_refused_side_keeps_the_edit() -> Result<()> {
 
 #[tokio::test]
 async fn automatic_retry_waits_for_buffered_answer() -> Result<()> {
-    side_against_departure(Departure::RetryWithoutSide { answer: true }, false).await
+    side_against_departure(Departure::RetryWithoutSide(RetryActivity::Answer), false).await
 }
 
 #[tokio::test]
 async fn automatic_retry_interrupts_without_buffered_answer() -> Result<()> {
-    side_against_departure(Departure::RetryWithoutSide { answer: false }, false).await
+    side_against_departure(Departure::RetryWithoutSide(RetryActivity::None), false).await
+}
+
+#[tokio::test]
+async fn completed_turn_releases_queued_clear_instead_of_automatic_retry() -> Result<()> {
+    side_against_departure(
+        Departure::RetryWithoutSide(RetryActivity::CompleteWithClear),
+        false,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum RetryActivity {
+    None,
+    Answer,
+    CompleteWithClear,
 }
 
 #[derive(Clone, Copy)]
@@ -305,7 +321,7 @@ enum Departure {
     Dashboard,
     DashboardWithFailedSide,
     AutomaticRetry,
-    RetryWithoutSide { answer: bool },
+    RetryWithoutSide(RetryActivity),
 }
 
 async fn retain_side(
@@ -329,24 +345,34 @@ async fn retain_side(
     Ok(id)
 }
 
+fn synthetic_checkout(
+    app: &App,
+    target: &Path,
+) -> (
+    codex_worktree::WorktreeManager,
+    codex_worktree::ManagedWorktree,
+) {
+    let manager = codex_worktree::WorktreeManager::new(
+        codex_worktree::WorktreeSettings::for_cli(&app.config.codex_home, None)
+            .expect("test worktree settings"),
+    );
+    let checkout = codex_worktree::ManagedWorktree {
+        root: target.to_path_buf(),
+        cwd: target.to_path_buf(),
+        source_root: app.config.cwd.to_path_buf(),
+        source_cwd: app.config.cwd.to_path_buf(),
+        head_sha: "a".repeat(40),
+        branch: None,
+    };
+    (manager, checkout)
+}
+
 fn checkout_completion(app: &mut App, source: ThreadId, target: &Path, failed: bool) -> AppEvent {
     app.pending_managed_worktree_creation = true;
     let result = if failed {
         Err("checkout creation failed".into())
     } else {
-        let manager = codex_worktree::WorktreeManager::new(
-            codex_worktree::WorktreeSettings::for_cli(&app.config.codex_home, None)
-                .expect("test worktree settings"),
-        );
-        let checkout = codex_worktree::ManagedWorktree {
-            root: target.to_path_buf(),
-            cwd: target.to_path_buf(),
-            source_root: app.config.cwd.to_path_buf(),
-            source_cwd: app.config.cwd.to_path_buf(),
-            head_sha: "a".repeat(40),
-            branch: None,
-        };
-        Ok((manager, checkout))
+        Ok(synthetic_checkout(app, target))
     };
     AppEvent::ManagedWorktreeCreated(Box::new(crate::app_event::ManagedWorktreeCreated {
         source_thread_id: source,
@@ -359,17 +385,39 @@ fn checkout_completion(app: &mut App, source: ThreadId, target: &Path, failed: b
 
 #[tokio::test]
 async fn explicit_side_close_discards_follow_up_despite_unusable_checkout() -> Result<()> {
-    for failed in [true, false] {
+    for checkout in [CloseCheckout::Failed, CloseCheckout::Stale] {
         for checkout_first in [true, false] {
-            Box::pin(close_side_during_checkout(failed, checkout_first)).await?;
+            Box::pin(close_side_during_checkout(checkout, checkout_first)).await?;
         }
     }
     Ok(())
 }
 
-async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Result<()> {
+#[tokio::test]
+async fn explicit_side_close_preempts_matching_dashboard_checkout() -> Result<()> {
+    Box::pin(close_side_during_checkout(CloseCheckout::Dashboard, true)).await
+}
+
+#[tokio::test]
+async fn matching_dashboard_checkout_respects_pending_side_close() -> Result<()> {
+    Box::pin(close_side_during_checkout(CloseCheckout::Dashboard, false)).await
+}
+
+#[derive(Clone, Copy)]
+enum CloseCheckout {
+    Failed,
+    Stale,
+    Dashboard,
+}
+
+async fn close_side_during_checkout(checkout: CloseCheckout, checkout_first: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    let fixture = tempdir()?;
+    if matches!(checkout, CloseCheckout::Dashboard) {
+        app.config.cwd = fixture.path().abs();
+        app.harness_overrides.cwd = Some(fixture.path().to_path_buf());
+    }
     let (mut server, requests, proxy) =
         Box::pin(session_lifecycle_requests::record_queued_turns(&app.config)).await?;
     let started = Box::pin(server.start_thread(&app.config)).await?;
@@ -378,10 +426,32 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
         .await?;
     let side = retain_side(&mut app, &mut server, parent).await?;
     let target = app.config.cwd.to_path_buf().join("retained-checkout");
-    let result = checkout_completion(&mut app, parent, &target, failed);
+    let failed = matches!(checkout, CloseCheckout::Failed);
+    let ordinary = (!matches!(checkout, CloseCheckout::Dashboard))
+        .then(|| checkout_completion(&mut app, parent, &target, failed));
     Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
     drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
     assert_eq!(app.current_displayed_thread_id(), Some(side));
+    let result = if let Some(event) = ordinary {
+        event
+    } else {
+        // Exercise the delivered value only. The cleanup guard cannot resolve a
+        // nonexistent root in this private directory, even on a failed assertion.
+        assert_eq!(target, fixture.path().join("retained-checkout"));
+        assert!(!target.try_exists()?);
+        let (manager, checkout) = synthetic_checkout(&app, &target);
+        app.pending_managed_worktree_creation = true;
+        app.agents_overview
+            .view_state
+            .lock()
+            .unwrap()
+            .creating_worktree = true;
+        AppEvent::AgentsOverviewWorktreeCreated(Ok(PendingWorktree {
+            origin: app.dashboard_origin(server.backend_id()),
+            manager,
+            checkout: Some(checkout),
+        }))
+    };
     app.enqueue_thread_notification(side, turn_started_notification(side, "running"))
         .await?;
     Box::pin(app.drain_active_thread_events(&mut tui)).await?;
@@ -403,14 +473,37 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
         app.app_event_tx.send(result);
     }
     let mut backends = BackendSessions::new(server);
-    Box::pin(finish_navigation(
-        &mut app,
-        &mut tui,
-        &mut backends,
-        &mut events,
-        Some(side),
-    ))
-    .await?;
+    if matches!(checkout, CloseCheckout::Dashboard) {
+        // Close must be ready before processing the buffered completion. Never
+        // open the synthetic checkout even when the wrong departure wins.
+        let owner = backends.displayed_owner();
+        while let Ok(event) = events.try_recv() {
+            assert!(app.admit_foreground_switch(owner, event, &events).is_none());
+        }
+        let close = app
+            .take_ready_foreground_switch(owner, &events)
+            .expect("close must not wait for the side's buffered completion");
+        assert!(matches!(
+            close,
+            AppEvent::SwitchSideConversation { close: true, .. }
+        ));
+        let control = Box::pin(app.handle_event(
+            &mut tui,
+            backends.session_at_mut(backends.displayed),
+            close,
+        ))
+        .await?;
+        assert!(matches!(control, AppRunControl::Continue));
+    } else {
+        Box::pin(finish_navigation(
+            &mut app,
+            &mut tui,
+            &mut backends,
+            &mut events,
+            Some(side),
+        ))
+        .await?;
+    }
     let history = Box::pin(settled_history(
         &mut app,
         &mut tui,
@@ -421,6 +514,13 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
     assert_eq!(app.current_displayed_thread_id(), Some(parent));
     assert!(!app.side_threads.contains_key(&side));
     assert!(!app.pending_managed_worktree_creation);
+    assert!(
+        !app.agents_overview
+            .view_state
+            .lock()
+            .unwrap()
+            .creating_worktree
+    );
     assert!(app.chat_widget.queued_user_message_texts().is_empty());
     for method in ["turn/start", "turn/steer", "thread/shellCommand"] {
         assert!(recorded_params(&requests, method).is_empty(), "{method}");
@@ -438,6 +538,15 @@ async fn close_side_during_checkout(failed: bool, checkout_first: bool) -> Resul
 
 #[tokio::test]
 async fn queued_side_keeps_declined_checkout_notice_after_attachment() -> Result<()> {
+    Box::pin(queued_side_during_checkout(false)).await
+}
+
+#[tokio::test]
+async fn replayed_side_keeps_declined_checkout_notice_after_both_attachments() -> Result<()> {
+    Box::pin(queued_side_during_checkout(true)).await
+}
+
+async fn queued_side_during_checkout(offscreen: bool) -> Result<()> {
     let (mut app, mut events, _ops) = Box::pin(make_test_app_with_channels()).await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let (mut server, requests, proxy) =
@@ -459,12 +568,26 @@ async fn queued_side_keeps_declined_checkout_notice_after_attachment() -> Result
         ["/side question"]
     );
     drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    if offscreen {
+        Box::pin(app.select_agent_thread(&mut tui, &mut server, side)).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        assert_eq!(app.current_displayed_thread_id(), Some(side));
+    }
     app.enqueue_thread_notification(
         source,
         turn_completed_notification(source, "running", TurnStatus::Completed),
     )
     .await?;
-    assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
+    if offscreen {
+        // Returning to the parent replays completion and releases the queued
+        // side command behind the first attachment's transcript reset.
+        app.app_event_tx.send(AppEvent::SwitchSideConversation {
+            origin: side,
+            close: false,
+        });
+    } else {
+        assert!(!app.active_thread_rx.as_ref().unwrap().is_empty());
+    }
     let target = app.config.cwd.to_path_buf().join("retained-checkout");
     let stale = checkout_completion(&mut app, side, &target, false);
     app.app_event_tx.send(stale);
@@ -531,7 +654,7 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
     server.thread_inject_items(source, vec![saved]).await?;
     if matches!(
         departure,
-        Departure::AutomaticRetry | Departure::RetryWithoutSide { .. }
+        Departure::AutomaticRetry | Departure::RetryWithoutSide(_)
     ) {
         // The manual widget writes commands to a test channel. A real attachment
         // binds the submitted prompt to the recording server's turn/start ID.
@@ -557,7 +680,7 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
             .is_some_and(rollout_path_is_resumable)
     );
     assert!(!app.agents_overview.blank_sessions.contains_key(&source));
-    let destination = if failed || matches!(departure, Departure::RetryWithoutSide { .. }) {
+    let destination = if failed || matches!(departure, Departure::RetryWithoutSide(_)) {
         source
     } else {
         retain_side(&mut app, &mut server, source).await?
@@ -625,7 +748,7 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
             assert!(target.starts_with(fixture.path()));
             Some(AppEvent::AgentsOverviewWorktreeCreated(Ok(result)))
         }
-        Departure::AutomaticRetry | Departure::RetryWithoutSide { .. } => {
+        Departure::AutomaticRetry | Departure::RetryWithoutSide(_) => {
             let choice = Some(codex_config::types::SafetyBufferingChoice::RetryWithFasterModel);
             app.local_settings.tui.safety_buffering_last_choice = choice;
             app.local_settings.tui.safety_buffering_auto_apply = true;
@@ -649,6 +772,14 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
             )
             .await?;
             Box::pin(app.drain_active_thread_events(&mut tui)).await?;
+            if matches!(
+                departure,
+                Departure::RetryWithoutSide(RetryActivity::CompleteWithClear)
+            ) {
+                app.chat_widget.apply_external_edit("/clear".into());
+                app.chat_widget.handle_key_event(KeyCode::Tab.into());
+                assert_eq!(app.chat_widget.queued_user_message_texts(), ["/clear"]);
+            }
             drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
             app.enqueue_thread_notification(
                 source,
@@ -665,13 +796,24 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
                 ),
             )
             .await?;
-            if let Departure::RetryWithoutSide { answer } = departure {
-                if answer {
-                    app.enqueue_thread_notification(
+            if let Departure::RetryWithoutSide(activity) = departure {
+                let buffered = match activity {
+                    RetryActivity::None => None,
+                    RetryActivity::Answer => Some(agent_message_delta_notification(
                         source,
-                        agent_message_delta_notification(source, "queue-turn", "reply", "answer"),
-                    )
-                    .await?;
+                        "queue-turn",
+                        "reply",
+                        "answer",
+                    )),
+                    RetryActivity::CompleteWithClear => Some(turn_completed_notification(
+                        source,
+                        "queue-turn",
+                        TurnStatus::Completed,
+                    )),
+                };
+                if let Some(notification) = buffered {
+                    app.enqueue_thread_notification(source, notification)
+                        .await?;
                 }
                 let mut backends = BackendSessions::new(server);
                 let history = Box::pin(settled_history(
@@ -682,9 +824,18 @@ async fn side_against_departure(departure: Departure, departure_first: bool) -> 
                 ))
                 .await?;
                 let interrupts = recorded_params(&requests, "turn/interrupt");
-                if answer {
+                if !matches!(activity, RetryActivity::None) {
                     assert!(interrupts.is_empty(), "{interrupts:?}: {history}");
                     assert!(recorded_params(&requests, "thread/fork").is_empty());
+                    if matches!(activity, RetryActivity::CompleteWithClear) {
+                        let starts = recorded_params(&requests, "thread/start");
+                        assert_eq!(starts.len(), 1, "{history}");
+                        assert_eq!(starts[0]["sessionStartSource"], "clear");
+                        assert_ne!(
+                            app.current_displayed_thread_id().expect("fresh session"),
+                            source
+                        );
+                    }
                 } else {
                     // The proxy acknowledges turn/start but does not persist the synthetic turn.
                     assert_eq!(

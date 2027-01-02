@@ -372,7 +372,22 @@ enum LegacyProjection {
     HiddenMalformed,
     Rebound,
     AssistantRebound,
+    UnchangedUserRebound,
+    UnchangedAssistantRebound,
     ZeroResidual,
+}
+
+impl LegacyProjection {
+    fn unchanged_cut(self) -> bool {
+        matches!(
+            self,
+            Self::UnchangedUserRebound | Self::UnchangedAssistantRebound
+        )
+    }
+
+    fn rebound(self) -> bool {
+        self.unchanged_cut() || matches!(self, Self::Rebound | Self::AssistantRebound)
+    }
 }
 
 fn legacy_summary() -> RolloutItem {
@@ -402,11 +417,7 @@ fn mark_legacy_base(
     terminal: &ResponseItemId,
 ) {
     let predecessor = uuid::Uuid::now_v7().to_string();
-    let rebound = matches!(
-        case,
-        LegacyProjection::Rebound | LegacyProjection::AssistantRebound
-    );
-    let saved_note = rebound || case == LegacyProjection::ZeroResidual;
+    let saved_note = case.rebound() || case == LegacyProjection::ZeroResidual;
     base.window_number = Some(1);
     base.first_window_id = Some(predecessor.clone());
     base.previous_window_id = Some(predecessor);
@@ -429,15 +440,24 @@ fn mark_legacy_base(
     let mut z = user_message("z");
     z.set_id(Some(z_id.clone()));
     let mut replacement = vec![z.into()];
-    if case == LegacyProjection::AssistantRebound {
+    if matches!(
+        case,
+        LegacyProjection::AssistantRebound | LegacyProjection::UnchangedAssistantRebound
+    ) {
         let mut answer = assistant_message("historical answer", Some(MessagePhase::FinalAnswer));
         answer.set_id(Some(ResponseItemId::new("msg")));
         replacement.push(answer.into());
     }
-    if rebound {
-        let mut mail = private_mail("z");
-        mail.set_id(Some(terminal.clone()));
-        replacement.push(mail.into());
+    if case.rebound() {
+        let mut removed = if case.unchanged_cut() {
+            ContextualUserFragment::into(crate::context::CurrentTimeReminder::new(
+                chrono::DateTime::UNIX_EPOCH,
+            ))
+        } else {
+            private_mail("z")
+        };
+        removed.set_id(Some(terminal.clone()));
+        replacement.push(removed.into());
     }
     base.replacement_history = Some(replacement);
 }
@@ -455,11 +475,13 @@ fn mark_legacy_base(
 #[test_case::test_case(LegacyProjection::HiddenMalformed; "residual debit exposes malformed marker")]
 #[test_case::test_case(LegacyProjection::Rebound; "mixed debtor keeps consumed rebound marker")]
 #[test_case::test_case(LegacyProjection::AssistantRebound; "legacy rebuild loses rebound assistant boundary")]
+#[test_case::test_case(LegacyProjection::UnchangedUserRebound; "unchanged cut keeps rebound user boundary")]
+#[test_case::test_case(LegacyProjection::UnchangedAssistantRebound; "unchanged cut loses rebound assistant boundary")]
 #[test_case::test_case(LegacyProjection::ZeroResidual; "zero residual summary cannot deactivate pending recovery")]
 #[tokio::test]
 async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     use LegacyProjection::*;
-    let rebound = matches!(case, Rebound | AssistantRebound);
+    let rebound = case.rebound();
     let mixed = rebound || matches!(case, Mixed | MixedWithBase);
     let marked = rebound
         || matches!(
@@ -469,7 +491,9 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     let newer = marked || matches!(case, Masked | OlderBase | MixedWithBase | SameBase);
     let window = uuid::Uuid::now_v7().to_string();
     let z_id = ResponseItemId::new("msg");
-    let terminal = if rebound {
+    let terminal = if case.unchanged_cut() {
+        ResponseItemId::new("msg")
+    } else if rebound {
         ResponseItemId::new("am")
     } else {
         z_id.clone()
@@ -489,7 +513,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
             start = RolloutItem::EventMsg(EventMsg::TurnStarted(fork_turn_start(id)));
         }
         records.push(start);
-        if matches!(id, "z" | "a") || (id == "b" && mixed) {
+        if matches!(id, "z" | "a") || (id == "b" && mixed) || (id == "t" && case.unchanged_cut()) {
             records.push(rollout_response_item(user_message(id)));
         }
         if (id == "z" && (marked || matches!(case, OlderBase | MixedWithBase | SameBase)))
@@ -528,7 +552,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         {
             records.push(legacy_summary());
         }
-        if matches!(id, "b" | "t") {
+        if matches!(id, "b" | "t") && !case.unchanged_cut() {
             records.extend([
                 RolloutItem::InterAgentCommunicationMetadata { trigger_turn: true },
                 rollout_response_item(private_mail(id)),
@@ -548,7 +572,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
     let prepared = fork.prepare(&config).await;
     if matches!(
         case,
-        Mixed | MixedWithBase | Rebound | SameBase | DuplicateApplied
+        Mixed | MixedWithBase | Rebound | UnchangedUserRebound | SameBase | DuplicateApplied
     ) {
         let history = prepared.expect("unchanged legacy selection");
         assert!(!history.get_rollout_items().iter().any(|item| matches!(
@@ -559,7 +583,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                     ..
                 })
         )));
-        if case == Rebound {
+        if rebound {
             assert!(history.get_rollout_items().iter().any(|item| matches!(item,
                 RolloutItem::PostCompactRecoveryApplied(proof) if proof.boundary_item_id == z_id.as_str() && proof.turn_id == "a"
             )));
@@ -586,7 +610,7 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
                 )
                 .await;
             let users = input.iter().filter_map(user_text).collect::<Vec<_>>();
-            if case == Rebound {
+            if rebound {
                 assert_eq!(users, ["z", "a"]);
                 crate::session::rollout_reconstruction::prepare_consumed_recovery_for_test(
                     &child.session,
