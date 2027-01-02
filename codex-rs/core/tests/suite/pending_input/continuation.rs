@@ -87,11 +87,13 @@ fn assert_requests(
 enum ScheduledExit {
     Full,
     Rejected,
+    RejectedWithOpenReasoning,
     Interrupted,
 }
 
 #[test_case(ScheduledExit::Full, "original answer"; "full_normal_completion")]
 #[test_case(ScheduledExit::Rejected, "original answer"; "lite_rejected_interrupt")]
+#[test_case(ScheduledExit::RejectedWithOpenReasoning, "original answer"; "lite_rejected_interrupt_with_open_reasoning")]
 #[test_case(ScheduledExit::Rejected, ""; "lite_rejected_empty_final")]
 #[test_case(ScheduledExit::Interrupted, "original answer"; "lite_interrupted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -120,6 +122,10 @@ async fn scheduled_steer(exit: ScheduledExit, answer: Option<&str>) -> anyhow::R
             ev_reasoning_item_added("after-final", &["Done"]),
         ],
     };
+    if exit == ScheduledExit::RejectedWithOpenReasoning {
+        // Only the sentinel finishes before the heartbeat requests a drain.
+        opening.push(ev_reasoning_item_added("partial", &["Pending"]));
+    }
     opening.push(ev_reasoning_item("after-final", &["Done"], &[]));
     let mut terminal = ev_completed("original");
     if interrupted {

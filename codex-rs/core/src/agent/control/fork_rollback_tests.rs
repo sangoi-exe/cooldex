@@ -374,6 +374,7 @@ enum LegacyProjection {
     AssistantRebound,
     UnchangedUserRebound,
     UnchangedAssistantRebound,
+    ConsumedPrefix,
     ZeroResidual,
 }
 
@@ -381,7 +382,7 @@ impl LegacyProjection {
     fn unchanged_cut(self) -> bool {
         matches!(
             self,
-            Self::UnchangedUserRebound | Self::UnchangedAssistantRebound
+            Self::UnchangedUserRebound | Self::UnchangedAssistantRebound | Self::ConsumedPrefix
         )
     }
 
@@ -417,7 +418,8 @@ fn mark_legacy_base(
     terminal: &ResponseItemId,
 ) {
     let predecessor = uuid::Uuid::now_v7().to_string();
-    let saved_note = case.rebound() || case == LegacyProjection::ZeroResidual;
+    let saved_note = (case.rebound() && case != LegacyProjection::ConsumedPrefix)
+        || case == LegacyProjection::ZeroResidual;
     base.window_number = Some(1);
     base.first_window_id = Some(predecessor.clone());
     base.previous_window_id = Some(predecessor);
@@ -477,6 +479,7 @@ fn mark_legacy_base(
 #[test_case::test_case(LegacyProjection::AssistantRebound; "legacy rebuild loses rebound assistant boundary")]
 #[test_case::test_case(LegacyProjection::UnchangedUserRebound; "unchanged cut keeps rebound user boundary")]
 #[test_case::test_case(LegacyProjection::UnchangedAssistantRebound; "unchanged cut loses rebound assistant boundary")]
+#[test_case::test_case(LegacyProjection::ConsumedPrefix; "unchanged cut loses consumed proof owner without a note")]
 #[test_case::test_case(LegacyProjection::ZeroResidual; "zero residual summary cannot deactivate pending recovery")]
 #[tokio::test]
 async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
@@ -499,7 +502,37 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         z_id.clone()
     };
     let mut records = Vec::new();
-    let turns: &[&str] = if case == ZeroResidual {
+    let turns: &[&str] = if case == ConsumedPrefix {
+        // The copied prefix starts mid-turn. Only the companion context owns this proof.
+        let mut base = serde_json::from_value(serde_json::json!({
+            "message": "physical",
+            "resume_metadata": {"last_started_turn_id": "z"},
+        }))
+        .unwrap();
+        mark_legacy_base(&mut base, case, &window, &z_id, &terminal);
+        let context = serde_json::from_value(serde_json::json!({
+            "turn_id": "z",
+            "cwd": std::env::current_dir().unwrap(),
+            "approval_policy": "never",
+            "sandbox_policy": {"type": "read-only"},
+            "model": "gpt-5",
+        }))
+        .unwrap();
+        records.extend([
+            RolloutItem::Compacted(Box::new(base)),
+            RolloutItem::WorldState(WorldStateItem::full(Default::default())),
+            RolloutItem::TurnContext(context),
+            RolloutItem::PostCompactRecoveryApplied(
+                codex_history::PostCompactRecoveryAppliedItem {
+                    compaction_window_id: window.clone(),
+                    boundary_item_id: terminal.to_string(),
+                    turn_id: "z".into(),
+                    payload_kind: codex_history::PostCompactRecoveryPayloadKind::RecoveryOnly,
+                },
+            ),
+        ]);
+        &["b", "t"]
+    } else if case == ZeroResidual {
         &["z", "b"]
     } else {
         &["z", "a", "b", "t"]
@@ -641,10 +674,10 @@ async fn fork_checks_sanitized_legacy_debtor(case: LegacyProjection) {
         child.shutdown_and_wait().await.unwrap();
     } else {
         let error = prepared.expect_err("accepted a changed legacy selection");
-        let failure = if case == HiddenMalformed {
-            "malformed_marker"
-        } else {
-            "boundary_mismatch"
+        let failure = match case {
+            HiddenMalformed => "malformed_marker",
+            ConsumedPrefix => "malformed_application_proof",
+            _ => "boundary_mismatch",
         };
         assert!(error.to_string().contains(failure), "{error}");
     }
