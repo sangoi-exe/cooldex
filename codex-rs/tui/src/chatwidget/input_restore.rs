@@ -694,6 +694,27 @@ impl ChatWidget {
         self.request_redraw();
     }
 
+    pub(crate) fn pause_queue_for_draft_restore(&mut self) -> bool {
+        std::mem::replace(&mut self.input_queue.suppress_queue_autosend, true)
+    }
+
+    // Merge-safety anchor: release only the restore's own pause. The saved draft can restore a provider rejection while the primary is being attached.
+    pub(crate) fn finish_draft_restore(&mut self, was_suppressed: bool, selecting_model: bool) {
+        let suppressed: u8;
+        // SAFETY: the operands are zero or one. Only the resulting byte crosses back to the editor.
+        unsafe {
+            core::arch::asm!(
+                "or {paused}, {selecting}",
+                "or {paused}, {rejected}",
+                paused = inout(reg_byte) u8::from(was_suppressed) => suppressed,
+                selecting = in(reg_byte) u8::from(selecting_model),
+                rejected = in(reg_byte) u8::from(self.has_provider_error()),
+                options(pure, nomem, nostack),
+            );
+        }
+        self.set_queue_autosend_suppressed(suppressed != 0);
+    }
+
     pub(crate) fn set_queue_autosend_suppressed(&mut self, suppressed: bool) {
         self.input_queue.suppress_queue_autosend = suppressed;
         // Merge-safety anchor: settings, replay and reconnect all return the editor here, even when no send follows.

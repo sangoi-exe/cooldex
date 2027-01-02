@@ -54,6 +54,13 @@ impl App {
         }
     }
 
+    // Merge-safety anchor: foreground readiness and the final interrupt must agree on the retry's source.
+    pub(super) fn is_safety_retry_source(&self, thread_id: ThreadId) -> bool {
+        self.active_thread_id == Some(thread_id)
+            && self.chat_widget.thread_id() == Some(thread_id)
+            && self.primary_thread_id == Some(thread_id)
+    }
+
     pub(super) async fn retry_safety_buffered_turn(
         &mut self,
         tui: &mut tui::Tui,
@@ -67,10 +74,7 @@ impl App {
             mut turn,
             prompt,
         } = retry;
-        if self.active_thread_id != Some(thread_id)
-            || self.chat_widget.thread_id() != Some(thread_id)
-            || self.primary_thread_id != Some(thread_id)
-        {
+        if !self.is_safety_retry_source(thread_id) {
             return;
         }
         if !self.chat_widget.can_retry_safety_buffered_turn(&turn_id) {

@@ -357,22 +357,16 @@ impl AttemptContinuation {
                 "jnz 6f",
                 "test {failed}, {failed}",
                 "jnz 6f",
-                // A steer joining a successful mailbox interruption invalidates the
-                // socket prefix above, but has not yet passed prompt admission.
+                // A normal terminal or a successful mailbox interruption is not a local discard. A joining steer still has to pass its prompt hook.
                 "test {interrupted}, {interrupted}",
-                "jz 5f",
-                "test {mail}, {mail}",
-                "jnz 7f",
-                "jmp 6f",
-                "5:",
+                "jnz 5f",
+                "or {cutoff}, {eof}",
+                "jz 7f",
                 "test {human}, {human}",
                 "jnz 6f",
+                "5:",
                 "test {mail}, {mail}",
                 "jnz 7f",
-                "test {eof}, {eof}",
-                "jnz 6f",
-                "test {cutoff}, {cutoff}",
-                "jz 7f",
                 "6:",
                 "mov {independent}, 1",
                 "mov {invalidate}, 1",
@@ -388,7 +382,7 @@ impl AttemptContinuation {
                 empty = in(reg_byte) empty as u8,
                 interrupted = in(reg_byte) matches!(result, Ok(AttemptExit::Interrupted)) as u8,
                 eof = in(reg_byte) matches!(result, Ok(AttemptExit::MapperEof)) as u8,
-                cutoff = in(reg_byte) matches!(result, Ok(AttemptExit::Cutoff)) as u8,
+                cutoff = inout(reg_byte) matches!(result, Ok(AttemptExit::Cutoff)) as u8 => _,
                 failed = in(reg_byte) matches!(result, Err(SamplingFailure::Request(_))) as u8,
                 options(nomem, nostack)
             )

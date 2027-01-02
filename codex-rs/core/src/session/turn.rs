@@ -2249,6 +2249,7 @@ async fn run_sampling_request(
             return Err(CodexErr::TurnAborted);
         }
         let retry = retry?;
+        // Merge-safety anchor: retry permission is not a request obligation. Keep a retained final unless real work or guidance supersedes it.
         if let Some(exit) =
             cause.after_retry(backoff_signal.is_cancelled(), retry.guidance_recorded)
         {
@@ -3084,6 +3085,7 @@ async fn try_run_sampling_request(
                 if let Some(tool_future) = output_result.tool_future.take() {
                     in_flight.push_back(tool_future);
                 }
+                // Merge-safety anchor: account for the completed item before checking mail. A retained final and a tool that needs feedback have different continuation rules.
                 if cause.observe_item(
                     output_result,
                     reasoning,

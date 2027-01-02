@@ -127,7 +127,8 @@ fn call_id(item: &ResponseItem) -> Option<&str> {
 
 #[derive(Clone, Copy)]
 enum Frame {
-    Other,
+    OtherAdded,
+    OtherDone,
     Added,
     Call,
     Arguments,
@@ -136,8 +137,9 @@ enum Frame {
 
 impl Frame {
     fn for_item(self, item: &ResponseItem) -> Self {
-        match item {
-            ResponseItem::Other => Self::Other,
+        match (self, item) {
+            (Self::Added, ResponseItem::Other) => Self::OtherAdded,
+            (Self::Done, ResponseItem::Other) => Self::OtherDone,
             _ => self,
         }
     }
@@ -167,9 +169,17 @@ impl StartedItems {
         // SAFETY: read-only scalar inputs. All paths leave through declared labels.
         unsafe {
             asm!(
-                // The parser fallback has no matchable identity or local effect, even on a stopped mapper.
-                "cmp {frame}, {other}",
+                // An unknown item never opens work. Its ordinary live Done still goes to raw-event subscribers.
+                "cmp {frame}, {other_added}",
                 "je {ignore}",
+                "cmp {frame}, {other_done}",
+                "jne 8f",
+                "test {stopped}, {stopped}",
+                "jnz {ignore}",
+                "test {human}, {human}",
+                "jnz {ignore}",
+                "jmp {start}",
+                "8:",
                 "cmp {frame}, {arguments_frame}",
                 "jne 2f",
                 "test {arguments}, {arguments}",
@@ -211,7 +221,8 @@ impl StartedItems {
                 "jnz {remember}",
                 "jmp {announce}",
                 frame = in(reg_byte) frame as u8,
-                other = const Frame::Other as u8,
+                other_added = const Frame::OtherAdded as u8,
+                other_done = const Frame::OtherDone as u8,
                 call = const Frame::Call as u8,
                 arguments_frame = const Frame::Arguments as u8,
                 done = const Frame::Done as u8,

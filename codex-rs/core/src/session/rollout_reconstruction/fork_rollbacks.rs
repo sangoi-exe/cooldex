@@ -22,9 +22,9 @@ struct DiscardedSegment {
     records: Vec<usize>,
 }
 
-pub(super) enum Projection {
-    Unchanged,
-    Materialize { verify_legacy: bool },
+pub(super) struct Projection {
+    pub(super) materialize: bool,
+    pub(super) verify_legacy: bool,
 }
 
 pub(super) struct ForkRollbacks<'a> {
@@ -314,6 +314,7 @@ impl<'a> ForkRollbacks<'a> {
         items: &[RolloutItem],
         history: &[ResponseItemEnvelope],
         rebuilt_legacy: bool,
+        has_prompt_identity: bool,
     ) -> Result<Projection, PostCompactRecoveryFailureClass> {
         for (&position, entry) in self.positions.iter().zip(history) {
             let occurrence = &self.occurrences[position];
@@ -334,23 +335,29 @@ impl<'a> ForkRollbacks<'a> {
                 );
             }
         }
-        // Merge-safety anchor: removing the last debit can leave a legacy summary that now supersedes recovery.
+        // Merge-safety anchor: a legacy summary can supersede recovery after the last debit is removed, or drop a rebound prompt landmark even when the cut is unchanged.
         // SAFETY: branch on scalar facts from the completed trace, including physical base ownership.
         unsafe {
             core::arch::asm!(
                 "test {affected}, {affected}",
-                "jz {unchanged}",
+                "jz 2f",
                 "test {legacy}, {legacy}",
                 "jz {project}",
                 "test {discarded}, {discarded}",
                 "jnz {reject}",
                 "jmp {replay}",
+                "2:",
+                "test {legacy}, {prompt}",
+                "jnz {verify}",
+                "jmp {unchanged}",
                 affected = in(reg_byte) u8::from(self.affected),
                 legacy = in(reg_byte) u8::from(rebuilt_legacy),
+                prompt = in(reg_byte) u8::from(has_prompt_identity),
                 discarded = in(reg_byte) u8::from(selected.is_some_and(|i| self.discarded.contains(&i))),
-                unchanged = label { return Ok(Projection::Unchanged); },
-                project = label { return Ok(Projection::Materialize { verify_legacy: false }); },
-                replay = label { return Ok(Projection::Materialize { verify_legacy: true }); },
+                unchanged = label { return Ok(Projection { materialize: false, verify_legacy: false }); },
+                verify = label { return Ok(Projection { materialize: false, verify_legacy: true }); },
+                project = label { return Ok(Projection { materialize: true, verify_legacy: false }); },
+                replay = label { return Ok(Projection { materialize: true, verify_legacy: true }); },
                 reject = label { return Err(PostCompactRecoveryFailureClass::BoundaryMismatch); },
                 options(noreturn, nomem, nostack),
             );

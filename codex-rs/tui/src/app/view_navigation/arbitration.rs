@@ -134,6 +134,7 @@ pub(super) enum Admission {
     Refuse,
     KeepInline,
     PreferInline,
+    PreferClose,
 }
 
 impl App {
@@ -151,12 +152,19 @@ impl App {
         posted: bool,
     ) -> Admission {
         let pending = self.navigation.switch.as_ref();
+        let dashboard = matches!(
+            pending.map(|switch| &switch.event),
+            Some(AppEvent::AgentsOverviewWorktreeCreated(Ok(result))) if result.checkout.is_some()
+        );
         let (backend, thread, owner) = match event {
             AppEvent::ReleasePickerInput { origin, .. } => (
                 origin.backend_id == source.backend,
                 origin.thread_id == source.focused,
                 self.chat_widget.picker_input_matches(origin),
             ),
+            AppEvent::SwitchSideConversation { origin, .. } => {
+                (false, *origin == source.focused, false)
+            }
             _ => (false, false, false),
         };
         // SAFETY: read-only register inputs. Close drains posted operations but
@@ -176,11 +184,15 @@ impl App {
                 "jmp {park}",
                 "3:",
                 "cmp {old}, {inline}", "je {keep}",
-                "cmp {new}, {inline}", "jne {refuse}",
-                "test {same}, {same}", "jnz {prefer}", "jmp {refuse}",
+                "test {same}, {same}", "jz {refuse}",
+                "cmp {new}, {inline}", "je {prefer}",
+                "cmp {new}, {close}", "jne {refuse}",
+                "test {thread}, {thread}", "jz {refuse}",
+                "test {dashboard}, {dashboard}", "jnz {dispose}", "jmp {refuse}",
                 new = in(reg_byte) action as u8,
                 old = in(reg_byte) pending.map_or(Action::None, |p| p.action) as u8,
                 same = in(reg_byte) pending.is_some_and(|p| p.source == source) as u8,
+                dashboard = in(reg_byte) dashboard as u8,
                 posted = in(reg_byte) posted as u8,
                 active = in(reg_byte) self.active_buffered() as u8,
                 switching = in(reg_byte) self.navigation.switch_pending() as u8,
@@ -197,6 +209,7 @@ impl App {
                 refuse = label { return Admission::Refuse; },
                 keep = label { return Admission::KeepInline; },
                 prefer = label { return Admission::PreferInline; },
+                dispose = label { return Admission::PreferClose; },
                 options(noreturn, nomem, nostack)
             )
         }
@@ -206,6 +219,15 @@ impl App {
         let nav = &self.navigation;
         let pending = nav.switch.as_ref();
         let source = self.displayed_conversation(backend);
+        let (retry_source, retry_turn) = match pending.map(|switch| &switch.event) {
+            Some(AppEvent::RetrySafetyBufferedTurn {
+                thread_id, turn_id, ..
+            }) => (
+                self.is_safety_retry_source(*thread_id),
+                self.chat_widget.can_retry_safety_buffered_turn(turn_id),
+            ),
+            _ => (false, false),
+        };
         // SAFETY: no memory or stack access. A stale source is canceled even
         // when it has buffered traffic. Only explicit close discards active input.
         unsafe {
@@ -213,6 +235,10 @@ impl App {
                 "cmp {action}, {none}", "je 2f",
                 "test {same}, {same}", "jz {cancel}",
                 "test {offline}, {offline}", "jnz {cancel}",
+                "cmp {action}, {retry}", "jne 3f",
+                "test {retry_source}, {retry_source}", "jz {cancel}",
+                "test {retry_turn}, {retry_turn}", "jz {cancel}",
+                "3:",
                 "test {posted}, {posted}", "jnz {wait}",
                 "cmp {action}, {close}", "je {run}",
                 "test {active}, {active}", "jnz {wait}", "jmp {run}",
@@ -223,11 +249,14 @@ impl App {
                 "jmp {reissue}",
                 action = in(reg_byte) pending.map_or(Action::None, |p| p.action) as u8,
                 same = in(reg_byte) pending.is_some_and(|p| Some(p.source) == source) as u8,
+                retry_source = in(reg_byte) retry_source as u8,
+                retry_turn = in(reg_byte) retry_turn as u8,
                 offline = in(reg_byte) self.reconnect.offline as u8,
                 posted = in(reg_byte) posted as u8,
                 active = in(reg_byte) self.active_buffered() as u8,
                 none = const Action::None as u8,
                 close = const Action::CloseSide as u8,
+                retry = const Action::Retry as u8,
                 wait = label { return Ready::Wait; },
                 cancel = label { return Ready::Cancel; },
                 run = label { return Ready::Switch; },
@@ -294,7 +323,6 @@ impl App {
                 "test {offline}, {offline}", "jnz 2f",
                 "test {active}, {active}", "jnz {arbitrate}",
                 "2:",
-                "test {resets}, {resets}", "jnz {present}",
                 "test {posted}, {posted}", "jnz {arbitrate}", "jmp {present}",
                 resume = in(reg_byte) self.pending_open_resume_picker as u8,
                 directory = in(reg_byte) self.pending_working_directory_change.is_some() as u8,
@@ -307,7 +335,6 @@ impl App {
                 offline = in(reg_byte) self.reconnect.offline as u8,
                 active = in(reg_byte) self.active_buffered() as u8,
                 visit = in(reg_byte) self.navigation.pending.is_some() as u8,
-                resets = in(reg_byte) (self.pending_thread_switch_resets != 0) as u8,
                 posted = in(reg_byte) posted as u8,
                 picker = label { return Step::Resume; },
                 change = label { return Step::Directory; },

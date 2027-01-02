@@ -2704,15 +2704,15 @@ where
             match event {
                 Ok(ResponseEvent::OutputItemDone(mut item)) => {
                     // Assign IDs after interceptors, which may replace provider items.
-                    // Reuse the added event's ID so tracing and the harness agree.
-                    if item.id().is_none_or(|id| id.is_empty()) {
-                        item.set_id(
-                            active_item_id
-                                .take()
-                                .or_else(|| item.id_prefix().map(ResponseItemId::new)),
-                        );
+                    // Merge-safety anchor: an unknown frame has no ID slot. Neither end of it can consume the ID of a surrounding item.
+                    if !matches!(item, ResponseItem::Other) {
+                        let added_id = active_item_id.take();
+                        if item.id().is_none_or(|id| id.is_empty()) {
+                            item.set_id(
+                                added_id.or_else(|| item.id_prefix().map(ResponseItemId::new)),
+                            );
+                        }
                     }
-                    active_item_id = None;
                     if collect_output_items {
                         items_added.push(item.clone());
                     }
@@ -2766,7 +2766,9 @@ where
                     return;
                 }
                 Ok(mut event) => {
-                    if let ResponseEvent::OutputItemAdded(item) = &mut event {
+                    if let ResponseEvent::OutputItemAdded(item) = &mut event
+                        && !matches!(item, ResponseItem::Other)
+                    {
                         if item.id().is_none_or(|id| id.is_empty()) {
                             item.set_id(item.id_prefix().map(ResponseItemId::new));
                         }

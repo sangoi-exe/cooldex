@@ -265,7 +265,7 @@ impl App {
             event => event,
         };
         let source = self.displayed_conversation(backend);
-        // Merge-safety anchor: dashboard checkouts must compete for the same departure as inline side messages.
+        // Merge-safety anchor: dashboard checkouts share one departure slot with inline side messages and explicit side disposal.
         let action = arbitration::classify(&event, self.reconnect.offline, backend, source);
         if action == Action::None {
             return Some(event);
@@ -302,13 +302,16 @@ impl App {
                     event,
                 }));
             }
-            Admission::Refuse | Admission::KeepInline | Admission::PreferInline => {
+            Admission::Refuse
+            | Admission::KeepInline
+            | Admission::PreferInline
+            | Admission::PreferClose => {
                 let mut refused = ForegroundSwitch {
                     source,
                     action,
                     event,
                 };
-                if matches!(admission, Admission::PreferInline) {
+                if matches!(admission, Admission::PreferInline | Admission::PreferClose) {
                     let Some(pending) = self.navigation.switch.as_mut() else {
                         unreachable!("competing switch")
                     };
@@ -316,7 +319,7 @@ impl App {
                 }
                 // Merge-safety anchor: an automatic safety retry must lose before
                 // capture or interrupt. Keep the explanation through the winner's reset.
-                if !matches!(admission, Admission::Refuse) {
+                if matches!(admission, Admission::KeepInline | Admission::PreferInline) {
                     let message = if refused.action == Action::Retry {
                         "Faster retry was skipped to keep the side message on its original conversation."
                     } else {

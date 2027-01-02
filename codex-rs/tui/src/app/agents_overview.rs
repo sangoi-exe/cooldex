@@ -963,6 +963,8 @@ impl App {
         let reconnect = input.reconnect_pending || input.has_unconfirmed_messages();
         let preserve_in_flight_turn = writable
             && ((!reconnect && input.has_pending_start()) || running || captured.is_some());
+        // Merge-safety anchor: reconnect clears the old transmission state before rebinding the running turn. Don't flatten canceled edits during that temporary idle interval.
+        let was_suppressed = self.chat_widget.pause_queue_for_draft_restore();
         if reconnect {
             self.chat_widget
                 .restore_reconnected_input(Some(input), &confirmed);
@@ -979,15 +981,12 @@ impl App {
         }
         self.finalize_running_input_owner(thread_id, captured).await;
         // Merge-safety anchor: restoring a pending origin must not submit its stale model tuple.
-        if self.model_selection_pending_for_thread(Some(thread_id)) {
-            self.chat_widget
-                .set_queue_autosend_suppressed(/*suppressed*/ true);
-        }
+        let model_selection_pending = self.model_selection_pending_for_thread(Some(thread_id));
+        self.chat_widget
+            .finish_draft_restore(was_suppressed, model_selection_pending);
         if writable && !preserve_in_flight_turn && !self.navigation.intermediate_parent(thread_id) {
             // An initial prompt restored after primary replay missed its first release opportunity.
-            if !self.chat_widget.fork_in_progress
-                && !self.model_selection_pending_for_thread(Some(thread_id))
-            {
+            if !self.chat_widget.fork_in_progress && !model_selection_pending {
                 self.chat_widget
                     .request_picker_input_release(crate::chatwidget::PickerInputKind::Initial);
             }
