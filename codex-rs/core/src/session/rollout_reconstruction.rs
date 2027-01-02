@@ -423,6 +423,7 @@ pub(crate) fn fork_recovery(
         );
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
         let selected = surviving.history_checkpoint.map(|base| base.index);
+        let turn_attribution = surviving.turn_attribution;
         let projection = trace.action(
             selected,
             items,
@@ -438,7 +439,7 @@ pub(crate) fn fork_recovery(
         }
         if projection.verify_legacy {
             legacy_expectation = Some(LegacyReplayExpectation {
-                turn_attribution: surviving.turn_attribution,
+                turn_attribution,
                 recovery,
                 replacement_ordinal: selected.map(|base| {
                     replacement_ordinal(items, base, |index| !discarded.contains(&index))
