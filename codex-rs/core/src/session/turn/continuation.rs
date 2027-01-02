@@ -353,8 +353,6 @@ impl AttemptContinuation {
                 "jnz 6f",
                 "test {empty}, {empty}",
                 "jnz 7f",
-                "test {scheduled}, {scheduled}",
-                "jnz 6f",
                 "test {failed}, {failed}",
                 "jnz 6f",
                 // A normal terminal or a successful mailbox interruption is not a local discard. A joining steer still has to pass its prompt hook.
@@ -365,6 +363,8 @@ impl AttemptContinuation {
                 "test {human}, {human}",
                 "jnz 6f",
                 "5:",
+                "test {scheduled}, {scheduled}",
+                "jnz 6f",
                 "test {mail}, {mail}",
                 "jnz 7f",
                 "6:",

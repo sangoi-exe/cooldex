@@ -314,7 +314,6 @@ impl<'a> ForkRollbacks<'a> {
         items: &[RolloutItem],
         history: &[ResponseItemEnvelope],
         rebuilt_legacy: bool,
-        has_prompt_identity: bool,
     ) -> Result<Projection, PostCompactRecoveryFailureClass> {
         for (&position, entry) in self.positions.iter().zip(history) {
             let occurrence = &self.occurrences[position];
@@ -335,7 +334,7 @@ impl<'a> ForkRollbacks<'a> {
                 );
             }
         }
-        // Merge-safety anchor: a legacy summary can supersede recovery after the last debit is removed, or drop a rebound prompt landmark even when the cut is unchanged.
+        // Merge-safety anchor: even an unchanged legacy cut can lose the only turn context for a consumed proof. A saved note is not required for proof ownership.
         // SAFETY: branch on scalar facts from the completed trace, including physical base ownership.
         unsafe {
             core::arch::asm!(
@@ -347,12 +346,11 @@ impl<'a> ForkRollbacks<'a> {
                 "jnz {reject}",
                 "jmp {replay}",
                 "2:",
-                "test {legacy}, {prompt}",
+                "test {legacy}, {legacy}",
                 "jnz {verify}",
                 "jmp {unchanged}",
                 affected = in(reg_byte) u8::from(self.affected),
                 legacy = in(reg_byte) u8::from(rebuilt_legacy),
-                prompt = in(reg_byte) u8::from(has_prompt_identity),
                 discarded = in(reg_byte) u8::from(selected.is_some_and(|i| self.discarded.contains(&i))),
                 unchanged = label { return Ok(Projection { materialize: false, verify_legacy: false }); },
                 verify = label { return Ok(Projection { materialize: false, verify_legacy: true }); },

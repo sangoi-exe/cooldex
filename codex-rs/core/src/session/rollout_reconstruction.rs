@@ -403,7 +403,7 @@ pub(crate) fn fork_recovery(
     let mut trace =
         last_rollback.map(|index| ForkRollbacks::new(&keep, &sanitize_developer, index));
     let surviving = ContextManager::surviving_replay(items, trace.as_mut());
-    let (recovery, state) = surviving.recovery.effective?;
+    let (recovery, _) = surviving.recovery.effective?;
     let mut source = surviving
         .recovery
         .checkpoint_index
@@ -424,13 +424,8 @@ pub(crate) fn fork_recovery(
         // Merge-safety anchor: decide once after all cuts, since an earlier projected cut can change the reverse segment owning a later application.
         let selected = surviving.history_checkpoint.map(|base| base.index);
         let turn_attribution = surviving.turn_attribution;
-        let projection = trace.action(
-            selected,
-            items,
-            history.annotated_items(),
-            rebuilt_legacy,
-            state.prompt_identity()?.is_some(),
-        )?;
+        let projection =
+            trace.action(selected, items, history.annotated_items(), rebuilt_legacy)?;
         if projection.materialize {
             *discarded = trace.project(items, source.as_ref())?;
             if let Some(source) = &mut source {
